@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Remix Maker: engine trial</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <style>
+    body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; max-width: 70rem; background: #15161a; color: #e6e6e6; }
+    h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
+    p { color: #aaa; margin: .25rem 0 1rem; }
+    fieldset { border: 1px solid #333; border-radius: 6px; margin: 0 0 1rem; padding: .6rem .8rem; }
+    legend { color: #aaa; }
+    label { margin-right: .8rem; }
+    select, button { font: inherit; background: #23252b; color: #e6e6e6; border: 1px solid #444; border-radius: 4px; padding: .2rem .5rem; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    #status { font-weight: 600; }
+    pre { background: #0d0e11; border: 1px solid #2a2a2a; border-radius: 6px; padding: .8rem; white-space: pre-wrap; max-height: 60vh; overflow: auto; font: 12px/1.35 ui-monospace, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <h1>Rubber Band engine trial</h1>
+  <p>Renders fit jobs on the syllables of <code>fixtures/clip1.wav</code> through <code>FitClient</code>, whose module workers fetch and compile <code>vendor/rubberband-wasm/rubberband.wasm</code>. No special headers are needed. Add <code>?auto=1</code> to run the whole trial on load (used by <code>node tools/engine-trial.mjs --browser</code>).</p>
+  <fieldset>
+    <legend>Listen</legend>
+    <label>Syllable <select id="syl"></select></label>
+    <label>Shift <select id="shift"><option>-7</option><option>-3</option><option selected>0</option><option>3</option><option>7</option></select> st</label>
+    <label>Stretch <select id="stretch"><option>0.5</option><option selected>1</option><option>2</option><option>3</option></select> x</label>
+    <button id="play" disabled>Render and play</button>
+    <button id="playSrc" disabled>Play original</button>
+  </fieldset>
+  <fieldset>
+    <legend>Trial</legend>
+    <button id="run" disabled>Run full trial</button>
+    <span id="status">loading...</span>
+  </fieldset>
+  <pre id="log"></pre>
+  <script type="module" src="./engine.js"></script>
+</body>
+</html>

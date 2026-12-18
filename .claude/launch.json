@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "remix-maker", "runtimeExecutable": "node", "runtimeArgs": ["tools/serve.mjs", "8120"], "port": 8120 }
+  ]
+}

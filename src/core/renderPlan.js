@@ -1,0 +1,298 @@
+// The render plan: where every placed syllable starts and ends in song time,
+// how long its body is, how it fades, and which note it is shifted to (spec
+// "Fitting: pitch and length").
+//
+// A syllable is a lead-in (start → anchor) and a body (anchor → end). The
+// lead-in always plays at natural length, so a syllable's audio starts at
+// anchorTime − leadIn whatever happens to any body: no entry's start depends
+// on another's stretch, and the plan is one pass per voice.
+//
+// Slots are worked out inside a voice only. A Stretch body runs to where the
+// next event in its own voice begins (the next syllable's audio start, or a
+// rest's time) as long as that event is in the same section; a syllable on
+// another voice never cuts it short. Whatever sets the body (the next
+// syllable times fill, or natural length at a section end), the first rest
+// after it in the voice, in any section, still ends it. Overlap ignores
+// everything but a hard rest in its own voice.
+//
+// Note the spec's Core concepts table defines a slot anchor-to-anchor, but the
+// Length section (followed here) ends the body at the next syllable's audio
+// start, so the next lead-in is heard in full.
+
+import { BeatGrid, sectionIndexAt } from './grid.js';
+import { effectiveSettings, clipIdOf } from './project.js';
+import { PitchContext, pitchTargetIn, DEFAULT_CONFIDENCE_THRESHOLD } from './pitchTarget.js';
+import { resolveMelodyNotes } from './melody.js';
+import { planWarnings } from './warnings.js';
+
+/** A stretched body meeting the next syllable overlaps it by this much (a crossfade). */
+export const CROSSFADE_MS = 10;
+/** A rest (or a hard rest's cut) ends a body with a fade this long. */
+export const REST_FADE_MS = 10;
+/** A stretched body is never shorter than this, however close the next event. */
+export const MIN_BODY_S = 0.040;
+/** Slice fade when a clip json omits fade_in_ms / fade_out_ms (speech/measure uses 3–5 ms). */
+export const DEFAULT_SLICE_FADE_MS = 4;
+
+const CROSSFADE_S = CROSSFADE_MS / 1000;
+const T_EPS = 1e-9;
+
+/**
+ * Syllable id → { syl, clipId, clip } across every clip.
+ * @param {Array<object>|Map<string, object>|Record<string, object>|object} clips
+ *   clip json objects (an array, a Map or an object keyed by clip id, or a single clip)
+ * @returns {Map<string, {syl: object, clipId: string, clip: object}>}
+ */
+export function indexSyllables(clips) {
+  const map = new Map();
+  const add = (clip, idHint) => {
+    if (!clip || !Array.isArray(clip.syllables)) return;
+    const clipId = clip.id ?? idHint ?? clipIdOf(clip.syllables[0]?.id);
+    for (const s of clip.syllables) if (s && s.id != null) map.set(String(s.id), { syl: s, clipId, clip });
+  };
+  if (!clips) return map;
+  if (Array.isArray(clips.syllables)) add(clips, null);
+  else if (Array.isArray(clips)) for (const c of clips) add(c, null);
+  else if (clips instanceof Map) for (const [k, c] of clips) add(c, k);
+  else if (typeof clips === 'object') for (const k of Object.keys(clips)) add(clips[k], k);
+  return map;
+}
+
+// Unary + turns null into 0, which would put a missing slice time at 0 s.
+function num(v) {
+  return v == null || v === '' ? NaN : +v;
+}
+
+function sliceFade(v) {
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_SLICE_FADE_MS;
+}
+
+/** Body stretch ratio of a plan entry (output body / natural body); 1 for an empty body. */
+export function stretchFor(entry) {
+  return entry.naturalBody > 0 ? entry.bodyOut / entry.naturalBody : 1;
+}
+
+/**
+ * Lengths in samples for engine/rubberband renderFit. `bodyOut` here is the
+ * whole rendered body, including the crossfade tail past the meeting point,
+ * so the faded-out tail has real audio under it (renderFit's output length is
+ * exactly leadIn + bodyOut).
+ * @returns {{ leadIn: number, bodyOut: number, total: number }}
+ */
+export function renderLengths(entry, sampleRate) {
+  const leadIn = Math.round(entry.leadIn * sampleRate);
+  const bodyOut = Math.max(1, Math.round(entry.renderBody * sampleRate));
+  return { leadIn, bodyOut, total: leadIn + bodyOut };
+}
+
+/**
+ * Build the render plan of a project.
+ *
+ * PlanEntry (contract fields first, then extras):
+ *   key ("voice@pos"), voice, pos, syllableId, clipId, section (index into song.sections, -1 with none),
+ *   anchorTime, leadIn, naturalBody, lengthMode, bodyOut, stretch, audioStart, audioEnd,
+ *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end'), fadeInMs, fadeOutMs,
+ *   truncateAt, pitch, formantPreserve, fill, warnings,
+ *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
+ *     the body to render, crossfade tail included), tail (crossfade tail seconds), soundEnd (where it
+ *     actually goes silent: truncateAt or audioEnd), missing (syllable id not found in any clip).
+ *
+ * endReason 'natural' = no later event in the voice at all; 'section-end' = the voice continues in a
+ * later section, so the body still plays at natural length (spec: no later event within the section).
+ * A Stretch entry whose sound would cross a rest in its voice (a rest past an overfilled next
+ * syllable, or one early in the next section) is refitted to end at it: endReason 'rest' or
+ * 'hard-rest', audioEnd = the rest time, truncateAt null, as for a rest that is the next event.
+ *
+ * @param {{ project: object, song: object, clips: any, grid?: BeatGrid, melodyNotes?: Array|null }} args
+ *   melodyNotes: an aligned MIDI melody; null = the project's melody source (detected notes, or none
+ *   when the source is a MIDI that is not loaded).
+ * @returns {Array<object>} one entry per place event, in event order
+ */
+export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null }) {
+  const g = grid ?? new BeatGrid(song.beats);
+  const events = project?.events || [];
+  const n = events.length;
+  const sections = song?.sections?.length ? song.sections : null;
+  const sylIndex = indexSyllables(clips);
+  const ctx = new PitchContext({
+    song,
+    melodyNotes: resolveMelodyNotes({ project, song, midiNotes: melodyNotes }),
+    confidenceThreshold: project?.melody?.confidence_threshold ?? DEFAULT_CONFIDENCE_THRESHOLD,
+  });
+
+  const time = new Float64Array(n); // a place's anchor time, a rest's time
+  const meet = new Float64Array(n); // where a preceding body in the voice runs to: audioStart, or the rest's time
+  const sec = new Int32Array(n);
+  const entryAt = new Int32Array(n).fill(-1);
+  const voiceLists = new Map();
+  const plan = [];
+
+  let memoPos = NaN, memoSec = -1;
+  for (let i = 0; i < n; i++) {
+    const e = events[i];
+    const pos = +e.pos;
+    const t = g.timeAt(pos);
+    time[i] = t;
+    if (pos !== memoPos) { memoSec = sections ? sectionIndexAt(sections, pos) : -1; memoPos = pos; }
+    sec[i] = memoSec;
+    let list = voiceLists.get(e.voice);
+    if (!list) voiceLists.set(e.voice, (list = []));
+    list.push(i);
+    if (e.type !== 'place') { meet[i] = t; continue; }
+
+    const syllableId = String(e.syllable);
+    const hit = sylIndex.get(syllableId);
+    const syl = hit?.syl;
+    const s = effectiveSettings(project, e);
+    const start = num(syl?.start), end = num(syl?.end);
+    const missing = !(syl && Number.isFinite(start) && Number.isFinite(end) && end > start);
+    let leadIn = 0, naturalBody = 0, fadeIn = DEFAULT_SLICE_FADE_MS, fadeOut = DEFAULT_SLICE_FADE_MS;
+    if (!missing) {
+      const anchor = num(syl.anchor);
+      const a = Number.isFinite(anchor) ? Math.min(end, Math.max(start, anchor)) : start;
+      leadIn = a - start;
+      naturalBody = end - a;
+      fadeIn = sliceFade(syl.fade_in_ms);
+      fadeOut = sliceFade(syl.fade_out_ms);
+    }
+    const pitch = missing
+      ? { sourceMidi: null, targetMidi: null, shift: 0, skipped: true, reason: 'missing syllable', usedMode: 'natural', tuningCents: 0 }
+      : pitchTargetIn(ctx, { mode: s.pitch_mode, syllable: syl, pos, manual: { semitones: s.semitones, cents: s.cents } });
+    const section = sec[i];
+    const entry = {
+      key: `${e.voice}@${pos}`,
+      eventIndex: i,
+      voice: e.voice,
+      pos,
+      syllableId,
+      clipId: hit?.clipId ?? clipIdOf(syllableId),
+      section,
+      sectionLabel: section >= 0 ? sections[section].label ?? null : null,
+      sliceStart: missing ? null : start,
+      sliceEnd: missing ? null : end,
+      anchorTime: t,
+      leadIn,
+      naturalBody,
+      lengthMode: s.length_mode === 'overlap' ? 'overlap' : 'stretch',
+      bodyOut: naturalBody,
+      stretch: 1,
+      audioStart: t - leadIn,
+      audioEnd: t + naturalBody,
+      renderBody: naturalBody,
+      tail: 0,
+      endReason: 'natural',
+      fadeInMs: fadeIn,
+      fadeOutMs: fadeOut,
+      truncateAt: null,
+      soundEnd: t + naturalBody,
+      pitch,
+      formantPreserve: !!s.formant_preserve,
+      fill: Number.isFinite(num(s.fill)) ? num(s.fill) : 1,
+      warnings: [],
+      missing,
+    };
+    meet[i] = entry.audioStart;
+    entryAt[i] = plan.length;
+    plan.push(entry);
+  }
+
+  for (const list of voiceLists.values()) {
+    for (let k = 1; k < list.length; k++) {
+      if (events[list[k]].pos < events[list[k - 1]].pos) { list.sort((a, b) => events[a].pos - events[b].pos); break; }
+    }
+    // Walk backwards so the first rest and the first hard rest after each
+    // placement are known. Both apply across sections: the spec's rest rule
+    // has no section qualifier, only the "no later event" rule does.
+    let nextHard = -1, nextRest = -1;
+    for (let k = list.length - 1; k >= 0; k--) {
+      const i = list[k];
+      const e = events[i];
+      if (e.type !== 'place') {
+        if (e.type === 'rest') { nextRest = i; if (e.hard) nextHard = i; }
+        continue;
+      }
+      const entry = plan[entryAt[i]];
+      if (entry.missing) continue;
+
+      if (entry.lengthMode === 'stretch') {
+        const j = k + 1 < list.length ? list[k + 1] : -1;
+        if (j >= 0 && sec[j] === sec[i]) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
+        else if (j >= 0) entry.endReason = 'section-end';
+        // A rest ends a stretched syllable even when it is not the next event:
+        // fill above 100% can carry a body over the next syllable, and a
+        // section-end body plays its natural length into the next section.
+        if (nextRest >= 0) restCeiling(entry, time[nextRest], events[nextRest].hard);
+      }
+
+      if (nextHard >= 0) {
+        const T = time[nextHard];
+        if (T < entry.audioEnd - T_EPS) {
+          entry.truncateAt = T;
+          entry.fadeOutMs = REST_FADE_MS;
+          entry.endReason = 'hard-rest';
+        }
+      }
+      entry.soundEnd = entry.truncateAt ?? entry.audioEnd;
+    }
+  }
+
+  const warnings = planWarnings(plan);
+  for (let k = 0; k < plan.length; k++) plan[k].warnings = warnings[k];
+  return plan;
+}
+
+/** Fit a Stretch body to the next event in its voice (same section). */
+function fitStretch(entry, next, m, nextEntry) {
+  const t = entry.anchorTime;
+  const slot = m - t;
+  const isPlace = next.type === 'place';
+  // Fill scales the slot (50% = staccato). A rest ends the syllable, so fill
+  // above 100% may run a body into the next syllable but never past a rest
+  // (a rest further on is enforced by restCeiling).
+  const filled = isPlace ? slot * entry.fill : Math.min(slot, slot * entry.fill);
+  const bodyOut = Math.max(MIN_BODY_S, filled);
+  const bodyEnd = t + bodyOut;
+  let audioEnd = bodyEnd;
+  entry.endReason = isPlace ? 'next' : next.hard ? 'hard-rest' : 'rest';
+  if (bodyEnd >= m - T_EPS) {
+    if (isPlace) {
+      // Crossfade: the body runs 10 ms past the meeting point and fades out
+      // over it while the next syllable fades in. A floored body that already
+      // overlaps the next lead-in by more than that just fades at its end.
+      audioEnd = Math.max(bodyEnd, m + CROSSFADE_S);
+      entry.fadeOutMs = CROSSFADE_MS;
+      if (nextEntry && !nextEntry.missing) nextEntry.fadeInMs = CROSSFADE_MS;
+    } else {
+      // The rest's fade finishes at the rest time.
+      entry.fadeOutMs = REST_FADE_MS;
+    }
+  }
+  entry.bodyOut = bodyOut;
+  entry.stretch = stretchFor(entry);
+  entry.audioEnd = audioEnd;
+  entry.renderBody = audioEnd - t;
+  entry.tail = audioEnd - bodyEnd;
+}
+
+/**
+ * Stop a Stretch syllable at a rest `T` (song seconds) in its voice that
+ * falls inside its sound. The body is refitted to end there, the same shape
+ * fitStretch gives a rest that is the very next event (audioEnd = T, a 10 ms
+ * fade finishing at it, no truncateAt), so 'rest' means one thing whichever
+ * event the rest follows. The 40 ms floor is the only thing that may pass a
+ * soft rest; a hard rest inside the floor is cut by the hard-rest check.
+ * Never lengthens a body: when only the crossfade tail crosses T, the tail
+ * is what gets shortened.
+ */
+function restCeiling(entry, T, hard) {
+  const t = entry.anchorTime;
+  const cap = Math.max(t + MIN_BODY_S, T);
+  if (!(cap < entry.audioEnd - T_EPS)) return;
+  if (t + entry.bodyOut > cap) entry.bodyOut = cap - t;
+  entry.audioEnd = cap;
+  entry.tail = cap - (t + entry.bodyOut);
+  entry.renderBody = cap - t;
+  entry.stretch = stretchFor(entry);
+  entry.fadeOutMs = REST_FADE_MS;
+  entry.endReason = hard ? 'hard-rest' : 'rest';
+}
