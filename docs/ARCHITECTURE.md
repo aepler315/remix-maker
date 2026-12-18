@@ -414,8 +414,12 @@ These also override anything above that disagrees.
 
 **Speech**
 - `proposeCuts` merges nuclei by boundary strength; it does not keep the top-k onsets. Merging was better or equal on every measure on clip1 and the dev phrases. Its result also carries `speech`, `onsets`, `detected`, `added`, `merged` and `slices`.
-- The default anchor stays the gated steepest rise. On clip1, 'son' and 'bitch' land 56 and 44 ms before the vowel onset that the spec's Anchor section asks for (a plosive or noise burst wins). The voicing-check variants tried so far were worse on the dev set. This is open.
+- **The default anchor is the vowel onset** (owner's decision, 2026-12-18; the spec's Anchor section wins over step 4's "steepest rise"). Not yet implemented: today `findAnchor` is the gated steepest rise, and on clip1 'son' and 'bitch' land 56 and 44 ms early because a fricative or plosive burst wins. The voicing-check variants tried so far were worse on the dev set, so the new rule must be checked against measured vowel onsets and the drag-stability tests.
 - Syllable ids are renumbered in clip order by `buildClip`. The clips screen moves placements to the new id they overlap most, matching only slices of the same kind.
+
+**Owner decisions, 2026-12-18**
+- **Beat drag and nudge warp, keeping detail.** Dragging a beat still moves its neighbours between the nearest pins (or the song ends), but each neighbour keeps its own offset from the old grid: the move is a smooth taper that is largest at the dragged beat and zero at the pins. Refined beats keep their refinement. Nudge (±1 / ±10 ms keys and buttons) moves only the selected beat. Alt+drag gives the old straight-line re-spacing between pins.
+- **Hold wins.** An explicit H always keeps the previous syllable sounding through the held steps (Stretch stretches through them, Overlap sustains), even when no later event in the voice follows within the section. Natural length applies only when no H was pressed. project.json must record the hold so a reload plays the same.
 
 **State and project.json**
 - `AppState.setViewSection(i)` sets `view.section` and emits `view`, so the renderer re-prioritises the current and next section at once.
