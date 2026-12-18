@@ -128,3 +128,15 @@ The app is a dark, dense audio-tool UI, and it has to stay readable at 1920×108
 Each screen needs an e2e script that performs the spec's user actions and asserts on visible state. It reads the DOM, `window.__app` (the debug handle the shell exposes: `{ state, app }`) and screenshots.
 
 Screenshots go to `out/e2e/`.
+
+## Build rules for the UI tracks
+
+- **File ownership.** Each track writes only its own files.
+  - `src/ui/state.js` and `src/ui/app.js` belong to the shell track.
+  - Other tracks that need an `AppState` method or event that doesn't exist put the logic in their own module, or call `state.emit(...)` with an existing event type. They report the gap in their result. They do not edit `state.js` or `app.js`.
+- **CSS.** Each screen has its own stylesheet, `src/ui/screens/<name>.css` (the editor's is `src/ui/screens/editor/editor.css`), loaded with `loadCss(new URL('./<name>.css', import.meta.url))` from `dom.js`. `styles.css` holds the shared tokens and components and belongs to the shell track. Use its tokens; do not redefine them.
+- **Stubs.** Every screen and service in the tables above starts as a stub that loads cleanly, so `t.errors()` is empty on a fresh page. A track replaces its stubs in full and keeps the exported names.
+- **Services are optional.** Screens reach services through `state.services.x?.method(...)`. While a service stub is in place, a screen must still work (render, edit, keyboard) and only lose sound.
+- **e2e.** Each track has a script `tools/e2e/<track>.mjs`, which uses `tools/e2e/lib.mjs` (`openFixtureProject`, `openBlank`, `checker`, `t.app(fn)`, `t.shot(name)`, `t.errors()`). Each track has its own port (listed in its brief), so tracks can run in parallel. A script exits non-zero on failure and ends by asserting `t.errors()` is empty.
+- **Plan entries.** `state.plan` is an array (see ARCHITECTURE "Settled decisions").
+- **Git.** Tracks do not commit or run git commands that change the tree.

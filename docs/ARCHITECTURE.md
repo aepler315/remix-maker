@@ -384,3 +384,17 @@ Rules, all from the spec's Length section:
 ## Engine decision
 
 See `docs/engine-trial.md`. That document is the gate for milestone 1.
+
+## Settled decisions (after the first build and review round)
+
+These override anything above that disagrees.
+
+- **The render plan is a plain array** of entries: `buildRenderPlan(...)` and `state.plan` return `Entry[]`. Never use `plan.entries`. That is `Array.prototype.entries`, so it is a function, not a field.
+- **Fit job lengths.** A fit job renders `renderLengths(entry, sampleRate)` (`core/renderPlan.js`, in samples). Its body is `entry.renderBody` (= `audioEnd − anchorTime`), which includes the 10 ms crossfade tail, never `entry.bodyOut`. Set `job.sourceKey` to `` `${syllableId}@${start}-${end}` `` so `fitJobKey` doesn't hash the samples.
+- **Engine.** Both `quality: 'preview'` and `quality: 'export'` use R3 Finer (`ENGINE_PRESETS` in `engine/rubberband.js`). R2 (Faster) is disqualified (`docs/engine-trial.md`).
+- **Export loudness.** `exportMix` calls `mixdown` with `masterLimiter: true`. With the vocal-bus limiter alone, Hyrule plus a +6 dB vocal peaks at +2.6 dBFS. Export also shows the returned `peak`.
+- **Zip.** `readZip(bytes)` is async (it returns a Promise), so `ProjectStore.importZip` must await it. `readZipSync` and `listZip` exist for store-only archives.
+- **Position display.** `formatPosition` (`core/positions.js`) follows the spec's numbering: position 1.75 reads "beat 2 − 1/4", and position 0 reads "beat 0". `{ oneBased: true }` exists but is not used.
+- **Speech pitch range.** It is 65–500 Hz (`F0_MAX_HZ` in `speech/measure.js`), because the example voice sits near 430 Hz.
+- **Invalid events.** `normalizeEvent` returns null for an event it cannot place: a non-finite position, a voice below 1, or a place without a syllable. `normalizeEvents` and `parseProject` drop such events, and `putEvent` throws on them.
+- **`node --test test/<dir>/`** (the directory form) fails on Node 25 on Windows. Use a glob, `node --test "test/<dir>/*.test.js"`, or `npm test`.

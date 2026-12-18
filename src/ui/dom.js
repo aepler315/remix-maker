@@ -100,3 +100,12 @@ export function fmtTime(sec) {
   const m = Math.floor(s / 60);
   return `${m}:${(s - m * 60).toFixed(2).padStart(5, '0')}`;
 }
+
+const loadedCss = new Set();
+/** Adds a stylesheet <link> once (screens load their own CSS: loadCss(new URL('./x.css', import.meta.url))). */
+export function loadCss(href) {
+  const url = String(href);
+  if (loadedCss.has(url)) return;
+  loadedCss.add(url);
+  document.head.append(h('link', { rel: 'stylesheet', href: url }));
+}
