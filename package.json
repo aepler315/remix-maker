@@ -1,0 +1,20 @@
+{
+  "name": "remix-maker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Place the syllables of a spoken clip onto the beats of a song, one keypress per beat, and render a pitched, time-fitted vocal line.",
+  "scripts": {
+    "start": "node tools/serve.mjs 8120",
+    "test": "node --test --test-concurrency=4 \"test/**/*.test.js\"",
+    "fixtures": "node tools/fixtures.mjs",
+    "bench:parity": "node tools/bench-parity.mjs",
+    "analyze": "node tools/analyze.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}
