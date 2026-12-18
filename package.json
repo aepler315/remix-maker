@@ -2,6 +2,7 @@
   "name": "remix-maker",
   "version": "0.1.0",
   "private": true,
+  "license": "GPL-2.0-or-later",
   "type": "module",
   "description": "Place the syllables of a spoken clip onto the beats of a song, one keypress per beat, and render a pitched, time-fitted vocal line.",
   "scripts": {
