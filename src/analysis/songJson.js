@@ -26,6 +26,10 @@
 //       pitch-set 0.977 and 0).
 // Without pitch evidence (meta.keyConfidence absent) `confidence` falls back
 // to the vendored number too.
+//
+// tempo_curve (an addition; the spec's "tempo drift curve"): one
+// { beat, bpm } per bar of the final beats, from tempoCurve(). The version
+// is unchanged: readers that do not know the field ignore it.
 
 import { Role } from '../../vendor/midio-pixel/src/core/NoteEvent.js';
 import { ANALYSIS_REVISION } from '../../vendor/midio-pixel/src/audio/AnalysisRevision.js';
@@ -225,6 +229,35 @@ export function exportSections(structure, { lastPos, startBeatOf }) {
   return out;
 }
 
+/**
+ * The tempo drift curve of a beat list: one { beat, bpm } per bar, `beat`
+ * the bar's first beat index (a pickup before the first downbeat counts as
+ * a bar starting at beat 0), `bpm` the bar's mean tempo from its beat times
+ * (beats in the bar / its duration up to the next bar's first beat; the
+ * last bar from the beats it has). Exported so a grid edit can recompute it.
+ * @param {Array<{t: number, downbeat?: boolean}>} beats
+ * @returns {Array<{beat: number, bpm: number}>}
+ */
+export function tempoCurve(beats) {
+  const n = Array.isArray(beats) ? beats.length : 0;
+  if (n < 2) return [];
+  const starts = [];
+  for (let i = 0; i < n; i++) if (beats[i]?.downbeat) starts.push(i);
+  if (!starts.length || starts[0] > 0) starts.unshift(0);
+  const out = [];
+  for (let k = 0; k < starts.length; k++) {
+    const a = starts[k];
+    const b = k + 1 < starts.length ? starts[k + 1] : n - 1;
+    const dt = beats[b].t - beats[a].t;
+    if (b > a && dt > 0) out.push({ beat: a, bpm: Math.round((60 * (b - a) / dt) * 100) / 100 });
+    else if (out.length) out.push({ beat: a, bpm: out[out.length - 1].bpm });
+  }
+  return out;
+}
+
+/** Most bars with no detected chord that a chord held on both sides spans. */
+export const MAX_BRIDGE_BARS = 2;
+
 /** Shortest detected melody note kept, in beats. */
 const MELODY_MIN_BEATS = 1 / 16;
 /** Onsets closer than this (beats) are one onset. */
@@ -357,10 +390,42 @@ export function exportSongJson(result, {
   // key spells its chords with flats), else the song key.
   const chordByStart = new Map();
   for (const c of harmony.chords || []) if (c) chordByStart.set(c.tMs, c);
-  const chords = [];
-  for (const w of windows) {
+  // A chord that spans bars fills every bar it covers, one entry per bar:
+  //  - a Harmony chord whose endMs runs past its own window carries into the
+  //    windows it still covers, until a chord starts or endMs is reached;
+  //  - a held chord: Harmony finds no chord in a bar (vendored
+  //    chordFromChroma returns null when the fit is weak, as a held chord
+  //    decays) between bars holding the same chord, so the chord spans the
+  //    gap. Up to MAX_BRIDGE_BARS bars are bridged, at half the weaker
+  //    neighbour's confidence. On Hyrule Castle, beats 23-27 and 39-43 lie
+  //    between two Dm bars and their best (sub-threshold) triad is Dm too
+  //    (.smoke/fix/core/gapbar-chroma.mjs); without the bridge Chord mode had
+  //    no chord there (acceptance verify-M1 chordgap).
+  const perWin = new Array(windows.length).fill(null);
+  let carry = null;
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
     let c = chordByStart.get(w.startMs);
     if (!c) for (const [t, cc] of chordByStart) if (Math.abs(t - w.startMs) < 1e-3) { c = cc; break; }
+    if (c) carry = c;
+    else if (carry && Number.isFinite(carry.endMs) && carry.endMs > w.startMs + 1e-3) c = carry;
+    else carry = null;
+    perWin[i] = c || null;
+  }
+  for (let i = 1; i < windows.length; i++) {
+    if (perWin[i] || !perWin[i - 1]) continue;
+    let j = i;
+    while (j < windows.length && !perWin[j]) j++;
+    const a = perWin[i - 1], b = perWin[j];
+    if (b && j - i <= MAX_BRIDGE_BARS && a.root === b.root && a.quality === b.quality) {
+      const held = { ...a, confidence: 0.5 * Math.min(Number(a.confidence) || 0, Number(b.confidence) || 0) };
+      for (let q = i; q < j; q++) perWin[q] = held;
+    }
+    i = j;
+  }
+  const chords = [];
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i], c = perWin[i];
     // Ends stay on the nominal bar end, past the last beat if need be, so the
     // last beat itself is inside a [start, end) chord; a bar that starts
     // after the last beat (its beats fell past the end of the audio) has
@@ -389,6 +454,7 @@ export function exportSongJson(result, {
     sample_rate: sampleRate,
     duration_s: r4(durS),
     bpm: Number.isFinite(bpm) ? Math.round(bpm * 100) / 100 : null,
+    tempo_curve: tempoCurve(beatList),
     beats: beatList,
     beats_refined: !!refined,
     sections,

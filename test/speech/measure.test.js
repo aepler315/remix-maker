@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   measureSlice, findAnchor, octaveGuard, trimToZeroCrossings, fadeMs, sliceFades,
-  clipMedianHz, median, filtfilt, gaussianSmooth, voicedFrames, F0_MIN_HZ, F0_MAX_HZ,
+  clipMedianHz, median, filtfilt, gaussianSmooth, voicedFrames, F0_MIN_HZ, F0_MAX_HZ, F0_FRAME_MAX_HZ,
 } from '../../src/speech/measure.js';
 import { addVowel, addNoise } from './helpers.js';
 
@@ -26,8 +26,71 @@ test('measureSlice: pitch of a harmonic vowel across the speaking range is withi
   }
 });
 
+test('measureSlice: a high syllable reads its own octave up to 800 Hz (acceptance M2: "er" of mother at 640 Hz)', () => {
+  // The frame tracker stops at 500 Hz (higher ceilings let it lock onto
+  // second harmonics of ordinary frames); the slice's octave test reads a
+  // 500-800 Hz voice as the octave above the tracker's frames.
+  for (const f0 of [520, 580, 640, 700, 780]) {
+    const m = measureSlice(vowelClip(f0), SR, { start: 0.1, end: 0.9 });
+    assert.ok(m.f0_hz != null && Math.abs(m.f0_hz / f0 - 1) < 0.01, `${f0} Hz measured ${m.f0_hz}`);
+    assert.equal(m.f0_confident, true, `${f0} Hz confident`);
+    assert.equal(m.octave_up, true, `${f0} Hz octave_up`);
+  }
+  // A 320 Hz voice is not doubled.
+  const low = measureSlice(vowelClip(320), SR, { start: 0.1, end: 0.9 });
+  assert.ok(Math.abs(low.f0_hz / 320 - 1) < 0.01 && low.octave_up === false, `320 Hz measured ${low.f0_hz}`);
+});
+
+test('measureSlice: confidence drops when the octave is ambiguous', () => {
+  // A 320 Hz tone plus its octave-up partner a little weaker than it: the
+  // 640 Hz periodicity is nearly as strong as the 320 Hz one, so which octave
+  // is heard is a guess. Measured octave ratio 0.96-1.0 (|ratio - 1| <= 0.05).
+  const x = new Float32Array(SR);
+  addVowel(x, SR, { t0: 0.2, t1: 0.8, f0: 320, amp: 0.06, harmonics: 1 });
+  addVowel(x, SR, { t0: 0.2, t1: 0.8, f0: 640, amp: 0.3, harmonics: 6 });
+  addNoise(x, SR, { amp: 0.001 });
+  const m = measureSlice(x, SR, { start: 0.1, end: 0.9 });
+  assert.ok(m.f0_hz != null, 'voiced');
+  assert.equal(m.f0_confident, false, `ambiguous octave: ${m.f0_hz} Hz reported confident`);
+});
+
+/** A formant-shaped vowel (review round 2, .smoke/fix/review-speech/sweep.mjs):
+ *  harmonics of f0 with a 1/h^tilt source through three resonances, 1% vibrato. */
+function formantVowel(f0, F1, tilt, B1, { t0 = 0.2, t1 = 0.8, x = new Float32Array(SR) } = {}) {
+  const res = (f, F, B) => 1 / Math.sqrt((1 - (f / F) ** 2) ** 2 + (f * B / (F * F)) ** 2);
+  const amps = [];
+  for (let h = 1; h * f0 < 5000; h++) amps.push([F1, 2200, 2900].reduce((a, Fi, j) => a * res(h * f0, Fi, [B1, 100, 120][j]), 1) / h ** tilt);
+  const mx = Math.max(...amps);
+  let ph = 0;
+  for (let i = Math.round(t0 * SR); i < t1 * SR; i++) {
+    const t = i / SR;
+    ph += 2 * Math.PI * f0 * (1 + 0.01 * Math.sin(2 * Math.PI * 5 * t)) / SR;
+    let v = 0;
+    for (let h = 1; h <= amps.length; h++) v += amps[h - 1] / mx * Math.sin(h * ph);
+    x[i] += 0.1 * v * Math.min(1, (t - t0) / 0.02, (t1 - t) / 0.02);
+  }
+  addNoise(x, SR, { amp: 0.0005 });
+  return x;
+}
+
+test('measureSlice: a low voice with F1 on its 2nd harmonic is not read an octave up (review round 2)', () => {
+  // The voice band (250-3500 Hz) has no first harmonic for these voices, so
+  // with F1 on H2 it is periodic at half the period: 175 Hz read a confident
+  // 350 Hz, and correct pitches lost confidence. The odd harmonics in the
+  // pitch signal show the frame pitch is right.
+  const m = measureSlice(formantVowel(175, 350, 2, 50), SR, { start: 0.15, end: 0.85 });
+  assert.ok(Math.abs(m.f0_hz / 175 - 1) < 0.01, `175 Hz /i/ measured ${m.f0_hz}`);
+  assert.equal(m.f0_confident, true);
+  assert.equal(m.octave_up, false);
+  // Correct pitches that the voice-band test alone made not confident.
+  for (const [F1, tilt, B1, f0] of [[250, 2, 50, 120], [300, 2, 80, 150], [350, 1.5, 80, 170], [400, 2, 50, 200], [270, 1, 80, 135]]) {
+    const r = measureSlice(formantVowel(f0, F1, tilt, B1), SR, { start: 0.15, end: 0.85 });
+    assert.ok(Math.abs(r.f0_hz / f0 - 1) < 0.01 && r.f0_confident, `F1 ${F1} tilt ${tilt} B1 ${B1}: ${f0} Hz read ${r.f0_hz} confident ${r.f0_confident}`);
+  }
+});
+
 test('measureSlice: pitch outside the tracker range is not reported as in-range nonsense', () => {
-  assert.ok(F0_MIN_HZ === 65 && F0_MAX_HZ === 500);
+  assert.ok(F0_MIN_HZ === 65 && F0_MAX_HZ === 800 && F0_FRAME_MAX_HZ === 500);
   const m = measureSlice(vowelClip(55), SR, { start: 0.1, end: 0.9 });
   // 55 Hz is below the floor: either unvoiced or an octave up (110 Hz), never another interval.
   if (m.f0_hz != null) assert.ok(Math.abs(12 * Math.log2(m.f0_hz / 110)) < 0.5, `55 Hz measured ${m.f0_hz}`);
@@ -72,19 +135,24 @@ test('findAnchor: a quiet click before the vowel does not steal the anchor', () 
   assert.ok(Math.abs(a - 0.3) < 0.006, `anchor ${a}`);
 });
 
-test('findAnchor: the plain steepest gated rise, even when a burst out-rises the vowel', () => {
-  // Spec step 4: "the steepest rise in the envelope". A loud burst 40 ms
-  // before a slow vowel attack is that rise; the slice editor's draggable
-  // anchor, not a heuristic here, moves it to the vowel (see findAnchor).
+test('findAnchor: the vowel onset, even when a burst out-rises the vowel (acceptance M2)', () => {
+  // Owner's decision 2026-12-18: the anchor is the vowel onset. A loud burst
+  // 40 ms before a slow vowel attack used to take the anchor (the plain
+  // steepest gated rise); now the vowel does.
   for (const sr of [44100, 16000, 48000]) {
     const x = new Float32Array(sr);
     addNoise(x, sr, { amp: 0.001 });
     addNoise(x, sr, { t0: 0.26, t1: 0.268, amp: 0.3, seed: 3 });
     addVowel(x, sr, { t0: 0.3, t1: 0.6, f0: 200, amp: 0.3, attackMs: 30 });
     const a = findAnchor(x, sr, 0.2, 0.7);
-    assert.ok(Math.abs(a - 0.26) < 0.01, `${sr} Hz: anchor ${a}`);
+    assert.ok(Math.abs(a - 0.3) < 0.01, `${sr} Hz: anchor ${a}`);
     assert.equal(measureSlice(x, sr, { start: 0.2, end: 0.7 }).anchor, a);
   }
+  // Unvoiced slices keep the steepest rise: the burst alone.
+  const y = new Float32Array(SR);
+  addNoise(y, SR, { amp: 0.001 });
+  addNoise(y, SR, { t0: 0.26, t1: 0.33, amp: 0.3, seed: 3 });
+  assert.ok(Math.abs(findAnchor(y, SR, 0.2, 0.7) - 0.26) < 0.006);
 });
 
 test('findAnchor: dragging a cut 100 ms or more from the anchor leaves it put', () => {
@@ -115,6 +183,18 @@ test('octaveGuard: folds by octaves toward the median, marks low confidence, ski
   assert.deepEqual(syl.map((s) => s.f0_hz), [220, 220, 210, 300, 880, null, 170]);
   assert.deepEqual(syl.map((s) => s.f0_confident), [true, false, false, true, true, false, false]);
   assert.equal(octaveGuard(syl, null), syl);
+  // A pitch whose slice clearly read the upper octave (measureSlice's
+  // octave_up) stays above the median; one below it still folds.
+  const hi = [{ f0_hz: 640, f0_confident: true }, { f0_hz: 640, f0_confident: true }, { f0_hz: 105, f0_confident: true }];
+  octaveGuard(hi, 425, [true, false, true]);
+  assert.deepEqual(hi.map((s) => s.f0_hz), [640, 320, 420]);
+  assert.deepEqual(hi.map((s) => s.f0_confident), [true, false, false]);
+  // ...but only up to 9.5 st: a clear octave-up reading a whole octave over
+  // the median is the guard's classic case and folds (review round 2).
+  const far = [{ f0_hz: 350, f0_confident: true }, { f0_hz: 330, f0_confident: true }];
+  octaveGuard(far, 175, [true, true]);
+  assert.deepEqual(far.map((s) => s.f0_hz), [175, 165]);
+  assert.deepEqual(far.map((s) => s.f0_confident), [false, false]);
 });
 
 test('trimToZeroCrossings: both edges land on a sign change within the search radius', () => {

@@ -11,8 +11,8 @@
 // else the trial's own table CLIP1_SYLLABLES. "App jobs" are the fit jobs the
 // app sends for that clip placed one syllable per beat on the Hyrule Castle
 // grid (core/renderPlan + renderLengths, as ARCHITECTURE "Settled decisions"),
-// plus "of" held for a bar: stretches of 1-4x and 19x / 81x for the 37 ms "of",
-// which the 0.5-3x grid never reaches.
+// plus "of" held for a bar: stretches of 1-3.4x, and 9x / 36x for the 85 ms
+// "of" of the current cut (no lead-in), which the 0.5-3x grid never reaches.
 //
 // Writes everything under out/engine/: one WAV per syllable x shift x stretch,
 // the app-job WAVs (app_*.wav), the listening sheet (WAV + MP3 + index),
@@ -59,7 +59,7 @@ export const CLIP1_SYLLABLES = Object.freeze([
   {
     label: 'moth', start: 0.440, end: 0.795, anchor: 0.476, prior: 0.475,
     evidence: 'Envelope minimum -40.6 dB at 0.449 right before a 18 dB rise to the /a/ vowel (F1 ~850, F2 ~1300 Hz). '
-      + 'The 0.10-0.44 s material is broadband noise with a 260-290 Hz pitch, not the 215 Hz voice, so it is left out. '
+      + 'The 0.10-0.44 s material is broadband noise with a 260-290 Hz pitch, not the ~430 Hz voice, so it is left out. '
       + 'End at the envelope minimum after the voiced "th" (-28.3 dB at 0.790-0.800).',
   },
   {
@@ -74,7 +74,7 @@ export const CLIP1_SYLLABLES = Object.freeze([
   },
   {
     label: 'er', start: 1.487, end: 1.690, anchor: 1.506, prior: 1.53,
-    evidence: 'Voicing resumes ~1.49 (f0 210 Hz) after the closure. Ends where the raw high band starts rising '
+    evidence: 'Voicing resumes ~1.49 (f0 ~420 Hz) after the closure. Ends where the raw high band starts rising '
       + 'into the "s" of son (1.66-1.70) and the separated envelope falls below -29 dB.',
   },
   {
@@ -117,6 +117,87 @@ export function loadTrialSyllables(fixtures = FIXTURES) {
     evidence: `fixtures/clip_c1.json ${s.id} (hand-checked cut)`,
   }));
   return { source: 'fixtures/clip_c1.json', syllables };
+}
+
+/**
+ * The gate's slices: loadTrialSyllables() cut from clip1 by sliceSyllables().
+ * main() and test/engine/trial.test.js both slice through this, so the unit
+ * test measures exactly the geometry the gate reports (they once disagreed:
+ * the test sliced CLIP1_SYLLABLES while the gate sliced clip_c1.json).
+ * @returns {{source: string, syllables: object[], slices: object[]}}
+ */
+export function trialSlices(mono, sr, fixtures = FIXTURES) {
+  const table = loadTrialSyllables(fixtures);
+  return { source: table.source, syllables: table.syllables, slices: sliceSyllables(mono, sr, table.syllables) };
+}
+
+/**
+ * Pass bounds of the measurable criteria (docs/engine-trial.md, "Criteria").
+ * - probeAnchorMaxMs: criterion 2a, the engine's time map on the synthetic
+ *   probe at every job geometry (the bound the synthetic unit tests use).
+ * - realOnsetMaxMs: criterion 2b, a real vowel onset against the same shift
+ *   at 1x, on the syllables with an onset of MIN_ONSET_DEPTH_DB or more.
+ * - probeShiftMaxCents: criterion 3's objective part (the listen decides it).
+ * - medianRatioMax / worstRatioMax: criterion 4, "well under its own
+ *   duration", export config in the Chrome worker, per stretch / any render.
+ */
+export const CRITERIA = Object.freeze({
+  probeAnchorMaxMs: 6,
+  realOnsetMaxMs: 10,
+  probeShiftMaxCents: 6,
+  medianRatioMax: 0.25,
+  worstRatioMax: 0.5,
+});
+
+/** Export-config row of a speed matrix (the config ENGINE_PRESETS ships). */
+const EXPORT_MATRIX_ROW = 'finer HQ reuse';
+
+/**
+ * Verdict per criterion from a trial's results: { pass: boolean|null, ... }
+ * with the numbers it was judged on. null = not judged (no browser run, or
+ * criterion 3, which is a listening gate).
+ */
+export function criterionVerdicts({ summary, rows = [], browser = null }) {
+  const fin = (v) => v != null && Number.isFinite(v);
+  const v = {};
+  if (browser) {
+    const ready = browser.ready || [];
+    const workersOk = ready.length > 0 && ready.every((r) => r.info && r.info.crossOriginIsolated === false);
+    const headersOk = Object.values(browser.headers || {}).every((h) => ['cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy', 'access-control-allow-origin'].every((k) => h[k] == null));
+    const parity = browser.nodeParity || { identical: 0, differing: 1 };
+    const warnings = (browser.consoleWarnings || []).length;
+    v[1] = {
+      pass: workersOk && headersOk && browser.page && browser.page.crossOriginIsolated === false && parity.differing === 0 && parity.identical === summary.jobs && warnings === 0,
+      workersReady: ready.length, headersOk, nodeParity: parity, consoleWarnings: warnings,
+    };
+  } else {
+    v[1] = { pass: null };
+  }
+  v['2a'] = { pass: fin(summary.probeMaxAbsMs) && summary.probeMaxAbsMs <= CRITERIA.probeAnchorMaxMs, probeMaxAbsMs: summary.probeMaxAbsMs, bound: CRITERIA.probeAnchorMaxMs };
+  const over = rows.filter((r) => fin(r.realAnchorErrMs) && Math.abs(r.realAnchorErrMs) > CRITERIA.realOnsetMaxMs)
+    .map((r) => ({ label: r.label, syllable: r.syllable, shift: r.shift, stretch: r.stretch, errMs: r.realAnchorErrMs }));
+  v['2b'] = {
+    pass: summary.realScoredSyllables > 0 ? over.length === 0 : null,
+    realMaxAbsMs: summary.realMaxAbsMs, scoredSyllables: summary.realScoredSyllables, bound: CRITERIA.realOnsetMaxMs, over,
+    // Not part of the verdict: unscored syllables within NEAR_LINE_DB of the
+    // scoring line, and their renders that would exceed the bound if scored.
+    nearLineOver: rows.filter((r) => fin(r.nearLineOnsetErrMs) && Math.abs(r.nearLineOnsetErrMs) > CRITERIA.realOnsetMaxMs)
+      .map((r) => ({ label: r.label, syllable: r.syllable, shift: r.shift, stretch: r.stretch, errMs: r.nearLineOnsetErrMs, depthDb: r.onsetDepthDb })),
+  };
+  v[3] = {
+    pass: null, lengthsExact: summary.lengthsExact, jobs: summary.jobs,
+    objectivePass: summary.lengthsExact === summary.jobs && fin(summary.probeShiftMaxAbsCents) && summary.probeShiftMaxAbsCents <= CRITERIA.probeShiftMaxCents,
+    probeShiftMaxAbsCents: summary.probeShiftMaxAbsCents, bound: CRITERIA.probeShiftMaxCents,
+  };
+  const m = browser && browser.matrix && browser.matrix.configs.find((c) => c.name === EXPORT_MATRIX_ROW);
+  if (m) {
+    const medians = TRIAL_STRETCHES.map((r) => m.perStretch[r].medianRatio);
+    const worst = Math.max(...TRIAL_STRETCHES.map((r) => m.perStretch[r].maxRatio));
+    v[4] = { pass: medians.every((x) => x <= CRITERIA.medianRatioMax) && worst <= CRITERIA.worstRatioMax, medianRatios: medians, worstRatio: worst, bounds: [CRITERIA.medianRatioMax, CRITERIA.worstRatioMax] };
+  } else {
+    v[4] = { pass: null };
+  }
+  return v;
 }
 
 export const TRIAL_SHIFTS = Object.freeze([-7, 0, 7]);
@@ -418,6 +499,14 @@ export function probeShiftErrCents(probeOut, sr, leadIn, semitones) {
 export const MIN_ONSET_DEPTH_DB = 10;
 
 /**
+ * Syllables whose onset depth is within this many dB under MIN_ONSET_DEPTH_DB
+ * are "near the line": not scored for criterion 2b, but their real-onset
+ * error is still measured (row.nearLineOnsetErrMs) and reported, so a small
+ * change to the cut or the envelope cannot flip 2b silently.
+ */
+export const NEAR_LINE_DB = 1;
+
+/**
  * Anchor error on a real syllable in ms (output onset minus input onset), or
  * NaN with `depthDb` when the input has no distinct onset near its anchor
  * (connected speech where voicing runs straight through: er, of, a).
@@ -459,10 +548,15 @@ export function measuredShiftCents(input, output, sr, leadIn, bodyIn, bodyOut, s
   return { errCents: errs.length >= minFrames ? median(errs) : NaN, frames: errs.length, folded };
 }
 
-/** f0 search range for a render shifted by `semitones`: the speaking range moved with the shift. */
-function f0Range(semitones) {
+/**
+ * f0 search range for a render shifted by `semitones`: 150-800 Hz moved with
+ * the shift. clip1's speaker is at about 430 Hz (moth 450, fuck 438, son 427 in
+ * clip_c1.json), with a weak fundamental; the old 65-400 Hz range could not
+ * reach it and locked onto the 215 Hz subharmonic.
+ */
+export function f0Range(semitones) {
   const k = 2 ** (semitones / 12);
-  return { fmin: 65 * k, fmax: 400 * k };
+  return { fmin: 150 * k, fmax: 800 * k };
 }
 
 function fileTag(st, r) {
@@ -497,13 +591,14 @@ function boundaryReport(slices, sr) {
  *    same-shift reference cancels that. Only syllables whose onset rises at
  *    least MIN_ONSET_DEPTH_DB are scored.
  */
-function renderGrid(rb, slices, sr, { quality = 'export', engineConfig, write = false, measureShift = true } = {}) {
+export function renderGrid(rb, slices, sr, { quality = 'export', engineConfig, write = false, measureShift = true } = {}) {
   const rows = [];
   const w = (PROBE_SEARCH_MS * sr) / 1000;
   for (const s of slices) {
     const probe = anchorProbe(s.samples.length, s.leadIn, sr, PROBE_F0);
     const inOnset = onsetCrossing(s.samples, sr, Math.max(0, s.leadIn - w), s.leadIn, Math.min(s.samples.length - 1, s.leadIn + 1.5 * w));
     const scorable = inOnset && inOnset.depthDb >= MIN_ONSET_DEPTH_DB;
+    const nearLine = inOnset && !scorable && inOnset.depthDb >= MIN_ONSET_DEPTH_DB - NEAR_LINE_DB;
     for (const st of TRIAL_SHIFTS) {
       const renders = TRIAL_STRETCHES.map((r) => {
         const bodyOut = Math.round(s.bodyIn * r);
@@ -513,7 +608,7 @@ function renderGrid(rb, slices, sr, { quality = 'export', engineConfig, write = 
         return { r, bodyOut, job, y, renderMs: performance.now() - t0, lr: rb.lastRender };
       });
       const ref = renders.find((x) => x.r === 1);
-      const refOnset = scorable ? onsetCrossing(ref.y, sr, Math.max(0, s.leadIn - w), s.leadIn, Math.min(ref.y.length - 1, s.leadIn + 1.5 * w)) : null;
+      const refOnset = scorable || nearLine ? onsetCrossing(ref.y, sr, Math.max(0, s.leadIn - w), s.leadIn, Math.min(ref.y.length - 1, s.leadIn + 1.5 * w)) : null;
       for (const { r, bodyOut, job, y, renderMs, lr } of renders) {
         const row = {
           syllable: s.index, label: s.label, shift: st, stretch: r,
@@ -525,11 +620,12 @@ function renderGrid(rb, slices, sr, { quality = 'export', engineConfig, write = 
         const py = renderFit(rb, { ...job, samples: probe });
         row.probeAnchorErrMs = round(probeAnchorErrMs(probe, py, sr, s.leadIn, s.bodyIn, bodyOut), 2);
         row.onsetDepthDb = inOnset ? round(inOnset.depthDb, 1) : null;
+        row.realAnchorErrMs = null;
         if (refOnset) {
           const o = onsetCrossing(y, sr, Math.max(0, s.leadIn - w), s.leadIn, Math.min(y.length - 1, s.leadIn + (1.5 * w * bodyOut) / s.bodyIn));
-          row.realAnchorErrMs = o ? round((1000 * (o.at - refOnset.at)) / sr, 2) : null;
-        } else {
-          row.realAnchorErrMs = null;
+          const err = o ? round((1000 * (o.at - refOnset.at)) / sr, 2) : null;
+          if (scorable) row.realAnchorErrMs = err;
+          else row.nearLineOnsetErrMs = err;
         }
         if (measureShift) {
           const m = measuredShiftCents(s.samples, y, sr, s.leadIn, s.bodyIn, bodyOut, st);
@@ -558,19 +654,29 @@ export function gridSummary(rows) {
   const probe = rows.map((r) => r.probeAnchorErrMs).filter(fin);
   const real = rows.filter((r) => fin(r.realAnchorErrMs));
   const byShift = {};
-  for (const st of TRIAL_SHIFTS) byShift[st] = round(Math.max(...rows.filter((r) => r.shift === st).map((r) => abs(r.probeAnchorErrMs))), 1);
+  // Finite values only: a job with no lead-in (clip_c1's "of", anchor at its
+  // start) is not pinned and its probe has no onset to find (NaN).
+  for (const st of TRIAL_SHIFTS) {
+    const v = rows.filter((r) => r.shift === st).map((r) => r.probeAnchorErrMs).filter(fin).map(abs);
+    byShift[st] = v.length ? round(Math.max(...v), 1) : null;
+  }
   const out = {
     jobs: rows.length,
     lengthsExact: rows.filter((r) => r.lengthExact).length,
-    probeMaxAbsMs: round(Math.max(...probe.map(abs)), 1),
-    probeMedianAbsMs: round(median(probe.map(abs)), 1),
+    probeMeasured: probe.length,
+    probeMaxAbsMs: probe.length ? round(Math.max(...probe.map(abs)), 1) : null,
+    probeMedianAbsMs: probe.length ? round(median(probe.map(abs)), 1) : null,
     probeMaxAbsByShift: byShift,
     realScoredSyllables: [...new Set(real.map((r) => r.label + r.syllable))].length,
     realMaxAbsMs: real.length ? round(Math.max(...real.map((r) => abs(r.realAnchorErrMs))), 1) : null,
   };
+  // Unscored syllables just under the 2b line (NEAR_LINE_DB): reported, not judged.
+  const near = rows.filter((r) => fin(r.nearLineOnsetErrMs));
+  out.nearLineSyllables = [...new Set(near.map((r) => `${r.label} ${r.syllable} (${r.onsetDepthDb} dB)`))];
+  out.nearLineMaxAbsMs = near.length ? round(Math.max(...near.map((r) => abs(r.nearLineOnsetErrMs))), 1) : null;
   const shifted = rows.filter((r) => r.shift !== 0);
   if (shifted.some((r) => 'probeShiftErrCents' in r)) {
-    // A body under ~20 ms (clip_c1's 37 ms "of" at 0.5x) leaves no 15 ms f0 frame: not measurable, not an error.
+    // A body under ~20 ms (an earlier 37 ms cut of "of" at 0.5x) leaves no 15 ms f0 frame: not measurable, not an error.
     const ps = shifted.map((r) => r.probeShiftErrCents).filter(fin);
     out.probeShiftMeasured = ps.length;
     out.probeShiftMaxAbsCents = ps.length ? round(Math.max(...ps.map(abs)), 1) : null;
@@ -590,8 +696,9 @@ export const APP_SCENARIOS = Object.freeze({
   'of-held': { title: '"of" held for a bar (Space, Space, H, H, H, Space, X)', events: [[0, 'c1s5'], [1, 'c1s6'], [5, 'c1s7'], [6, null]] },
 });
 
-/** End of the audible part of y[from, from + len) in ms: the last 10 ms window within 20 dB of the loudest. */
-export function audibleEndMs(y, from, len, sr) {
+/** End of the audible part of y[from, from + len) in ms: the last 10 ms window within `db` (20) dB of the loudest. */
+export function audibleEndMs(y, from, len, sr, db = 20) {
+  const lin = 10 ** (-db / 20);
   const w = Math.max(1, Math.round(0.01 * sr));
   let peak = 0, last = -1;
   const rms = [];
@@ -602,7 +709,7 @@ export function audibleEndMs(y, from, len, sr) {
     rms.push(v);
     if (v > peak) peak = v;
   }
-  rms.forEach((v, i) => { if (v >= peak * 0.1) last = i; });
+  rms.forEach((v, i) => { if (v >= peak * lin) last = i; });
   return ((last + 1) * w * 1000) / sr;
 }
 
@@ -666,6 +773,10 @@ export async function appJobs(rb, mono, sr, { write = false } = {}) {
         lengthExact: y.length === leadIn + bodyOut && (!lr || lr.produced === lr.expected), capped: !!(lr && lr.capped),
         renderMs: round(renderMs, 1), renderRatio: round(renderMs / ms(y.length, sr), 3),
         audibleEndMs: round(audibleEndMs(y, leadIn, bodyOut, sr)), idealAudibleEndMs: round(audibleEndMs(ideal, leadIn, bodyOut, sr)),
+        // The same with a 2 dB level tolerance (22 dB below the peak): a slowly
+        // decaying fricative ("tch" of bitch, about -20 dB for 50 ms) moves the
+        // 20 dB line by tens of ms for a 0.5 dB level change.
+        audibleEnd22dBMs: round(audibleEndMs(y, leadIn, bodyOut, sr, 22)),
         t90: round(energyT90(y, leadIn, bodyOut), 3), idealT90: round(energyT90(ideal, leadIn, bodyOut), 3),
         warnings: e.warnings,
       };
@@ -908,8 +1019,25 @@ function fmtMatrixTable(matrix, title) {
   return lines.join('\n');
 }
 
-function writeTables(results) {
+export function writeTables(results) {
   const L = [];
+  if (results.verdicts) {
+    const word = (p) => (p === null ? 'not judged here' : p ? 'pass' : 'FAIL');
+    L.push('### Criterion verdicts (bounds in CRITERIA, tools/engine-trial.mjs)', '', '| Criterion | Verdict | Judged on |', '| --- | --- | --- |');
+    for (const k of ['1', '2a', '2b', '3', '4'].filter((x) => x in results.verdicts)) {
+      const v = results.verdicts[k];
+      const { pass, ...rest } = v;
+      L.push(`| ${k} | ${word(pass)} | \`${JSON.stringify(rest)}\` |`);
+    }
+    L.push('', '### Real vowel onset, every scored render (ms, against the same shift at 1x)', '', '| # | Label | Shift st | Stretch | Real onset error ms |', '| --- | --- | --- | --- | --- |');
+    for (const r of results.grid.filter((x) => x.realAnchorErrMs != null)) L.push(`| ${r.syllable} | ${r.label} | ${r.shift} | ${r.stretch} | ${r.realAnchorErrMs} |`);
+    const near = results.grid.filter((x) => x.nearLineOnsetErrMs != null);
+    if (near.length) {
+      L.push('', `### Near the scoring line: onset within ${NEAR_LINE_DB} dB under ${MIN_ONSET_DEPTH_DB} dB (not scored, not judged; ms, against the same shift at 1x)`, '', '| # | Label | Onset depth dB | Shift st | Stretch | Onset error ms | Over the 2b bound if scored |', '| --- | --- | --- | --- | --- | --- | --- |');
+      for (const r of near) L.push(`| ${r.syllable} | ${r.label} | ${r.onsetDepthDb} | ${r.shift} | ${r.stretch} | ${r.nearLineOnsetErrMs} | ${Math.abs(r.nearLineOnsetErrMs) > CRITERIA.realOnsetMaxMs ? 'yes' : 'no'} |`);
+    }
+    L.push('');
+  }
   L.push('### Syllable boundaries (clip1.wav)', '', '| # | Label | Start s | End s | Length ms | Anchor s | Detector anchor s | Prior anchor s | f0 Hz |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const b of results.boundaries) L.push(`| ${b.index} | ${b.label} | ${b.start.toFixed(3)} | ${b.end.toFixed(3)} | ${b.durMs} | ${b.anchor.toFixed(3)} | ${b.detectorAnchor.toFixed(3)} | ${b.prior ?? '-'} | ${b.f0Hz} |`);
   L.push('', '### Anchor error by engine config (72 job geometries: 8 syllables x shifts -7/0/+7 x stretches 0.5/1/3)', '',
@@ -920,7 +1048,7 @@ function writeTables(results) {
   for (const b of results.boundaries) {
     const rows = results.grid.filter((r) => r.syllable === b.index);
     const g = gridSummary(rows);
-    L.push(`| ${b.index} | ${b.label} | ${rows[0].onsetDepthDb} | ${g.lengthsExact}/${g.jobs} | ${g.probeMaxAbsMs} | ${g.realMaxAbsMs ?? 'not scored'} | ${g.probeShiftMaxAbsCents} | ${g.realShiftMeasured}/${g.realShiftOf}, ${g.realShiftMaxAbsCents ?? '-'} |`);
+    L.push(`| ${b.index} | ${b.label} | ${rows[0].onsetDepthDb} | ${g.lengthsExact}/${g.jobs} | ${g.probeMaxAbsMs ?? 'not measured (no lead-in)'} | ${g.realMaxAbsMs ?? 'not scored'} | ${g.probeShiftMaxAbsCents} | ${g.realShiftMeasured}/${g.realShiftOf}, ${g.realShiftMaxAbsCents ?? '-'} |`);
   }
   if (results.appJobs) L.push('', ...appJobsTable(results.appJobs));
   L.push('', fmtMatrixTable(results.speedNode, 'Speed matrix, Node ' + process.version));
@@ -938,11 +1066,11 @@ function stripApp(app) {
 
 function appJobsTable(app) {
   const L = ['### App jobs: clip_c1 on Hyrule Castle (core/renderPlan + renderLengths, preview quality)', '',
-    '| Scenario | Syllable | body in ms | body out ms | stretch | shift st | length exact | capped | render ms (ratio) | audible to ms (ideal) | zero tail: audible to ms | t90 % (ideal) |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'];
+    '| Scenario | Syllable | body in ms | body out ms | stretch | shift st | length exact | capped | render ms (ratio) | audible to ms (ideal) | audible to ms at -22 dB | zero tail: audible to ms | t90 % (ideal) |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'];
   for (const sc of app) {
     for (const j of sc.jobs) {
-      L.push(`| ${sc.scenario} | ${j.syllableId} ${j.label} | ${j.bodyInMs} | ${j.bodyOutMs} | ${j.stretch} | ${j.shift} | ${j.lengthExact ? 'yes' : 'NO'} | ${j.capped ? 'yes' : 'no'} | ${j.renderMs} (${j.renderRatio}) | ${j.audibleEndMs} (${j.idealAudibleEndMs}) | ${j.zeroTailAudibleEndMs ?? '-'} | ${Math.round(100 * j.t90)} (${Math.round(100 * j.idealT90)}) |`);
+      L.push(`| ${sc.scenario} | ${j.syllableId} ${j.label} | ${j.bodyInMs} | ${j.bodyOutMs} | ${j.stretch} | ${j.shift} | ${j.lengthExact ? 'yes' : 'NO'} | ${j.capped ? 'yes' : 'no'} | ${j.renderMs} (${j.renderRatio}) | ${j.audibleEndMs} (${j.idealAudibleEndMs}) | ${j.audibleEnd22dBMs} | ${j.zeroTailAudibleEndMs ?? '-'} | ${Math.round(100 * j.t90)} (${Math.round(100 * j.idealT90)}) |`);
     }
   }
   return L;
@@ -969,8 +1097,8 @@ async function main(argv) {
   fs.mkdirSync(OUT, { recursive: true });
   const { sampleRate: sr, channels } = readWav(fs.readFileSync(clipPath));
   const mono = channels[0];
-  const table = loadTrialSyllables();
-  const slices = sliceSyllables(mono, sr, table.syllables);
+  const table = trialSlices(mono, sr);
+  const { slices } = table;
   const boundaries = boundaryReport(slices, sr);
   console.log(`Syllables (clip1.wav, from ${table.source}):`);
   for (const b of boundaries) console.log(`  #${b.index} ${b.label.padEnd(6)} ${b.start.toFixed(3)}-${b.end.toFixed(3)} (${b.durMs} ms) anchor ${b.anchor.toFixed(3)} detector ${b.detectorAnchor.toFixed(3)} prior ${b.prior ?? '-'} f0 ${b.f0Hz} Hz`);
@@ -1049,6 +1177,9 @@ async function main(argv) {
     log(`Chrome: ready ${JSON.stringify(b.ready && b.ready.map((r) => r.info ? { compileMs: round(r.info.compileMs, 1), readyMs: round(r.info.readyMs, 1), coi: r.info.crossOriginIsolated } : r))}`);
     log(`Chrome: renders identical to Node ${b.nodeParity.identical}/${b.nodeParity.identical + b.nodeParity.differing}; console warnings ${b.consoleWarnings.length}`);
   }
+  results.criteria = CRITERIA;
+  results.verdicts = criterionVerdicts({ summary: results.summary, rows: grid, browser: results.browser || null });
+  for (const [k, v] of Object.entries(results.verdicts)) log(`Criterion ${k}: ${v.pass === null ? 'not judged here' : v.pass ? 'PASS' : 'FAIL'} ${JSON.stringify(v)}`);
   results.totalSeconds = round((performance.now() - t0) / 1000, 1);
   fs.writeFileSync(path.join(OUT, 'trial-results.json'), JSON.stringify(results, null, 2));
   writeTables(results);

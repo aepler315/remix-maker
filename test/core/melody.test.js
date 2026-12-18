@@ -77,12 +77,14 @@ test('notesInRange: notes overlapping a span, for the overlay', () => {
   assert.deepEqual(notesInRange(notes, 9, 10), []);
 });
 
-test('resolveMelodyNotes: MIDI notes win; a MIDI source with nothing loaded gives none; else detected', () => {
+test('resolveMelodyNotes: MIDI notes win; source None (null) or an unloaded MIDI gives none; "detected" gives detected', () => {
   const song = { melody: [{ start_beat: 0, end_beat: 1, midi: 62, confidence: 0.8 }] };
   const p = createProject({ clipIds: ['c1'] });
   const midi = [{ start_beat: 0, end_beat: 4, midi: 65, confidence: 1 }];
   assert.equal(resolveMelodyNotes({ project: p, song, midiNotes: midi }), midi);
-  assert.equal(resolveMelodyNotes({ project: p, song }).length, 1, 'source null → detected');
+  // Acceptance M6: the Mix screen's None promises the Chord target.
+  assert.deepEqual(resolveMelodyNotes({ project: p, song }), [], 'source null (None) → no notes');
+  assert.equal(resolveMelodyNotes({ song }).length, 1, 'no project (standalone pitchTarget) → detected');
   p.melody.source = 'midi';
   assert.deepEqual(resolveMelodyNotes({ project: p, song }), []);
   p.melody.source = 'detected';

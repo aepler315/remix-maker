@@ -42,17 +42,20 @@
 .clips-screen.no-clip .clips-timeline { opacity: .35; }
 
 /* ---- slice table ---- */
-.slices-table-wrap { flex: 0 1 auto; max-height: 30vh; min-height: 92px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); scrollbar-width: thin; }
+/* A fixed height, at least the 8 rows of a typical clip (29 px each plus the
+   header): adding a region row must not resize the waveform under the mouse. */
+.slices-table-wrap { flex: 0 1 auto; height: max(30vh, 266px); min-height: 92px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); scrollbar-width: thin; }
 .slices-table { font-size: 13px; }
 .slices-table th { position: sticky; top: 0; background: var(--panel); z-index: 1; padding: 5px 8px; }
-.slices-table td { padding: 2px 8px; height: 30px; }
+/* table.data (styles.css) pads cells 6px; the slice rows stay compact. */
+table.data.slices-table td { padding: 1px 8px; height: 29px; }
 .slices-table tbody tr { cursor: pointer; }
 .slices-table tbody tr:hover { background: var(--panel-2); }
 .slices-table tbody tr.selected { background: rgba(90, 169, 255, .12); box-shadow: inset 3px 0 0 var(--accent); }
 .slices-table .syl-label { font-weight: 650; }
 .slices-table .region-tag { display: inline-block; padding: 0 5px; border-radius: 4px; background: var(--line); color: var(--muted); font-size: 11px; }
 .slices-table .region-row td { color: var(--muted); }
-.slices-table input { padding: 2px 6px; font-size: 13px; }
+.slices-table input { padding: 1px 6px; font-size: 13px; height: 25px; box-sizing: border-box; }
 .slices-table .note-input { width: 112px; font-variant-numeric: tabular-nums; }
 .slices-table .note-input.manual { color: var(--accent); border-color: rgba(90, 169, 255, .55); }
 .slices-table .note-input.lowconf { color: var(--warn); }
@@ -70,14 +73,19 @@
 .clips-hints .hint-list { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; flex: 1 1 auto; min-width: 0; }
 .clips-hints .hint { flex: none; }
 .clips-hints .hint kbd { margin-right: 2px; }
+.clips-hints .hint-short { display: none; }
 .clips-hints .readout { flex: none; color: var(--text); font-variant-numeric: tabular-nums; min-width: 16ch; text-align: right; }
 
 @media (max-width: 1500px) {
   .clips-screen { padding: 8px 10px 6px; gap: 7px; }
   .clips-hints { font-size: 11px; gap: 4px 10px; }
+  /* One line of hints at 1366x768: shorter key names, tighter gaps. */
+  .clips-hints .hint-list { gap: 2px 10px; }
+  .clips-hints .hint-long { display: none; }
+  .clips-hints .hint-short { display: inline; }
   .slices-table .note-input { width: 100px; }
 }
 @media (max-height: 820px) {
-  .slices-table-wrap { max-height: 26vh; }
+  .slices-table-wrap { height: max(26vh, 266px); }
   .clips-timeline { min-height: 190px; }
 }

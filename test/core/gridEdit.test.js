@@ -218,10 +218,10 @@ test('setDownbeat extends into a pickup and a flagless tail', () => {
   assert.deepEqual(downs(setDownbeat(flagged(10, []), 2, 4).beats), [2, 6]);
 });
 
-test('dragBeat with no pins re-interpolates against the grid ends', () => {
+test('dragBeat linear mode with no pins re-interpolates against the grid ends', () => {
   const b = grid(11);
   const pins = new Set();
-  const r = dragBeat(b, 5, 2.7, pins);
+  const r = dragBeat(b, 5, 2.7, pins, { mode: 'linear' });
   assert.equal(pins.size, 0, 'input set untouched');
   assert.deepEqual([...r.pinned], [5]);
   assert.equal(r.beats[0].t, 0, 'first beat is a fixed anchor');
@@ -233,9 +233,9 @@ test('dragBeat with no pins re-interpolates against the grid ends', () => {
   assertValidGrid(r.beats);
 });
 
-test('dragBeat only touches beats between the nearest pins', () => {
+test('dragBeat linear mode only touches beats between the nearest pins', () => {
   const b = driftGrid(30);
-  const r1 = dragBeat(b, 10, b[10].t + 0.05, new Set([4, 20]));
+  const r1 = dragBeat(b, 10, b[10].t + 0.05, new Set([4, 20]), { mode: 'linear' });
   for (let j = 0; j <= 4; j++) assert.equal(r1.beats[j].t, b[j].t);
   for (let j = 20; j < 30; j++) assert.equal(r1.beats[j].t, b[j].t);
   // Linear in index between pin 4 and the dragged beat.
@@ -244,7 +244,7 @@ test('dragBeat only touches beats between the nearest pins', () => {
     assert.ok(Math.abs(r1.beats[j].t - want) < 1e-12);
   }
   // A second drag uses the first as a pin.
-  const r2 = dragBeat(r1.beats, 15, r1.beats[15].t - 0.03, r1.pinned);
+  const r2 = dragBeat(r1.beats, 15, r1.beats[15].t - 0.03, r1.pinned, { mode: 'linear' });
   assert.deepEqual([...r2.pinned].sort((x, y) => x - y), [4, 10, 15, 20]);
   for (let j = 0; j <= 10; j++) assert.equal(r2.beats[j].t, r1.beats[j].t);
   for (let j = 20; j < 30; j++) assert.equal(r2.beats[j].t, b[j].t);
@@ -270,7 +270,8 @@ test('dragBeat clamps instead of crossing a pin, and handles the grid ends', () 
 
   const tooFar = dragBeat(b, 0, 99, new Set());
   assertValidGrid(tooFar.beats);
-  assert.equal(tooFar.warnings.length, 1);
+  // The clamp warning; the default taper may add its straight-line fallback.
+  assert.match(tooFar.warnings[0], /clamped/);
 
   const outside = dragBeat(b, 40, 1, new Set());
   assert.equal(outside.warnings.length, 1);

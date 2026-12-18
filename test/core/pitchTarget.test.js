@@ -214,3 +214,25 @@ test('PitchContext gives the same answers as single calls (render-plan fast path
     assert.deepEqual(a, b, `${mode} @ ${pos}`);
   }
 });
+
+test('Melody source None: pitchTarget with the project matches the plan (chord-fallback), review finding', () => {
+  const song = makeSong();
+  // Beat 0.5 has a confident detected note (D5): with no project it is used.
+  assert.equal(pt('melody', 0.5).usedMode, 'melody');
+  // The inspector passes state.melodyNotes, null for source None. With the
+  // project, null follows melody.source as buildRenderPlan does.
+  const none = pt('melody', 0.5, song, { melodyNotes: null, project: { melody: { source: null } } });
+  assert.equal(none.usedMode, 'chord-fallback');
+  assert.equal(none.reason, 'no melody note');
+  assert.equal(none.targetMidi, pt('chord', 0.5, song).targetMidi, 'the Chord target');
+  // MIDI chosen but not loaded: also no notes.
+  assert.equal(pt('melody', 0.5, song, { project: { melody: { source: 'midi' } } }).usedMode, 'chord-fallback');
+  // Detected: the detected melody, as before.
+  assert.equal(pt('melody', 0.5, song, { project: { melody: { source: 'detected' } } }).usedMode, 'melody');
+  // Notes passed in always win.
+  const notes = [{ start_beat: 0, end_beat: 1, midi: 65, confidence: 1 }];
+  assert.equal(pt('melody', 0.5, song, { melodyNotes: notes, project: { melody: { source: null } } }).usedMode, 'melody');
+  // The same through PitchContext.
+  const ctx = new PitchContext({ song, project: { melody: { source: null } } });
+  assert.equal(pitchTargetIn(ctx, { mode: 'melody', syllable: MOTH, pos: 0.5 }).usedMode, 'chord-fallback');
+});

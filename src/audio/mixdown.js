@@ -36,6 +36,17 @@
 
 const DEFAULT_LIMITER = Object.freeze({ ceilingDb: -1, lookaheadMs: 5, releaseMs: 100 });
 const SAFETY_LIMITER = Object.freeze({ ceilingDb: -0.1, lookaheadMs: 5, releaseMs: 100 });
+/**
+ * An explicit master stage (masterLimiter true/options) is reported when it
+ * holds more than MASTER_WARN_DB of reduction for MASTER_WARN_SEC or longer,
+ * or reaches MASTER_WARN_PEAK_DB at all. A few milliseconds just over 1 dB on
+ * a transient is the stage doing its job; seconds of it is the song squashed.
+ */
+export const MASTER_WARN_DB = 1;
+export const MASTER_WARN_SEC = 0.5;
+export const MASTER_WARN_PEAK_DB = 3;
+/** limitInPlace counts output samples whose gain is below this (−1 dB) as `reduced`. */
+const REDUCED_GAIN = 10 ** (-1 / 20);
 
 /** dB → linear gain; −Infinity gives 0. */
 export function dbToGain(db) {
@@ -71,7 +82,8 @@ export function dbToGain(db) {
  *            stereo-linked, to −0.1 dBFS and add a warning; otherwise leave
  *            it bit-exact.
  *   true or options — always run a stereo-linked master limiter (−1 dBFS
- *            unless overridden).
+ *            unless overridden); a warning reports it when it holds more
+ *            than 1 dB for 0.5 s or more, or reaches 3 dB at all.
  *   false  — no master stage; a sum over full scale is returned as is, with
  *            a warning.
  * @returns {{ channels: [Float32Array, Float32Array], offsetSec: number, sampleRate: number,
@@ -82,7 +94,9 @@ export function dbToGain(db) {
  *   master: stats of the master stage when it ran (always with true/options;
  *     with 'auto' only when the sum went over), else null.
  *   warnings: human-readable notes for a badge; empty when nothing was off.
- *   LimiterStats: { minGain, prePeak, clamped, inputPeak } from limitInPlace.
+ *   LimiterStats: { minGain, prePeak, clamped, inputPeak, reduced } from limitInPlace;
+ *     `master` adds gainReductionDb (20·log10 minGain, ≤ 0), reducedSec
+ *     (output time with more than 1 dB of reduction) and ceilingDb.
  */
 export function mixdown({
   bed = null,
@@ -227,11 +241,30 @@ export function mixdown({
       : { ...DEFAULT_LIMITER, ...(typeof masterLimiter === 'object' ? masterLimiter : {}) };
     result.master = limitInPlace([L, R], sr, opts);
     result.peak = Math.max(peakAbs(L), peakAbs(R));
+    // How hard the master stage worked: the deepest gain reduction (dB, ≤ 0)
+    // and how long it held more than 1 dB of it (seconds of output).
+    result.master.gainReductionDb = result.master.minGain < 1 ? 20 * Math.log10(result.master.minGain) : 0;
+    result.master.reducedSec = result.master.reduced / sr;
+    result.master.ceilingDb = opts.ceilingDb;
     if (auto) warnings.push(`mix peaked at ${fmtDb(before)} dBFS; safety limiter held it to ${fmtDb(result.peak)} dBFS`);
+    else if (result.master.gainReductionDb <= -MASTER_WARN_PEAK_DB
+      || (result.master.gainReductionDb <= -MASTER_WARN_DB && result.master.reducedSec >= MASTER_WARN_SEC)) {
+      // An always-on master stage is still an intervention: say how much it took.
+      const gr = -result.master.gainReductionDb;
+      const secs = result.master.reducedSec;
+      const tot = outLen / sr;
+      warnings.push(`master limiter reduced the mix by up to ${gr.toFixed(1)} dB`
+        + (secs > 0 ? ` (more than 1 dB for ${fmtSec(secs)} of ${fmtSec(tot)})` : '')
+        + `; lower the song or vocal level to avoid it`);
+    }
   } else if (result.peak > 1) {
     warnings.push(`mix peaks at ${fmtDb(result.peak)} dBFS and will clip`);
   }
   return result;
+}
+
+function fmtSec(t) {
+  return t >= 10 ? `${t.toFixed(0)} s` : t >= 1 ? `${t.toFixed(1)} s` : `${t.toFixed(2)} s`;
 }
 
 function fmtDb(v) {
@@ -375,7 +408,8 @@ function applyDuck(L, R, { s, e }, floor, attackN, releaseN) {
  *   with one linked gain (detection on max |L|, |R|, so the image never shifts)
  * @param {number} sampleRate
  * @param {{ceilingDb?: number, lookaheadMs?: number, releaseMs?: number}} [opts]
- * @returns {{ minGain: number, prePeak: number, clamped: number, inputPeak: number }}
+ * @returns {{ minGain: number, prePeak: number, clamped: number, inputPeak: number, reduced: number }}
+ *   reduced: output samples (per channel) with more than 1 dB of gain reduction.
  *   inputPeak: max |sample| before limiting. prePeak: the largest |output| before the safety clamp, over the samples
  *   the limiter processed (idle stretches are skipped untouched, and are
  *   below the ceiling by definition). clamped: samples the clamp had to fix.
@@ -390,7 +424,7 @@ export function limitInPlace(x, sampleRate, { ceilingDb = -1, lookaheadMs = 5, r
   const ceil32 = float32AtOrBelow(ceil);
   const N = a0.length;
   const peak = a1 ? Math.max(peakAbs(a0), peakAbs(a1)) : peakAbs(a0);
-  const stats = { minGain: 1, prePeak: 0, clamped: 0, inputPeak: peak };
+  const stats = { minGain: 1, prePeak: 0, clamped: 0, inputPeak: peak, reduced: 0 };
   if (peak <= ceil32) {
     stats.prePeak = peak;
     return stats;
@@ -415,7 +449,7 @@ export function limitInPlace(x, sampleRate, { ceilingDb = -1, lookaheadMs = 5, r
   let sum = 0;
   let env = 1;
   let ones = 0; // consecutive steps with env === 1; ≥ L means the box is all ones
-  const st = new Float64Array(3); // minGain, prePeak, clamped
+  const st = new Float64Array(4); // minGain, prePeak, clamped, reduced
   st[0] = 1;
   const invL = 1 / L;
   const overshoot = ceil * (1 + 1e-9);
@@ -500,24 +534,27 @@ export function limitInPlace(x, sampleRate, { ceilingDb = -1, lookaheadMs = 5, r
 
     // Apply: step b+i drives output b+i−L+1.
     const i0 = b >= L1 ? 0 : L1 - b;
-    applyGain(a0, gbuf, b - L1, i0, len, ceil32, overshoot, st);
-    if (a1 !== null) applyGain(a1, gbuf, b - L1, i0, len, ceil32, overshoot, st);
+    applyGain(a0, gbuf, b - L1, i0, len, ceil32, overshoot, st, true);
+    if (a1 !== null) applyGain(a1, gbuf, b - L1, i0, len, ceil32, overshoot, st, false);
     b += len;
   }
   stats.minGain = st[0];
   stats.prePeak = st[1];
   stats.clamped = st[2];
+  stats.reduced = st[3];
   return stats;
 }
 
 /** One block of limiter output: ch[off+i] ×= g[i] for i in [i0, len), with the safety clamp. */
-function applyGain(ch, g, off, i0, len, ceil32, overshoot, st) {
+function applyGain(ch, g, off, i0, len, ceil32, overshoot, st, count) {
   let minGain = st[0];
   let prePeak = st[1];
   let clamped = st[2];
+  let reduced = st[3];
   for (let i = i0; i < len; i++) {
     const gi = g[i];
     if (gi < minGain) minGain = gi;
+    if (count && gi < REDUCED_GAIN) reduced++;
     const k = off + i;
     let y = ch[k] * gi;
     if (y !== y) y = 0;
@@ -533,6 +570,7 @@ function applyGain(ch, g, off, i0, len, ceil32, overshoot, st) {
   st[0] = minGain;
   st[1] = prePeak;
   st[2] = clamped;
+  st[3] = reduced;
 }
 
 /**

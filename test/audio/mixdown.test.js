@@ -474,12 +474,38 @@ test('master safety (default) holds a hot bed + vocal sum below full scale; fals
   const safe = mixdown({ bed, entries, sampleRate: SR, masterLimiter: true });
   assert.ok(safe.peak <= CEIL);
   assert.equal(safe.master.clamped, 0);
-  assert.deepEqual(safe.warnings, []);
+  // An always-on master stage is reported once it takes 1 dB or more (M7: it used to be silent).
+  assert.ok(safe.master.gainReductionDb < -4, `${safe.master.gainReductionDb}`);
+  assert.equal(safe.warnings.length, 1);
+  assert.match(safe.warnings[0], /^master limiter reduced the mix by up to \d+\.\d dB \(more than 1 dB for [\d.]+ s of [\d.]+ s\); lower the song or vocal level to avoid it$/);
   const custom = mixdown({ bed, entries, sampleRate: SR, masterLimiter: { ceilingDb: -0.3 } });
   assert.ok(custom.peak <= dbToGain(-0.3) && custom.peak > CEIL);
   // A 24-bit file of the default mix has no sample at a full-scale code.
   const enc = encodeWav(auto.channels, SR, { bitDepth: 24 });
   for (const ch of decodeWav(enc).channels) assert.ok(peak(ch) < 8388607 / 8388608);
+});
+
+test('masterLimiter true: a positive song gain that the limiter squashes is reported with its gain reduction (M7 n3)', () => {
+  const n = SR * 3;
+  const bed = { channels: [tone(n, 220, 0.79)], sampleRate: SR };
+  const entries = [{ startSec: 1, samples: new Float32Array(SR / 2).fill(0.05) }];
+  const at = (songGainDb) => mixdown({ bed, entries, sampleRate: SR, songGainDb, duckDb: 3, masterLimiter: true });
+  const zero = at(0);
+  assert.deepEqual(zero.warnings, [], 'song 0 dB: the bed peaks under the ceiling, nothing to report');
+  assert.equal(zero.master.gainReductionDb, 0);
+  assert.equal(zero.master.reduced, 0);
+  for (const [g, lo, hi] of [[6, -5.5, -4.5], [12, -11.5, -10.5]]) {
+    const r = at(g);
+    assert.ok(r.master.gainReductionDb > lo && r.master.gainReductionDb < hi, `song +${g}: ${r.master.gainReductionDb}`);
+    // Limited by more than 1 dB nearly throughout (the bed is a steady tone).
+    assert.ok(r.master.reducedSec > 2.5 && r.master.reducedSec <= 3, `song +${g}: ${r.master.reducedSec}`);
+    assert.equal(r.warnings.length, 1, `song +${g}: ${r.warnings}`);
+    assert.match(r.warnings[0], new RegExp(`^master limiter reduced the mix by up to ${(-r.master.gainReductionDb).toFixed(1)} dB`));
+  }
+  // A touch under 1 dB is the stage doing its normal job: no warning, but the figure is there.
+  const light = mixdown({ bed: { channels: [tone(n, 220, 0.95)], sampleRate: SR }, sampleRate: SR, masterLimiter: true });
+  assert.ok(light.master.gainReductionDb < 0 && light.master.gainReductionDb > -1, `${light.master.gainReductionDb}`);
+  assert.deepEqual(light.warnings, []);
 });
 
 // --- ducking -------------------------------------------------------------------
@@ -664,4 +690,19 @@ test('fixture: clip1 slices over Hyrule Castle (real-data timing and post-sum pe
     rows.push(`${label} ${db(off.peak)} → ${db(def.peak)} dBFS`);
   }
   t.diagnostic(`peak without → with the default safety stage: ${rows.join('; ')}`);
+});
+
+test('masterLimiter true: a brief transient just over 1 dB is not a warning; sustained or deep reduction is', () => {
+  const n = SR * 4;
+  const bed = new Float32Array(n);
+  for (let i = 0; i < n; i++) bed[i] = 0.5 * Math.sin((2 * Math.PI * 110 * i) / SR);
+  const click = (amp, len) => { const b = bed.slice(); for (let i = SR; i < SR + len; i++) b[i] = amp * Math.sign(b[i] || 1); return { channels: [b], sampleRate: SR }; };
+  const brief = mixdown({ bed: click(1.03, 300), sampleRate: SR, masterLimiter: true });
+  assert.ok(brief.master.gainReductionDb < -1 && brief.master.gainReductionDb > -3, `${brief.master.gainReductionDb}`);
+  assert.ok(brief.master.reducedSec < 0.5);
+  assert.deepEqual(brief.warnings, [], 'a 7 ms transient 1.3 dB over is the limiter doing its job');
+  const deep = mixdown({ bed: click(4, 300), sampleRate: SR, masterLimiter: true });
+  assert.ok(deep.master.gainReductionDb < -3);
+  assert.equal(deep.warnings.length, 1);
+  assert.match(deep.warnings[0], /^master limiter reduced the mix by up to \d+\.\d dB \(more than 1 dB for 0\.\d\d s of 4\.0 s\)/);
 });

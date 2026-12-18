@@ -20,7 +20,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openFixtureProject, checker, ROOT, OUT } from './lib.mjs';
 
-const PORT = 8143;
+// E2E_PORT or --port=N lets a fixer run this beside the track's own run on 8143.
+const PORT = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7)) || Number(process.env.E2E_PORT) || 8143;
 const HEADED = process.argv.includes('--headed');
 const TOL_S = 0.030;
 const c = checker('clips');
@@ -30,6 +31,37 @@ const AUTO = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/clip_c1_auto.j
 const WHISPER = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/vox_align_whisper.json'), 'utf8'));
 const HAND_LABELS = HAND.syllables.map((s) => s.label);
 const HAND_CUTS = HAND.syllables.slice(1).map((s) => s.start);
+const AUTO_CUTS = AUTO.syllables.filter((s) => (s.kind ?? 'word') === 'word').slice(1).map((s) => s.start);
+
+/**
+ * The hand edits that turn the automatic proposal into the hand cuts, derived
+ * from the two fixtures (they change when proposeCuts or the hand cuts do):
+ * an auto cut within TOL_S of a hand cut stays; an unmatched auto cut is
+ * dragged to the nearest unmatched hand cut that lies between its auto
+ * neighbours, else merged away (its ×); a hand cut left over is clicked in.
+ */
+function handPlan(auto, hand, tol) {
+  const matchedA = new Set(), matchedH = new Set();
+  for (let i = 0; i < auto.length; i++) {
+    const j = hand.findIndex((h, k) => !matchedH.has(k) && Math.abs(h - auto[i]) <= tol);
+    if (j >= 0) { matchedA.add(i); matchedH.add(j); }
+  }
+  const merges = [], drags = [];
+  for (let i = 0; i < auto.length; i++) {
+    if (matchedA.has(i)) continue;
+    const lo = i ? auto[i - 1] : -Infinity, hi = i + 1 < auto.length ? auto[i + 1] : Infinity;
+    let best = -1;
+    hand.forEach((h, k) => {
+      if (matchedH.has(k) || h <= lo + 0.03 || h >= hi - 0.03 || Math.abs(h - auto[i]) > 0.15) return;
+      if (best < 0 || Math.abs(h - auto[i]) < Math.abs(hand[best] - auto[i])) best = k;
+    });
+    if (best >= 0) { matchedH.add(best); drags.push({ from: auto[i], to: hand[best] }); } else merges.push(auto[i]);
+  }
+  const adds = hand.filter((_, k) => !matchedH.has(k));
+  return { merges, drags, adds };
+}
+const PLAN = handPlan(AUTO_CUTS, HAND_CUTS, TOL_S);
+const HAND_START = HAND.syllables[0].start;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const near = (a, b, tol) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol;
@@ -82,31 +114,50 @@ try {
   let j = await clip();
   c.eq(words(j).map((s) => s.label), HAND_LABELS, 'auto proposal: 8 word slices labelled from the transcript');
   c.ok(cutsOf(j).every((x, i) => near(x, AUTO.syllables[i + 1].start, 1e-6)), 'the screen opened on the auto cuts');
-  c.ok((await page.textContent('.count-chip')).includes('✓'), 'count chip: 8 labels · 8 slices ✓');
+  const chipState = async () => page.evaluate(() => { const e = document.querySelector('.count-chip'); return { text: e.textContent, cls: e.className, reviewed: Number(e.dataset.reviewed), title: e.title }; });
+  const N = HAND_LABELS.length;
+  {
+    // Regression (accept M2 / journey): equal counts are not "slicing done".
+    const k = await chipState();
+    report.chipOnOpen = k;
+    c.ok(k.text === `${N} labels · ${N} slices` && !k.cls.includes('good') && !k.cls.includes('warn') && k.reviewed === 0,
+      `count chip on the unedited proposal is neutral, no ✓ ("${k.text}", class "${k.cls}", ${k.reviewed} reviewed)`);
+  }
   await t.shot('clips-1920-auto');
 
   // ---- 1. auto → hand cuts by real input ----------------------------------------
   const t0 = Date.now();
   let g = await geo();
-  for (const sec of [0.556, 2.718]) {
+  report.handPlan = PLAN;
+  for (const sec of PLAN.merges) {
     const h = await nearestCut(sec);
     await act(`× on the cut at ${h.t.toFixed(3)} s (merge)`, () => page.mouse.click(X(g, h.t), g.waveY + 3 + 7));
+    if (sec === PLAN.merges[0]) {
+      // Review keys are the slice edges: one hand edit marks only the slice it made.
+      const k = await chipState();
+      c.eq(k.reviewed, 1, `one merge marks one slice as looked at (edges stable through the rebuild): ${k.reviewed}`);
+    }
   }
   j = await clip();
-  c.eq(words(j).length, 6, 'two × clicks merged: 6 word slices');
-  c.ok((await page.getAttribute('.count-chip', 'class')).includes('warn'), 'count chip warns on a mismatch (8 labels · 6 slices)');
-  c.ok((await page.textContent('.count-chip')).includes('2 labels left over'), `mismatch text: "${await page.textContent('.count-chip')}"`);
-  {
-    const h = await nearestCut(1.78);
+  const afterMerges = AUTO_CUTS.length + 1 - PLAN.merges.length;
+  c.eq(words(j).length, afterMerges, `${PLAN.merges.length} × clicks merged: ${afterMerges} word slices`);
+  if (afterMerges !== N) {
+    const k = await chipState();
+    c.ok(k.cls.includes('warn'), `count chip warns on a mismatch ("${k.text}")`);
+    const left = N - afterMerges;
+    if (left > 0) c.ok(k.text.includes(`${left} label${left === 1 ? '' : 's'} left over`), `mismatch text: "${k.text}"`);
+  }
+  for (const dr of PLAN.drags) {
+    const h = await nearestCut(dr.from);
     const y = g.waveY + g.waveH * 0.45;
-    await act(`drag the cut at ${h.t.toFixed(3)} s to 1.690 s`, async () => {
+    await act(`drag the cut at ${h.t.toFixed(3)} s to ${dr.to.toFixed(3)} s`, async () => {
       await page.mouse.move(X(g, h.t), y);
       await page.mouse.down();
-      await page.mouse.move(X(g, 1.69), y, { steps: 8 });
+      await page.mouse.move(X(g, dr.to), y, { steps: 8 });
       await page.mouse.up();
     });
   }
-  for (const sec of [1.49, 2.16]) {
+  for (const sec of PLAN.adds) {
     await act(`click the wave at ${sec.toFixed(3)} s (add cut)`, () => page.mouse.click(X(g, sec), g.waveY + g.waveH * 0.4));
   }
   const handMs = Date.now() - t0;
@@ -120,10 +171,27 @@ try {
   report.handErrMs = errs.map((e) => Math.round(e * 10000) / 10);
   c.ok(errs.every((e) => e <= TOL_S), `every boundary within ${TOL_S * 1000} ms of the hand cuts (max ${report.handMaxErrMs} ms; per slice ${report.handErrMs.join(', ')} ms)`);
   c.ok(actions <= 6, `hand cuts reached in ${actions} actions (${handMs} ms of scripted input)`);
-  c.ok((await page.textContent('.count-chip')).includes('✓'), 'count chip back to ✓');
+  {
+    const k = await chipState();
+    c.ok(k.text === `${N} labels · ${N} slices` && !k.cls.includes('good') && k.reviewed < N, `counts match again but not every slice was heard: neutral ("${k.text}", ${k.reviewed}/${N} reviewed)`);
+  }
   c.ok(j.syllables.every((s) => s.anchor >= s.start && s.anchor < s.end && s.fade_in_ms >= 3 && s.fade_in_ms <= 5), 'rebuilt clip: anchors inside, 3-5 ms fades');
   const handJson = j;
   await valid('the hand cuts');
+  {
+    // Hearing every slice is what earns the ✓.
+    for (const s of words(handJson)) {
+      await page.mouse.click(X(g, (s.start + s.end) / 2), g.slicesY);
+      await frames(1);
+    }
+    await page.keyboard.press('Escape');
+    await frames(2);
+    const k = await chipState();
+    report.chipReviewed = k;
+    c.ok(k.text === `${N} labels · ${N} slices ✓` && k.cls.includes('good') && k.reviewed === N, `after auditioning all ${N} slices the chip shows ✓ ("${k.text}", ${k.reviewed} reviewed)`);
+    const lvl = await page.evaluate((id) => document.querySelector(`tr[data-id="${id}"] .level-cell`)?.textContent, handJson.syllables[0].id);
+    c.eq(lvl, `${handJson.syllables[0].loudness_db.toFixed(1)} dB`, 'the table shows the measured loudness (Level column)');
+  }
   await t.shot('clips-1920-hand');
 
   // ---- 2. undo / redo, Delete, audition, f0, anchor ------------------------------
@@ -136,7 +204,7 @@ try {
   j = await clip();
   c.eq(JSON.stringify(j.syllables), JSON.stringify(handJson.syllables), 'Ctrl+Y redid it: identical clip');
   {
-    const h = await nearestCut(2.16);
+    const h = await nearestCut(cutsOf(handJson)[5]);
     await page.mouse.click(X(g, h.t), g.waveY + g.waveH * 0.5);
     await frames();
     const sel = (await dbg()).selection;
@@ -196,13 +264,14 @@ try {
   {
     const moth = handJson.syllables[0];
     const y = g.waveY + g.waveH - 8;
+    const target = Math.min(moth.end - 0.01, moth.anchor + 0.03);
     await page.mouse.move(X(g, moth.anchor), y);
     await page.mouse.down();
-    await page.mouse.move(X(g, 0.44), y, { steps: 6 });
+    await page.mouse.move(X(g, target), y, { steps: 6 });
     await page.mouse.up();
     await frames(2);
     const s = (await clip()).syllables[0];
-    c.ok(s.anchor_manual === true && near(s.anchor, 0.44, 0.003), `dragging the anchor knob sets it by hand (${s.anchor.toFixed(4)} s)`);
+    c.ok(s.anchor_manual === true && near(s.anchor, target, 0.003), `dragging the anchor knob sets it by hand (${s.anchor.toFixed(4)} s, aimed ${target.toFixed(4)} s)`);
     await valid('an anchor drag');
     const ro = await readoutAt(X(g, 0.5), g.waveY + g.waveH * 0.5);
     c.ok(ro.text.endsWith(' s') && ro.right <= 1920 && ro.w > 0, `readout visible at 1920 ("${ro.text}", right edge ${ro.right})`);
@@ -215,19 +284,22 @@ try {
   // ---- 3. regions, and placements following renumbered ids ------------------------
   {
     const y = g.waveY + g.waveH * 0.5;
-    // 3.30 s: clear of the outer edge at 3.280 s by more than the 6 px grab tolerance.
-    await page.mouse.move(X(g, 3.30), y);
+    // Past the last slice: clear of its outer edge by more than the 6 px grab tolerance.
+    const tail = words(handJson).at(-1).end;
+    const dur = await t.app(({ state }) => { const cl = state.clipById('c1'); return cl.mono.length / cl.buffer.sampleRate; });
+    const r0 = tail + 0.02, r1 = Math.min(dur - 0.005, r0 + 0.085);
+    await page.mouse.move(X(g, r0), y);
     await page.mouse.down();
-    await page.mouse.move(X(g, 3.385), y, { steps: 6 });
+    await page.mouse.move(X(g, r1), y, { steps: 6 });
     await page.mouse.up();
     await frames();
     const d = await dbg();
-    c.ok(d.range && near(d.range.t0, 3.30, 0.004) && near(d.range.t1, 3.385, 0.004), 'dragging empty wave selects a range');
+    c.ok(d.range && near(d.range.t0, r0, 0.004) && near(d.range.t1, r1, 0.004), `dragging empty wave selects a range (${r0.toFixed(3)}-${r1.toFixed(3)} s)`);
     await page.keyboard.press('a');
     await frames(3);
     j = await clip();
     const reg = j.syllables.find((s) => s.kind === 'region');
-    c.ok(reg && reg.word === null && reg.label === 'region' && near(reg.start, 3.30, 0.006), `A adds a region slice (${reg?.id} ${reg?.start}-${reg?.end})`);
+    c.ok(reg && reg.word === null && reg.label === 'region' && near(reg.start, r0, 0.006), `A adds a region slice (${reg?.id} ${reg?.start}-${reg?.end})`);
     c.eq(words(j).map((s) => s.label), HAND_LABELS, 'the region takes no transcript label');
     c.ok(await page.evaluate(() => document.activeElement?.classList.contains('region-label')), 'the new region\'s label field has focus');
     await page.keyboard.type('breath');
@@ -237,7 +309,7 @@ try {
     await frames();
     c.eq((await clip()).syllables.find((s) => s.kind === 'region')?.label, 'breath', 'region renamed in the table');
     await valid('a region slice');
-    await page.mouse.click(X(g, 3.342), g.regionsY);
+    await page.mouse.click(X(g, (r0 + r1) / 2), g.regionsY);
     await frames(2);
     c.eq((await dbg()).lastAudition?.id, reg.id, 'clicking a region auditions it');
     await t.shot('clips-1920-region');
@@ -257,9 +329,11 @@ try {
     await frames(2);
     c.ok((await page.textContent('.placed-chip')).startsWith('2 placements'), 'placement chip counts this clip\'s placements');
     const y = g.waveY + g.waveH * 0.5;
-    await page.mouse.move(X(g, 2.25), y);
+    const a = handJson.syllables[6]; // "a"
+    const ra = a.start + (a.end - a.start) * 0.3, rb = a.start + (a.end - a.start) * 0.55;
+    await page.mouse.move(X(g, ra), y);
     await page.mouse.down();
-    await page.mouse.move(X(g, 2.33), y, { steps: 5 });
+    await page.mouse.move(X(g, rb), y, { steps: 5 });
     await page.mouse.up();
     await page.keyboard.press('a');
     await frames(3);
@@ -286,7 +360,7 @@ try {
       state.edit('seed', (p) => { for (let i = 1; i <= 8; i++) putEvent(p, { type: 'place', voice: 1, pos: i - 1, syllable: `c1s${i}` }); });
     });
     const start = await evs();
-    const h = await nearestCut(0.785);
+    const h = await nearestCut(cutsOf(handJson)[0]);
     await page.mouse.click(X(g, h.t), g.waveY + 3 + 7);
     await frames(2);
     const merged = await evs();
@@ -302,9 +376,10 @@ try {
     c.eq(await evs(), start, 'and undo again restores them');
     // Region in the leading silence: it becomes c1s1 and moth renumbers.
     const y = g.waveY + g.waveH * 0.5;
+    const lead1 = Math.min(0.25, handJson.syllables[0].start - 0.05);
     await page.mouse.move(X(g, 0.03), y);
     await page.mouse.down();
-    await page.mouse.move(X(g, 0.25), y, { steps: 6 });
+    await page.mouse.move(X(g, lead1), y, { steps: 6 });
     await page.mouse.up();
     await page.keyboard.press('a');
     await frames(2);
@@ -371,7 +446,7 @@ try {
     await page.click('.speed-btn[data-rate="0.5"]');
     await page.mouse.click(g.left + 5, g.top + 5); // focus off the button (the ruler claims nothing)
     const before = await clip();
-    const taps = [0.40, ...HAND_CUTS];
+    const taps = [words(handJson)[0].start + 0.05, ...HAND_CUTS];
     const t1 = Date.now();
     const lag = await tapPass('Space', taps);
     const d = await dbg();
@@ -408,7 +483,7 @@ try {
     await page.click('.speed-btn[data-rate="1"]');
     await page.mouse.click(g.left + 5, g.top + 5);
     const JIT = [0.008, -0.01, 0.004, 0.009, -0.006, -0.009, 0.003, 0.007];
-    const taps = [HAND.syllables[0].start + 0.2, ...HAND_CUTS].map((x, i) => x + 0.06 + JIT[i]);
+    const taps = [words(handJson)[0].start + 0.2, ...HAND_CUTS].map((x, i) => x + 0.06 + JIT[i]);
     const lag = await tapPass('k', taps);
     const tapped = (await dbg()).tap.taps;
     await page.click('.modal button[data-value="replace"]');
@@ -427,19 +502,20 @@ try {
   {
     // Merge at 1×: from 7 slices ("of a" merged), tap the first syllable, an
     // existing cut and the missing one; only the missing one becomes a cut.
-    const h = await nearestCut(2.16);
+    const ofA = cutsOf(handJson)[5];
+    const h = await nearestCut(ofA);
     await page.mouse.click(X(g, h.t), g.waveY + 3 + 7);
     await frames();
     c.eq(words(await clip()).length, 7, 'merged "of a" for the merge pass');
     await page.click('.speed-btn[data-rate="1"]');
     await page.mouse.click(g.left + 5, g.top + 5);
-    const lag = await tapPass('j', [0.40, 1.17, 2.16]);
+    const lag = await tapPass('j', [words(handJson)[0].start + 0.05, cutsOf(handJson)[1] + 0.012, ofA]);
     await page.click('.modal button[data-value="merge"]');
     await frames(2);
     j = await clip();
     const cuts = cutsOf(j);
     report.tapMerge = { keyLagMs: lag, cuts };
-    c.ok(words(j).length === 8 && near(cuts[5], 2.16, 0.04) && near(cuts[1], cutsOf(handJson)[1], 1e-6), `Merge: the missing cut added (${cuts[5]?.toFixed(3)} s), the tap near an existing cut ignored`);
+    c.ok(words(j).length === 8 && near(cuts[5], ofA, 0.04) && near(cuts[1], cutsOf(handJson)[1], 1e-6), `Merge: the missing cut added (${cuts[5]?.toFixed(3)} s), the tap near an existing cut ignored`);
     c.eq(words(j).map((s) => s.label), HAND_LABELS, 'Merge: labels in order');
     await page.keyboard.press('Control+z');
     await page.keyboard.press('Control+z');
@@ -466,6 +542,8 @@ try {
     const rc = cutsOf(await clip());
     report.reproposed = rc;
     c.ok(rc.length === 7 && rc.every((x, i) => near(x, AUTO.syllables[i + 1].start, 0.005)), `Re-propose cuts gives the automatic proposal again (${rc.map((x) => x.toFixed(3)).join(' ')})`);
+    const k = await chipState();
+    c.ok(!k.text.includes('✓') && !k.cls.includes('good') && k.reviewed < N, `a fresh proposal is not reviewed: no ✓ ("${k.text}", ${k.reviewed}/${N})`);
     await page.keyboard.press('Control+z');
     await frames();
   }
@@ -513,6 +591,17 @@ try {
     report.at1366 = fit;
     c.ok(fit.scrollH <= fit.clientH + 1, `1366×768: the screen fits without scrolling (${fit.scrollH} ≤ ${fit.clientH})`);
     c.ok(fit.waveH >= 120, `1366×768: waveform ${fit.waveH} px tall`);
+    // Regression (accept M2 nit): the whole example clip's table is visible
+    // without scrolling, and the Level column does not push it sideways.
+    const rows = await page.evaluate(() => {
+      const w = document.querySelector('.slices-table-wrap');
+      const box = w.getBoundingClientRect();
+      const trs = [...w.querySelectorAll('tbody tr')];
+      return { rowH: trs.map((tr) => Math.round(tr.getBoundingClientRect().height)), headH: Math.round(w.querySelector('thead').getBoundingClientRect().height), n: trs.length, visible: trs.filter((tr) => { const r = tr.getBoundingClientRect(); return r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5; }).length, scrollW: w.scrollWidth, clientW: w.clientWidth };
+    });
+    report.at1366.rows = rows;
+    c.ok(rows.n === N && rows.visible === N, `1366×768: all ${rows.n} slice rows visible (${rows.visible})`);
+    c.ok(rows.scrollW <= rows.clientW + 1, `1366×768: the slice table fits its width (${rows.scrollW} ≤ ${rows.clientW})`);
     const gg = await geo();
     const ro = await readoutAt(gg.left + gg.width * 0.5, gg.waveY + gg.waveH * 0.5);
     report.at1366.readout = ro;
@@ -525,6 +614,9 @@ try {
     });
     report.at1366.hints = hints;
     c.ok(hints.cut.length === 0 && hints.scrollW <= hints.clientW + 1, `1366×768: all ${hints.n} hints visible on ${hints.rows} row(s)${hints.cut.length ? ` (cut: ${hints.cut.join(', ')})` : ''}`);
+    // Regression (accept M2 nit, second review): the hints bar wrapped to 2
+    // rows at 1366×768; with the short key names it is one line.
+    c.ok(hints.rows === 1, `1366×768: the hints bar is one line (${hints.rows} row(s))`);
     await page.click('.clip-tab[data-clip="c2"]');
     await frames(3);
     await t.shot('clips-1366-vox');

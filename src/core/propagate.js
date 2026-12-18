@@ -18,9 +18,23 @@
 // laid on target bar k counted from the target's first downbeat, so a 3/4 bar
 // in either section never shifts what follows it. A first section that opens
 // with pickup beats (beat 0 is often a pickup) still lands bar-for-bar on a
-// later section cut on a downbeat; pickup events are kept beat-relative to
-// the first downbeat, lead into the first pass only, and are dropped when the
-// target has no room for them.
+// later section cut on a downbeat. Pickup events (before the source's first
+// downbeat) keep their place relative to the section start (ARCHITECTURE:
+// the pattern is relative to the section start): when the source and target
+// open with the same number of pickup beats, bar alignment does that and the
+// pickups lead into the first pass only; when they differ, the whole pattern
+// is laid out beat for beat from the target's start, as in the contract rule
+// below, rather than dropping the pickups (acceptance journey: A opens with a
+// 3-beat pickup and A′ on a downbeat, and Copy exactly lost "moth er fuck").
+//
+// Repeats (Copy rhythm) are detected per clip, like the loop's R, which
+// repeats the active clip's last-used syllable on whatever voice is active:
+// a source placement is a repeat when its syllable equals the previous
+// placement of the same clip, on any voice.
+//
+// Holds (a place event's `hold`, owner decision "Hold wins") copy with their
+// events in both modes; they are relative to the event, so they need no
+// re-alignment.
 //
 // When the target is shorter the pattern is cut at its end. When it is
 // longer, pass p starts on target bar p × (source bar count), always a real
@@ -126,14 +140,14 @@ function isDownbeat(grid, p) {
   return Number.isInteger(p) && !!grid?.beats?.[p]?.downbeat;
 }
 
-/** Each selected voice's last place event before `limit`: voice → syllable id. */
-function lastPlacesBefore(project, sel, limit) {
-  const syl = new Map(), at = new Map();
+/** Each clip's last placement before `limit`, on any voice: clip id → syllable id
+ *  (the syllable R would repeat there). Events are sorted by (pos, voice). */
+function lastPlacesBefore(project, limit, clipOf) {
+  const syl = new Map();
   for (const e of project?.events || []) {
-    if (e.type !== 'place' || (sel !== null && e.voice !== sel)) continue;
-    if (!(e.pos < limit - POS_EPSILON)) continue;
-    const p = at.get(e.voice);
-    if (p === undefined || e.pos >= p) { at.set(e.voice, e.pos); syl.set(e.voice, String(e.syllable)); }
+    if (e.type !== 'place') continue;
+    if (!(e.pos < limit - POS_EPSILON)) break;
+    syl.set(clipOf(e.syllable), String(e.syllable));
   }
   return syl;
 }
@@ -169,9 +183,17 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
   }
   const g = grid ?? (Array.isArray(song?.beats) && song.beats.length >= 2 ? new BeatGrid(song.beats) : null);
   const s0 = +src.start_beat, s1 = +src.end_beat, t0 = +dst.start_beat, t1 = +dst.end_beat;
-  const sA = barAnchor(g, s0, s1), tA = barAnchor(g, t0, t1);
+  let sA = barAnchor(g, s0, s1), tA = barAnchor(g, t0, t1);
+  const pattern = eventsInSection(project, src, voices);
+  // Pickup events stay relative to the section start: with a pickup of a
+  // different length in the target, align beat for beat from the starts.
+  // Decided over every voice of the source, so a voice lands in the same
+  // place whichever voices are copied.
+  const pickupMismatch = Math.abs((sA - s0) - (tA - t0)) > POS_EPSILON
+    && (voiceFilter(voices) === null ? pattern : eventsInSection(project, src, 'all')).some((e) => e.pos < sA - POS_EPSILON);
+  if (pickupMismatch) { sA = s0; tA = t0; }
   // Bars only when both sections hold a real downbeat; otherwise beats.
-  const bars = g && isDownbeat(g, sA) && isDownbeat(g, tA) && typeof g.bars === 'function' ? g.bars() : null;
+  const bars = !pickupMismatch && g && isDownbeat(g, sA) && isDownbeat(g, tA) && typeof g.bars === 'function' ? g.bars() : null;
   let srcBar0 = 0, srcBars = 1, tgtBar0 = 0, period = s1 - sA, partialIn = 0, partialMissing = 0;
   if (bars) {
     srcBar0 = g.barAt(sA).index;
@@ -187,7 +209,9 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
   }
   Object.assign(info, { sourceAnchor: sA, targetAnchor: tA, barAligned: !!bars, period, periodBars: bars ? srcBars : 0 });
 
-  const pattern = eventsInSection(project, src, voices);
+  if (pickupMismatch) {
+    warnings.push(`${src.label ?? fromIndex} opens with ${beatsText(barAnchor(g, s0, s1) - s0)} before its first downbeat and ${dst.label ?? toIndex} with ${beatsText(barAnchor(g, t0, t1) - t0)}: copied beat for beat from the section start`);
+  }
   if (!pattern.length) {
     const which = voiceFilter(voices) === null ? '' : ` on voice ${voiceFilter(voices)}`;
     warnings.push(`Section ${src.label ?? fromIndex} has nothing${which} to copy`);
@@ -208,25 +232,34 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
   const barK = new Int32Array(n);
   const off = new Float64Array(n);
   const isRepeat = new Uint8Array(n);
-  const sel = voiceFilter(voices);
-  const prevSyl = mode === 'rhythm' ? lastPlacesBefore(project, sel, s0) : new Map();
+  const { byId, clipOfSyl } = indexClips(clips);
+  const clipOf = (sylId) => clipOfSyl.get(String(sylId)) ?? clipIdOf(sylId);
+  // Repeat detection reads every voice of the source, as the loop's R did
+  // when it was typed, even when only one voice is copied.
+  const prevSyl = mode === 'rhythm' ? lastPlacesBefore(project, s0, clipOf) : new Map();
+  if (mode === 'rhythm') {
+    const all = voiceFilter(voices) === null ? pattern : eventsInSection(project, src, 'all').sort((a, b) => a.pos - b.pos || a.voice - b.voice);
+    const repeatOf = new Set();
+    for (const e of all) {
+      if (e.type !== 'place') continue;
+      const id = String(e.syllable), c = clipOf(id);
+      if (prevSyl.get(c) === id) repeatOf.add(e);
+      prevSyl.set(c, id);
+    }
+    for (let k = 0; k < n; k++) if (repeatOf.has(pattern[k])) isRepeat[k] = 1;
+  }
   for (let k = 0; k < n; k++) {
     const e = pattern[k];
     if (e.pos < sA - POS_EPSILON) { barK[k] = -1; off[k] = e.pos - sA; }
     else if (bars) { const b = g.barAt(e.pos); barK[k] = b.index - srcBar0; off[k] = e.pos - b.startPos; }
     else { barK[k] = 0; off[k] = e.pos - sA; }
-    if (e.type !== 'place') continue;
-    const id = String(e.syllable);
-    if (prevSyl.get(e.voice) === id) isRepeat[k] = 1;
-    prevSyl.set(e.voice, id);
   }
 
-  const { byId, clipOfSyl } = indexClips(clips);
   const unloaded = new Set();
   // The pointer syllable of the source syllable's clip; `advance` moves the
   // pointer on (Space), otherwise it is only read (R with nothing to repeat).
   const fromPointer = (sourceSyl, advance = true) => {
-    const clipId = clipOfSyl.get(String(sourceSyl)) ?? clipIdOf(sourceSyl);
+    const clipId = clipOf(sourceSyl);
     const clip = byId.get(clipId);
     const len = clip?.syllables?.length ?? 0;
     if (!len) { unloaded.add(clipId); return sourceSyl; }
@@ -236,10 +269,10 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
     if (advance) outPtr[clipId] = (p + 1) % len;
     return clip.syllables[p].id;
   };
-  // R repeats the voice's previous placement, which for the target's opening
-  // events is whatever the voice placed before the target section (it is kept;
+  // R repeats the clip's previous placement, which for the target's opening
+  // events is whatever the clip placed before the target section (it is kept;
   // only the target section is replaced). Carried across passes.
-  const lastCopied = mode === 'rhythm' ? lastPlacesBefore(project, sel, t0) : new Map();
+  const lastCopied = mode === 'rhythm' ? lastPlacesBefore(project, t0, clipOf) : new Map();
 
   // Start of the target bar that source bar k lands on in a pass, and its
   // meter; NaN when the target has no such bar.
@@ -284,12 +317,14 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
       if (e.type === 'rest') { out.push({ type: 'rest', voice: e.voice, pos, hard: !!e.hard }); continue; }
       let syllable = e.syllable;
       if (mode === 'rhythm') {
+        const c = clipOf(e.syllable);
         if (!isRepeat[k]) syllable = fromPointer(e.syllable);
-        else syllable = lastCopied.has(e.voice) ? lastCopied.get(e.voice) : fromPointer(e.syllable, false);
-        lastCopied.set(e.voice, syllable);
+        else syllable = lastCopied.has(c) ? lastCopied.get(c) : fromPointer(e.syllable, false);
+        lastCopied.set(c, syllable);
       }
       const ev = { type: 'place', voice: e.voice, pos, syllable };
       if (e.override && Object.keys(e.override).length) ev.override = structuredClone(e.override);
+      if (e.hold !== undefined) ev.hold = e.hold;
       out.push(ev);
     }
     if (emitted) usedPasses = pass + 1;

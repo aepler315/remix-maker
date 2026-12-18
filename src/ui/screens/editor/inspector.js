@@ -14,13 +14,16 @@ import { effectiveSettings } from '../../../core/project.js';
 import { pitchTarget } from '../../../core/pitchTarget.js';
 import { fmtTime } from '../../dom.js';
 import { melodySource, MELODY_LABEL, MELODY_TITLE } from './selection.js';
+import { clampNumber } from './rules.js';
 
 const PITCH_LABEL = { chord: 'Chord', keysnap: 'Key-snap', melody: 'Melody', manual: 'Manual', natural: 'Natural' };
 const USED_LABEL = {
   chord: 'chord', 'key-tonic': 'key tonic (no chord)', keysnap: 'key-snap', melody: 'melody',
   'chord-fallback': 'chord (no melody note)', manual: 'manual', natural: 'natural',
 };
-const END_LABEL = { next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)' };
+// Short: the Length fact must fit the inspector at 1366 px (the tooltip has the full line).
+const END_LABEL = { next: 'to next', rest: 'to rest', 'hard-rest': 'cut by hard rest', natural: 'natural', 'section-end': 'natural (section end)', hold: 'held (H)' };
+const END_TITLE = { next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)', hold: 'held through the H steps (Hold wins)' };
 const MAX_WARNINGS = 2;
 
 function signed(x, digits = 1) {
@@ -40,9 +43,15 @@ export class Inspector {
       s.addEventListener('change', () => { onchange(s.value); s.blur(); });
       return s;
     };
+    // Typed values are clamped to the field's range (and written back), so an
+    // out-of-range entry never reaches the override or the renderer.
     const num = (cls, { min, max, step }, onchange) => {
       const i = h(`input.${cls}.num`, { type: 'number', min, max, step });
-      i.addEventListener('change', () => { onchange(i.value); });
+      i.addEventListener('change', () => {
+        const v = clampNumber(i.value, min, max);
+        i.value = v == null ? '' : String(v);
+        onchange(v == null ? '' : String(v));
+      });
       i.addEventListener('keydown', (e) => { if (e.key === 'Enter') i.blur(); });
       return i;
     };
@@ -171,33 +180,44 @@ export class Inspector {
     const pitchText = !entry ? '—' : entry.missing ? 'syllable missing'
       : p?.skipped ? `no shift (${p.reason || 'skipped'})`
         : `${note(p?.sourceMidi)} → ${note(p?.targetMidi)} (${signed(p?.shift ?? 0)} st, ${this._used(p?.usedMode)})`;
-    const ends = entry && !entry.missing
-      ? `${entry.endReason === 'natural' && entry.lengthMode === 'overlap' ? 'natural length' : END_LABEL[entry.endReason] || entry.endReason}${entry.truncateAt != null ? ' (cut)' : ''}`
-      : '';
-    const lengthText = !entry || entry.missing ? '—'
-      : `${entry.lengthMode} ${entry.stretch >= 10 ? entry.stretch.toFixed(0) : entry.stretch.toFixed(2)}× · ${Math.round((entry.bodyOut || 0) * 1000)} ms · ${ends}`;
+    const endKey = entry && !entry.missing ? (entry.endReason === 'natural' && entry.lengthMode === 'overlap' ? 'natural' : entry.endReason) : null;
+    const cut = entry?.truncateAt != null ? ' (cut)' : '';
+    const ends = endKey ? `${END_LABEL[endKey] || endKey}${cut}` : '';
+    const mode = entry?.lengthMode === 'overlap' ? 'overlap' : 'stretch';
+    const factor = entry && !entry.missing ? `${entry.stretch >= 10 ? entry.stretch.toFixed(0) : entry.stretch.toFixed(2)}×` : '';
+    const ms = entry && !entry.missing ? `${Math.round((entry.bodyOut || 0) * 1000)} ms` : '';
+    const lengthText = !entry || entry.missing ? '—' : `${mode} ${factor} · ${ms} · ${ends}`;
+    const lengthTitle = !entry || entry.missing ? '' : `${mode} ${factor} · ${ms} · ${END_TITLE[endKey] || endKey}${cut}`;
     this._facts([
       ['Position', at(event.pos), 'num'],
       ['Pitch', pitchText, 'num'],
       ['Length', lengthText, 'num'],
     ]);
-    this.facts.lastChild.title = lengthText;
+    this.facts.lastChild.title = lengthTitle;
     // At most two lines; the full list is in the tooltip (and on the block's dot).
     const ws = entry?.warnings || [];
     fill(this.warnings, ws.slice(0, MAX_WARNINGS).map((w, i) => h('li', null, i === MAX_WARNINGS - 1 && ws.length > MAX_WARNINGS ? `${w} (+${ws.length - MAX_WARNINGS} more)` : w)));
     this.warnings.title = ws.join('\n');
     if (document.activeElement !== this.f.pitch) this.f.pitch.value = o.pitch_mode ?? '';
-    this.f.pitch.options[0].textContent = `Default (${PITCH_LABEL[state.project.defaults.pitch_mode] || state.project.defaults.pitch_mode})`;
+    // "Def." keeps the select readable at 1366 px; the option title spells it out.
+    const pdef = PITCH_LABEL[state.project.defaults.pitch_mode] || state.project.defaults.pitch_mode;
+    this.f.pitch.options[0].textContent = `Def. ${pdef}`;
+    this.f.pitch.options[0].title = `Project default (${pdef})`;
     if (document.activeElement !== this.f.semis) this.f.semis.value = o.semitones ?? '';
     if (document.activeElement !== this.f.cents) this.f.cents.value = o.cents ?? '';
     this.f.semis.placeholder = '0';
     this.f.cents.placeholder = '0';
     const manual = set.pitch_mode === 'manual';
-    this.f.semis.title = manual ? 'Semitones added to the spoken pitch' : 'Used when the pitch mode is Manual';
+    // st and ¢ only act in Manual pitch mode: elsewhere they are locked, not silently stored.
+    this.f.semis.disabled = !manual;
+    this.f.cents.disabled = !manual;
+    this.f.semis.title = manual ? 'Semitones added to the spoken pitch' : 'Set the pitch mode to Manual to use semitones and cents';
     this.f.cents.title = this.f.semis.title;
     this.el.classList.toggle('manual', manual);
     if (document.activeElement !== this.f.length) this.f.length.value = o.length_mode ?? '';
-    this.f.length.options[0].textContent = `Default (${state.project.defaults.length_mode === 'overlap' ? 'Overlap' : 'Stretch'})`;
+    const ldef = state.project.defaults.length_mode === 'overlap' ? 'Overlap' : 'Stretch';
+    this.f.length.options[0].textContent = `Def. ${ldef}`;
+    this.f.length.options[0].title = `Project default (${ldef})`;
     if (document.activeElement !== this.f.fill) this.f.fill.value = o.fill != null ? String(Math.round(o.fill * 100)) : '';
     this.f.fill.placeholder = String(Math.round((state.project.defaults.fill ?? 1) * 100));
     if (document.activeElement !== this.f.formant) this.f.formant.value = o.formant_preserve == null ? '' : o.formant_preserve ? 'on' : 'off';

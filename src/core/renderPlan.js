@@ -15,12 +15,20 @@
 // after it in the voice, in any section, still ends it. Overlap ignores
 // everything but a hard rest in its own voice.
 //
+// Hold wins (owner decision, 2026-12-18): a placement with an explicit
+// `hold` (H pressed after it) keeps sounding to pos + hold. A Stretch body
+// whose next event is in a later section, or that has none, stretches to the
+// hold's end instead of playing natural length (or meets the next syllable
+// there when that syllable starts by the hold's end, even across a section
+// boundary); an Overlap body sustains to at least the hold's end. Rests and
+// hard rests still cut it, as they cut any body. endReason 'hold'.
+//
 // Note the spec's Core concepts table defines a slot anchor-to-anchor, but the
 // Length section (followed here) ends the body at the next syllable's audio
 // start, so the next lead-in is heard in full.
 
 import { BeatGrid, sectionIndexAt } from './grid.js';
-import { effectiveSettings, clipIdOf } from './project.js';
+import { effectiveSettings, clipIdOf, holdBeats } from './project.js';
 import { PitchContext, pitchTargetIn, DEFAULT_CONFIDENCE_THRESHOLD } from './pitchTarget.js';
 import { resolveMelodyNotes } from './melody.js';
 import { planWarnings } from './warnings.js';
@@ -91,7 +99,7 @@ export function renderLengths(entry, sampleRate) {
  * PlanEntry (contract fields first, then extras):
  *   key ("voice@pos"), voice, pos, syllableId, clipId, section (index into song.sections, -1 with none),
  *   anchorTime, leadIn, naturalBody, lengthMode, bodyOut, stretch, audioStart, audioEnd,
- *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end'), fadeInMs, fadeOutMs,
+ *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold'), fadeInMs, fadeOutMs,
  *   truncateAt, pitch, formantPreserve, fill, warnings,
  *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
  *     the body to render, crossfade tail included), tail (crossfade tail seconds), soundEnd (where it
@@ -99,13 +107,17 @@ export function renderLengths(entry, sampleRate) {
  *
  * endReason 'natural' = no later event in the voice at all; 'section-end' = the voice continues in a
  * later section, so the body still plays at natural length (spec: no later event within the section).
+ * 'hold' = the body was held to pos + event.hold (explicit H, "Hold wins"): Stretch with no next
+ * event in its section, or Overlap sustained past its natural end. holdEnd (beats) is on every
+ * entry, null without a hold.
  * A Stretch entry whose sound would cross a rest in its voice (a rest past an overfilled next
  * syllable, or one early in the next section) is refitted to end at it: endReason 'rest' or
  * 'hard-rest', audioEnd = the rest time, truncateAt null, as for a rest that is the next event.
  *
  * @param {{ project: object, song: object, clips: any, grid?: BeatGrid, melodyNotes?: Array|null }} args
- *   melodyNotes: an aligned MIDI melody; null = the project's melody source (detected notes, or none
- *   when the source is a MIDI that is not loaded).
+ *   melodyNotes: an aligned MIDI melody; null = the project's melody source (detected notes when it is
+ *   "detected"; none, so Melody placements use the Chord target, when it is null or a MIDI that is not
+ *   loaded).
  * @returns {Array<object>} one entry per place event, in event order
  */
 export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null }) {
@@ -190,7 +202,10 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       fill: Number.isFinite(num(s.fill)) ? num(s.fill) : 1,
       warnings: [],
       missing,
+      holdEnd: null,
     };
+    const hb = holdBeats(e.hold);
+    if (hb > 0) entry.holdEnd = pos + hb;
     meet[i] = entry.audioStart;
     entryAt[i] = plan.length;
     plan.push(entry);
@@ -214,14 +229,27 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       const entry = plan[entryAt[i]];
       if (entry.missing) continue;
 
+      const hEnd = entry.holdEnd;
       if (entry.lengthMode === 'stretch') {
         const j = k + 1 < list.length ? list[k + 1] : -1;
         if (j >= 0 && sec[j] === sec[i]) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
-        else if (j >= 0) entry.endReason = 'section-end';
+        // Hold wins: the next event in a later section, reached by the hold, is met as in-section.
+        else if (j >= 0 && hEnd !== null && events[j].pos <= hEnd + 1e-6) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
+        // A hold only ever lengthens: a held slot (scaled by fill) shorter
+        // than the natural body keeps the natural length, as Overlap does.
+        else if (hEnd !== null) {
+          const T = g.timeAt(hEnd);
+          if ((T - entry.anchorTime) * entry.fill > entry.naturalBody + T_EPS) fitHold(entry, T);
+          else if (j >= 0) entry.endReason = 'section-end';
+        } else if (j >= 0) entry.endReason = 'section-end';
         // A rest ends a stretched syllable even when it is not the next event:
         // fill above 100% can carry a body over the next syllable, and a
         // section-end body plays its natural length into the next section.
         if (nextRest >= 0) restCeiling(entry, time[nextRest], events[nextRest].hard);
+      } else if (hEnd !== null) {
+        // Overlap sustains through the held steps: at least to the hold's end.
+        const T = g.timeAt(hEnd);
+        if (T - entry.anchorTime > entry.naturalBody + T_EPS) fitHold(entry, T);
       }
 
       if (nextHard >= 0) {
@@ -272,6 +300,24 @@ function fitStretch(entry, next, m, nextEntry) {
   entry.audioEnd = audioEnd;
   entry.renderBody = audioEnd - t;
   entry.tail = audioEnd - bodyEnd;
+}
+
+/**
+ * Stretch a body to end at song time T, the end of its explicit hold. Fill
+ * scales the held slot as it scales any Stretch slot (Overlap passes fill 1
+ * by sustaining exactly to T). The slice's own fade ends it.
+ */
+function fitHold(entry, T) {
+  const t = entry.anchorTime;
+  const slot = T - t;
+  const fill = entry.lengthMode === 'stretch' ? entry.fill : 1;
+  const bodyOut = Math.max(MIN_BODY_S, slot * fill);
+  entry.bodyOut = bodyOut;
+  entry.stretch = stretchFor(entry);
+  entry.audioEnd = t + bodyOut;
+  entry.renderBody = bodyOut;
+  entry.tail = 0;
+  entry.endReason = 'hold';
 }
 
 /**

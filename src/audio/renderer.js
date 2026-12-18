@@ -25,7 +25,10 @@
 
 import { renderLengths, buildRenderPlan } from '../core/renderPlan.js';
 import { putEvent } from '../core/project.js';
-import { fitJobKey, shapeClip } from '../engine/rubberband.js';
+import {
+  fitJobKey, shapeClip, pitchScaleFor, resolveEngineConfig, roundSemitones,
+  TAIL_EXTEND, MAX_ENGINE_SECONDS, ENGINE_FLOOR_SECONDS, MAX_TAIL_OVERHEAD, MAX_SEGMENT_RATIO,
+} from '../engine/rubberband.js';
 
 /** Settled decisions: the job's source id, so fitJobKey never hashes samples. */
 export function sourceKeyOf(entry) {
@@ -108,6 +111,54 @@ export function shapeFor(entry, sampleRate) {
 /** The fitted render shaped for its entry (a new array). */
 export function shapeEntry(entry, raw, sampleRate) {
   return shapeClip(raw, shapeFor(entry, sampleRate));
+}
+
+// renderFit's private constants (src/engine/rubberband.js), mirrored until the
+// engine exports its own cap helper. test/audio/renderer.test.js checks this
+// prediction against renderFit's lastRender.capped.
+const TAIL_GUARD = 4096;
+const MIN_ENGINE_BODY = 4;
+
+/**
+ * Whether the engine will hit its stretch cap on this job (renderFit's
+ * lastRender.capped): the stretched segment is longer than the engine will
+ * render (MAX_SEGMENT_RATIO times its input, or the output budget), so the
+ * render stops early, fades out and is filled with silence to its length.
+ * Pure; mirrors renderFit's segment and budget arithmetic exactly.
+ *
+ * @param {object} job a fit job (fitJobFor)
+ * @returns {{ capped: boolean, segIn: number, segOut: number, want: number, audibleSamples: number, ratio: number }|null}
+ *   segIn / segOut: input / rendered samples of the stretched segment; want:
+ *   what the slot asked for; audibleSamples: samples from the job start that
+ *   carry the render (the rest is silence when capped); ratio: want / segIn.
+ *   null for a job that is not valid.
+ */
+export function fitCapOf(job) {
+  const n = job?.samples?.length;
+  const sr = job?.sampleRate;
+  if (!Number.isInteger(n) || !(sr > 0)) return null;
+  const leadIn = Math.min(n, Math.max(0, Math.round(+job.leadIn || 0)));
+  const bodyOut = Math.max(0, Math.round(+job.bodyOut || 0));
+  const outLen = leadIn + bodyOut;
+  const semitones = roundSemitones(job.semitones);
+  const none = { capped: false, segIn: n, segOut: outLen, want: outLen, audibleSamples: outLen, ratio: n ? outLen / n : 1 };
+  if (outLen === 0 || n === 0) return none;
+  if (outLen === n && semitones === 0) return none; // identity: a copy
+  const cfg = resolveEngineConfig(job);
+  const scale = pitchScaleFor(semitones, cfg.pitchSnap ?? undefined);
+  const bodyIn = n - leadIn;
+  const pin = cfg.pin !== false && leadIn > 0 && bodyIn > 0;
+  const segStart = pin ? leadIn : 0;
+  const segIn = n - segStart;
+  const srScale = Math.max(1, sr / 48000);
+  const extend = cfg.tail !== 'zero';
+  const guard = Math.ceil(TAIL_GUARD * srScale);
+  const ext = extend ? Math.max(guard - segIn, Math.ceil((cfg.tailExtend ?? TAIL_EXTEND) * srScale)) : Math.max(0, guard - segIn);
+  const want = Math.max(outLen - segStart, MIN_ENGINE_BODY);
+  const budget = Math.max(segIn + ext, Math.min(MAX_ENGINE_SECONDS * sr, Math.max(ENGINE_FLOOR_SECONDS * sr, MAX_TAIL_OVERHEAD * want)));
+  const segOut = Math.min(want, Math.floor((segIn * MAX_SEGMENT_RATIO) / Math.max(1, scale)), Math.floor((budget * segIn) / (segIn + ext)));
+  const capped = outLen - segStart > segOut;
+  return { capped, segIn, segOut, want: outLen - segStart, audibleSamples: Math.min(outLen, segStart + segOut), ratio: segIn ? (outLen - segStart) / segIn : 1 };
 }
 
 /** Length in samples of an entry's final shaped buffer: renderLengths total, cut by a hard rest. */
@@ -234,6 +285,8 @@ export class Renderer extends EventTarget {
     this._gen = 0;
     /** jobKey -> { gen, done } of every FitClient call this renderer made (renders and prefetches) */
     this._fitPending = new Map();
+    /** jobKey -> capped flag a render reported itself (raw.capped), when the FitClient passes it on */
+    this._cappedSeen = new Map();
     this.stats = { requested: 0, rendered: 0, installed: 0, stale: 0, failed: 0, prefetched: 0, syncs: 0, lastError: null };
     this._unsub = auto && state?.subscribe ? state.subscribe(SYNC_EVENTS, (detail, type) => this._onState(type)) : null;
     if (auto && state?.isOpen) this.schedule();
@@ -249,6 +302,7 @@ export class Renderer extends EventTarget {
       this.raw.clear();
       this._shaped.clear();
       this._info = new WeakMap();
+      this._cappedSeen.clear();
       if (type === 'loaded') {
         // fit.clear() only drops finished renders. Jobs still running for the
         // old project would land in the FitClient cache afterwards under a
@@ -302,6 +356,45 @@ export class Renderer extends EventTarget {
     // a render-ahead hit) is shaped on the spot instead of waiting a tick.
     const raw = this.fit?.cache?.get?.(info.jobKey);
     return raw ? this._install(entry, info, raw) : null;
+  }
+
+  /**
+   * The engine's stretch cap for an entry (renderFit lastRender.capped):
+   * null when the entry cannot render, else { capped, audibleSec, wantSec,
+   * renderedSec, ratio }. When capped, the slot is longer than the engine
+   * will stretch the syllable: the render fades out after audibleSec (from
+   * the entry's audioStart) and is silent to the end of the slot. A render
+   * that reports its own `capped` (a FitClient result carrying the flag)
+   * overrides the prediction. Pure apart from the memoised job; cheap enough
+   * to call for every plan entry on each redraw.
+   */
+  cappedFor(entry) {
+    const info = this.infoFor(entry);
+    if (!info) return null;
+    if (info.cap === undefined) {
+      const c = fitCapOf(info.job);
+      const sr = info.sampleRate;
+      info.cap = c ? {
+        capped: c.capped,
+        audibleSec: c.audibleSamples / sr,
+        wantSec: (info.job.leadIn + info.job.bodyOut) / sr,
+        renderedSec: c.segOut / sr,
+        ratio: c.ratio,
+      } : null;
+    }
+    const seen = this._cappedSeen.get(info.jobKey);
+    if (info.cap && seen !== undefined && seen !== info.cap.capped) return { ...info.cap, capped: seen };
+    return info.cap;
+  }
+
+  /** Plan entries of the current plan that hit the engine's stretch cap: [{ key, entry, ...cappedFor(entry) }]. */
+  cappedEntries() {
+    const out = [];
+    for (const e of this.plan) {
+      const c = this.cappedFor(e);
+      if (c?.capped) out.push({ key: e.key, entry: e, ...c });
+    }
+    return out;
   }
 
   /** The instant preview: { buffer, detuneCents, leadIn } of the raw slice, or null. */
@@ -400,6 +493,7 @@ export class Renderer extends EventTarget {
     const p = this._fitCall(info.job, key, priority, false).then((raw) => {
       if (this._inflight.get(key) === rec) this._inflight.delete(key);
       this.stats.rendered++;
+      if (typeof raw?.capped === 'boolean') this._cappedSeen.set(key, raw.capped);
       if (gen !== this._gen) { this.stats.stale++; return raw; }
       // Install for every current entry that uses this render. An entry that
       // changed while it rendered no longer lists this key: the result stays

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   PROJECT_VERSION, PITCH_MODES, LENGTH_MODES, defaultSettings, createProject, normalizeEvent, normalizeEvents,
   findEvent, putEvent, removeEvent, eventsInVoice, voicesInUse, clipIdOf, effectiveSettings, validateProject,
-  serializeProject, parseProject,
+  serializeProject, parseProject, normalizeMix, holdEnd, remapEvent,
 } from '../../src/core/project.js';
 import { canonicalPos } from '../../src/core/grid.js';
 
@@ -266,4 +266,53 @@ test('normalizeEvents is O(n log n) (20 000 events in well under 50 ms)', () => 
   const t = performance.now();
   normalizeEvents(big);
   assert.ok(performance.now() - t < 50);
+});
+
+// ---- acceptance M7: hand-edited mix levels -------------------------------
+
+test('parseProject: a null or string mix level falls back to its default, with a warning', () => {
+  const p = createProject({ clipIds: ['c1'] });
+  p.mix.duck_db = null;
+  p.mix.song_gain_db = '-6';
+  p.mix.vocal_gain_db = 2;
+  p.mix.bed_files = ['stem.wav'];
+  const warnings = [];
+  const back = parseProject(JSON.stringify(p), { warnings });
+  assert.equal(back.mix.duck_db, 3);
+  assert.equal(back.mix.song_gain_db, 0);
+  assert.equal(back.mix.vocal_gain_db, 2, 'a real number is kept');
+  assert.deepEqual(back.mix.bed_files, ['stem.wav'], 'other mix fields are kept');
+  assert.equal(warnings.length, 2);
+  assert.match(warnings.join('\n'), /mix\.duck_db null is not a number of dB: using the default 3 dB/);
+  assert.match(warnings.join('\n'), /mix\.song_gain_db "-6" is not a number of dB: using the default 0 dB/);
+  // validateProject reports them too; parsing is idempotent and quiet the second time.
+  assert.equal(validateProject(JSON.parse(JSON.stringify(p))).warnings.filter((w) => /^mix\./.test(w)).length, 2);
+  const again = [];
+  assert.deepEqual(parseProject(back, { warnings: again }).mix, back.mix);
+  assert.deepEqual(again, []);
+  // Without the option nothing throws; a non-object mix is replaced whole.
+  assert.equal(parseProject({ ...p, mix: 'loud' }).mix.duck_db, 3);
+  assert.equal(normalizeMix({ duck_db: Infinity }).duck_db, 3);
+  assert.equal(normalizeMix({ duck_db: true }).duck_db, 3);
+});
+
+// ---- Hold wins: the hold field ----------------------------------------------
+
+test('hold: normalizeEvent keeps a positive hold on a place event and drops a bad one (not the event)', () => {
+  assert.deepEqual(normalizeEvent({ type: 'place', voice: 1, pos: 2, syllable: 'c1s1', hold: 3 }), { type: 'place', voice: 1, pos: 2, syllable: 'c1s1', hold: 3 });
+  assert.equal(normalizeEvent({ type: 'place', voice: 1, pos: 2, syllable: 'c1s1', hold: '1.5' }).hold, 1.5);
+  for (const bad of [0, -1, null, 'x', NaN, Infinity]) {
+    const e = normalizeEvent({ type: 'place', voice: 1, pos: 2, syllable: 'c1s1', hold: bad });
+    assert.ok(e && !('hold' in e), String(bad));
+  }
+  assert.ok(!('hold' in normalizeEvent({ type: 'rest', voice: 1, pos: 2, hold: 2 })));
+  const p = createProject({ clipIds: ['c1'] });
+  putEvent(p, { type: 'place', voice: 1, pos: 0, syllable: 'c1s1', hold: 2 });
+  assert.equal(parseProject(serializeProject(p)).events[0].hold, 2, 'round trip');
+  const v = validateProject({ ...p, events: [{ type: 'place', voice: 1, pos: 0, syllable: 'c1s1', hold: -2 }] });
+  assert.ok(v.ok);
+  assert.match(v.warnings.join('\n'), /hold -2 ignored/);
+  assert.equal(holdEnd({ pos: 4, hold: 2 }), 6);
+  assert.equal(holdEnd({ pos: 4 }), null);
+  assert.deepEqual(remapEvent({ type: 'place', voice: 1, pos: 4, syllable: 'c1s1', hold: 2 }, (x) => x * 2), { type: 'place', voice: 1, pos: 8, syllable: 'c1s1', hold: 4 });
 });

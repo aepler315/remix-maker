@@ -27,8 +27,10 @@ import { peaksOf } from '../canvas/peaks.js';
 import { BeatGrid, canonicalPos } from '../../core/grid.js';
 import { clipIdOf } from '../../core/project.js';
 import {
-  shiftGrid, halveTempo, doubleTempo, setDownbeat, dragBeat, replaceRegion, inferMeter, LONG_PAUSE_BEATS,
+  shiftGrid, halveTempo, doubleTempo, setDownbeat, dragBeat, nudgeBeat as nudgeOne, replaceRegion, inferMeter, snapSpans,
+  LONG_PAUSE_BEATS,
 } from '../../core/gridEdit.js';
+import { START_DELAY_S } from '../../audio/preview.js';
 
 loadCss(new URL('./grid.css', import.meta.url));
 
@@ -184,7 +186,9 @@ export default function create(state, app) {
 
   // Shift
   const msInput = h('input.ms-input.num', { type: 'text', value: '-10', spellcheck: false, inputMode: 'decimal', title: 'Milliseconds: negative moves the grid earlier. Enter applies.' });
-  msInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); shiftByField(); } });
+  // Enter applies and hands the keys back to the grid (Ctrl+Z, Space, arrows),
+  // as every other control here does after use.
+  msInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); shiftByField(); msInput.blur(); } });
   const nudge = (ms, label, key) => h('button.btn.small.nudge', { onclick: () => shiftBy(ms), title: `${ms < 0 ? 'Earlier' : 'Later'} by ${Math.abs(ms)} ms (${key})`, dataset: { ms: String(ms) } }, label);
 
   // Tempo
@@ -194,14 +198,16 @@ export default function create(state, app) {
   const beatInfo = h('div.beat-info.small.num');
   const meterInput = h('input.meter-input.num', { type: 'number', min: 1, max: 32, step: 1, value: 4, title: 'Beats per bar from the chosen downbeat' });
   meterInput.addEventListener('change', () => { meterTouched = true; meterInput.blur(); });
-  const scopeSel = h('select.scope-select', { title: 'Which bars to re-flag', onchange: (e) => e.target.blur() },
-    h('option', { value: 'local' }, 'these bars'), h('option', { value: 'all' }, 'whole song'));
+  const scopeSel = h('select.scope-select', {
+    title: 'Which bars to re-flag. "Up to odd bars": the run of regular bars around the beat, stopping at a bar of another length (on a song with no odd bar that is the whole song). "Whole song": every bar.',
+    onchange: (e) => e.target.blur(),
+  }, h('option', { value: 'local' }, 'up to odd bars'), h('option', { value: 'all' }, 'whole song'));
   const downBtn = h('button.btn.small.downbeat-btn', { onclick: () => makeDownbeat(), title: 'Make the selected beat a downbeat (D)' }, 'Make downbeat');
   const pinBtn = h('button.btn.small.pin-btn', { onclick: () => togglePin(selBeat), title: 'Pin or unpin the selected beat (P, or Ctrl+click a line)' }, 'Pin');
   const pinAroundBtn = h('button.btn.small.pin-around-btn', { onclick: () => pinNeighbours(), title: 'Pin the beats on either side, so a drag moves this beat alone (N)' }, 'Pin neighbours');
   const clearPinsBtn = h('button.btn.small.ghost.clear-pins-btn', { onclick: () => setPinsUndoable([], 'clear pins') }, 'Clear pins');
-  const beatNudgeL = h('button.btn.small.beat-nudge', { onclick: () => nudgeBeat(-1), title: 'Selected beat 1 ms earlier (, ; Shift: 10 ms)' }, `${MINUS}1 ms`);
-  const beatNudgeR = h('button.btn.small.beat-nudge', { onclick: () => nudgeBeat(+1), title: 'Selected beat 1 ms later (. ; Shift: 10 ms)' }, '+1 ms');
+  const beatNudgeL = h('button.btn.small.beat-nudge', { onclick: (e) => { nudgeBeat(-1); e.currentTarget.blur(); }, title: 'Selected beat 1 ms earlier; no other beat moves (, ; Shift: 10 ms)' }, `${MINUS}1 ms`);
+  const beatNudgeR = h('button.btn.small.beat-nudge', { onclick: (e) => { nudgeBeat(+1); e.currentTarget.blur(); }, title: 'Selected beat 1 ms later; no other beat moves (. ; Shift: 10 ms)' }, '+1 ms');
 
   // Tap
   const regionInfo = h('div.region-info.small.num');
@@ -212,6 +218,9 @@ export default function create(state, app) {
   const tapInfo = h('div.tap-info.small.num');
   const tapWarn = h('div.tap-warn.small');
 
+  // The next step of the journey (UI.md tabs: Song · Clips · Setup · Editor).
+  const nextBtn = h('button.btn.primary.next-btn', { onclick: () => app.show('clips'), title: 'Check the slices of each clip next (the Clips tab)' }, 'Next: Clips →');
+
   const host = h('div.grid-view');
   const el = h('section.screen.grid-screen', null,
     h('header.grid-head', null,
@@ -219,7 +228,8 @@ export default function create(state, app) {
       factsEl,
       confEl,
       h('span.spacer'),
-      verifyEl),
+      verifyEl,
+      nextBtn),
     h('div.grid-bar', null,
       playBtn,
       h('label.check', { title: 'Click on every beat (C)' }, clickBox, 'Click'),
@@ -253,7 +263,7 @@ export default function create(state, app) {
         beatInfo,
         h('div.row.wrap', null, downBtn, meterInput, h('span.muted.small', null, 'per bar,'), scopeSel),
         h('div.row.wrap', null, pinBtn, pinAroundBtn, clearPinsBtn, beatNudgeL, beatNudgeR),
-        h('div.small.muted', null, 'Drag a beat line to move it: the beats up to the nearest pins (or the song ends) re-interpolate. Pin neighbours first to move one beat alone; Alt+drag keeps the drift.')),
+        h('div.small.muted.beat-help', null, 'Drag a beat line to move it: the beats up to the nearest pins (or the song ends) follow on a smooth taper and keep their own timing. Alt+drag re-spaces them in a straight line. Nudge moves one beat only.')),
       h('section.grid-tool.tool-tap', null,
         h('h3', null, 'Tap along'),
         regionInfo,
@@ -261,10 +271,10 @@ export default function create(state, app) {
         tapInfo,
         tapWarn)),
     h('div.grid-help.small.muted', null,
-      'Space play/stop · L loop · click a beat to select it (D downbeat, P pin, N pin neighbours, , . nudge) · drag empty space to select a region · T tap along, A apply · [ ] halve/double · Ctrl+Z / Ctrl+Y undo/redo · Z whole song · PgUp/PgDn sections · wheel zooms, middle-drag pans'),
+      'Space play/stop · L loop · click a beat to select it (D downbeat, P pin, N pin neighbours, , . nudge) · drag empty space to select a region · T tap along, A apply · [ ] halve/double · Ctrl+Z / Ctrl+Y undo/redo · Z whole song · PgUp/PgDn sections · wheel zooms, middle-drag pans · click a chord to hear it'),
   );
 
-  const view = new TimelineView(host, { lanes: [{ id: 'vox', height: 30, label: 'Vox' }], dragPan: 'middle' });
+  const view = new TimelineView(host, { lanes: [{ id: 'chords', height: 20, label: 'Chords' }, { id: 'vox', height: 30, label: 'Vox' }], dragPan: 'middle' });
   view.onPointerDown = onDown;
   view.onPointerMove = onMove;
   view.onPointerUp = onUp;
@@ -387,11 +397,47 @@ export default function create(state, app) {
     state.setMelody({ offset_beats: canonicalPos(linear.a * m.offset_beats + linear.b), beat_scale: m.beat_scale * linear.a });
   }
 
-  function applyState({ beats, map = null, linear = null, pins: nextPins, bpm, verified = null, reason }) {
+  /** The song's whole-beat spans (sections, chords, key regions), as stored. */
+  function readSpans() {
+    const s = state.song;
+    return { sections: s.sections, chords: s.chords, key_regions: s.key_regions ?? null };
+  }
+
+  /**
+   * Spans after a re-indexing map, back on whole beats (ARCHITECTURE:
+   * sections sit on whole beats and tile from beat 0 to the last beat), so
+   * the editor's PageDown and Space land on a beat. Placements and melody
+   * notes keep their exact moments.
+   */
+  function snappedSpans() {
+    const s = state.song;
+    const last = s.beats.length - 1;
+    return {
+      sections: snapSpans(s.sections, { tile: true, start: 0, end: last }),
+      chords: snapSpans(s.chords),
+      key_regions: s.key_regions ? snapSpans(s.key_regions) : null,
+    };
+  }
+
+  function setSpans(sp) {
+    const s = state.song;
+    const differs = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
+    if (differs(s.sections, sp.sections)) state.setSongField('sections', sp.sections);
+    if (differs(s.chords, sp.chords)) state.setSongField('chords', sp.chords);
+    if (sp.key_regions && differs(s.key_regions, sp.key_regions)) state.setSongField('key_regions', sp.key_regions);
+  }
+
+  /**
+   * spans: exact spans to install after the remap (undo and redo), or
+   * 'snap' to round the remapped ones onto whole beats (a new edit).
+   */
+  function applyState({ beats, map = null, linear = null, pins: nextPins, bpm, verified = null, reason, spans = null }) {
     const melodyBefore = { ...(state.project.melody || {}) };
     applying = true;
     try {
       if (beats !== state.song.beats) remapWith(beats, map, reason);
+      if (spans === 'snap') setSpans(snappedSpans());
+      else if (spans) setSpans(spans);
       const curPins = Array.isArray(state.song.grid_pins) ? state.song.grid_pins : [];
       if (!samePins(curPins, nextPins)) state.setSongField('grid_pins', nextPins);
       if (bpm != null && bpm !== state.song.bpm) state.setSongField('bpm', bpm);
@@ -435,15 +481,31 @@ export default function create(state, app) {
       if (Math.abs(r - 1) > 1e-3) bpmAfter = Math.round(bpmBefore * r * 100) / 100;
     }
     const top = undoStack[undoStack.length - 1];
-    const merge = coalesce && top && top.coalesce === coalesce && !top.map && !map && !redoStack.length
-      && performance.now() - top.at < COALESCE_MS && state.song.beats === top.afterBeats;
+    // Only a run of the same nudge merges: anything else that changed since
+    // the top step (the verified tick, the pins) seals it, so one Ctrl+Z
+    // never undoes more than the user did in that run.
+    const merge = coalesce && top && top.coalesce === coalesce && !top.sealed && !top.map && !map && !redoStack.length
+      && performance.now() - top.at < COALESCE_MS && state.song.beats === top.afterBeats
+      && !!state.song.grid_verified === !!top.verifiedAfter && samePins(pinsBefore, top.pinsAfter);
     const inverse = map ? inverseOf(map, linear) : null;
     // A grid changed since it was auditioned is no longer verified (spec: it
     // counts as aligned once the user has heard it).
     const verifiedBefore = !!state.song.grid_verified;
     const unverify = beatsChanged && verifiedBefore;
-    applyState({ beats: finalBeats, map, linear, pins: pinsAfter, bpm: bpmAfter, verified: unverify ? false : null, reason: `grid:${label}` });
+    const spansBefore = map ? readSpans() : null;
+    const earlyBefore = map ? state.project.events.filter((e) => e.pos < 0).length : 0;
+    applyState({ beats: finalBeats, map, linear, pins: pinsAfter, bpm: bpmAfter, verified: unverify ? false : null, reason: `grid:${label}`, spans: map ? 'snap' : null });
+    const spansAfter = map ? readSpans() : null;
     if (unverify) toast('The grid changed, so it is no longer marked verified: listen again and re-check it', 'info', 3500);
+    // Sections now start on beat 0, so a placement the map put before it
+    // (a phase-1 halve maps beat 0 to −0.5) keeps its moment but sits ahead
+    // of the first section.
+    const early = map ? state.project.events.filter((e) => e.pos < 0).length - earlyBefore : 0;
+    if (early > 0) toast(`${early} placement${early === 1 ? ' now sits' : 's now sit'} before beat 0, ahead of the first section: ${early === 1 ? 'it keeps its' : 'they keep their'} moment; move ${early === 1 ? 'it' : 'them'} in the Editor if needed`, 'warn', 5000);
+    if (map && !nextPins && pinsAfter.length < pinsBefore.length) {
+      const k = pinsBefore.length - pinsAfter.length;
+      toast(`${k} pin${k === 1 ? '' : 's'} sat on beats this edit removed, so ${k === 1 ? 'it was' : 'they were'} dropped: re-pin before dragging`, 'warn', 5000);
+    }
     if (merge) {
       top.afterBeats = finalBeats;
       top.pinsAfter = pinsAfter;
@@ -455,7 +517,7 @@ export default function create(state, app) {
     } else {
       undoStack.push({
         label, coalesce, ms, at: performance.now(), map, linear, inverse,
-        beforeBeats, afterBeats: finalBeats, pinsBefore, pinsAfter, bpmBefore, bpmAfter,
+        beforeBeats, afterBeats: finalBeats, pinsBefore, pinsAfter, bpmBefore, bpmAfter, spansBefore, spansAfter,
         verifiedBefore, verifiedAfter: unverify ? false : verifiedBefore,
       });
     }
@@ -469,7 +531,7 @@ export default function create(state, app) {
     if (!e) { flash('Nothing to undo on the grid'); return; }
     if (state.song.beats !== e.afterBeats) { staleHistory(); return; }
     undoStack.pop();
-    applyState({ beats: e.beforeBeats, map: e.inverse, linear: e.linear && { a: 1 / e.linear.a, b: -e.linear.b / e.linear.a }, pins: e.pinsBefore, bpm: e.bpmBefore, verified: e.verifiedBefore, reason: 'grid:undo' });
+    applyState({ beats: e.beforeBeats, map: e.inverse, linear: e.linear && { a: 1 / e.linear.a, b: -e.linear.b / e.linear.a }, pins: e.pinsBefore, bpm: e.bpmBefore, verified: e.verifiedBefore, reason: 'grid:undo', spans: e.spansBefore });
     redoStack.push(e);
     flash(`Undid ${e.label}`);
     renderUi();
@@ -482,7 +544,7 @@ export default function create(state, app) {
     redoStack.pop();
     // The forward map again: the inverse put every position back exactly, so
     // this lands on the same values the edit produced the first time.
-    applyState({ beats: e.afterBeats, map: e.map, linear: e.linear, pins: e.pinsAfter, bpm: e.bpmAfter, verified: e.verifiedAfter, reason: 'grid:redo' });
+    applyState({ beats: e.afterBeats, map: e.map, linear: e.linear, pins: e.pinsAfter, bpm: e.bpmAfter, verified: e.verifiedAfter, reason: 'grid:redo', spans: e.spansAfter });
     undoStack.push(e);
     flash(`Redid ${e.label}`);
     renderUi();
@@ -561,18 +623,18 @@ export default function create(state, app) {
     commit({ label, result: { beats: state.song.beats, warnings: [] }, nextPins: next });
   }
 
-  function moveBeat(index, t, mode, coalesce = null) {
-    const r = dragBeat(state.song.beats, index, t, new Set(pins), { mode });
-    commit({ label: `move beat ${index}`, result: r, nextPins: [...r.pinned].sort((a, b) => a - b), coalesce });
-  }
-
+  // Owner's decision 2026-12-18: a nudge moves the selected beat only.
   function nudgeBeat(ms) {
     if (selBeat < 0) { toast('Click a beat line first', 'warn'); return; }
-    moveBeat(selBeat, state.grid.times[selBeat] + ms / 1000, 'linear', `nudge:${selBeat}`);
+    const r = nudgeOne(state.song.beats, selBeat, ms / 1000, new Set(pins));
+    commit({ label: `nudge beat ${selBeat}`, result: r, nextPins: [...r.pinned].sort((a, b) => a - b), coalesce: `nudge:${selBeat}` });
   }
 
   function setVerified(on) {
     if (!!state.song.grid_verified === !!on) return;
+    // A later nudge must not merge into the step before the tick.
+    const top = undoStack[undoStack.length - 1];
+    if (top) top.sealed = true;
     applying = true;
     try { state.setSongField('grid_verified', !!on); } finally { applying = false; }
     renderUi();
@@ -596,7 +658,10 @@ export default function create(state, app) {
     const p0 = g.posAt(region.t0);
     const bar = g.barAt(Math.max(0, p0));
     // A one-bar count-in, so the first beat of the region is tapped in time.
-    const from = Math.max(g.timeAt(p0 - (bar?.meter || meter)), Math.min(0, region.t0));
+    // Near the song start the count-in reaches before 0 s, where the preview
+    // plays silence; the beats there get their own count-in clicks (the
+    // pass has no metronome, so the old grid's click cannot pull the taps).
+    const from = Math.min(g.timeAt(p0 - (bar?.meter || meter)), region.t0);
     const to = region.t1 + 0.5 * g.periodAt(g.posAt(region.t1));
     tap.times = [];
     tap.used = [];
@@ -606,10 +671,109 @@ export default function create(state, app) {
     // One pass, no click: a second pass would interleave with the first, and
     // the old grid's click would pull the taps toward it.
     playOpts = { from, to, loop: false, solo: 'song', metronome: false };
+    stopCountIn();
     try { tr.play(playOpts); } catch (e) { tap.running = false; toast(`Playback failed: ${e.message}`, 'error'); }
+    if (tap.running) scheduleCountIn(tr, from, p0);
     attachPlayhead();
     view.invalidateStatic();
     renderUi();
+  }
+
+  // ---- count-in clicks and chord audition (own nodes on the preview's context) ----
+
+  let countIn = { nodes: [], times: [] };
+  function audioCtx(tr) {
+    try { return tr?.preview?.ctx || null; } catch { return null; }
+  }
+
+  /** Clicks on the count-in beats that fall before the song starts (song time < 0). */
+  function scheduleCountIn(tr, from, p0) {
+    const ctx = audioCtx(tr);
+    const g = state.grid;
+    const times = [];
+    for (let k = Math.ceil(g.posAt(from) - 1e-6); k < p0 - 1e-6; k++) {
+      const t = g.timeAt(k);
+      if (t >= from - 1e-6 && t < 0) times.push(t);
+    }
+    countIn = { nodes: [], times };
+    if (!ctx || !times.length) return;
+    // The preview's pass starts START_DELAY_S after play() at the start the
+    // transport really used (it may pad earlier for a lead-in); the music
+    // also runs through the master limiter's delay, which these clicks skip.
+    const start = Number.isFinite(tr._opts?.from) ? tr._opts.from : from;
+    const lat = Number.isFinite(tr.preview?.vocalLatency) ? tr.preview.vocalLatency : 0;
+    const c0 = ctx.currentTime + START_DELAY_S + lat;
+    for (const t of times) {
+      const at = c0 + (t - start);
+      if (at < ctx.currentTime) continue;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 1500;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.35, at + 0.002);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(at);
+      osc.stop(at + 0.06);
+      osc.onended = () => { osc.disconnect(); gain.disconnect(); };
+      countIn.nodes.push(osc);
+    }
+  }
+
+  function stopCountIn() {
+    for (const n of countIn.nodes) { try { n.stop(); } catch { /* already stopped */ } }
+    countIn.nodes = [];
+  }
+
+  const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  /** Pitch class of a chord root name ('Bb', 'F#'), or NaN. */
+  function rootPc(name) {
+    const m = /^([A-G])([#b♯♭]*)/.exec(String(name || ''));
+    if (!m) return NaN;
+    let pc = PC[m[1]];
+    for (const ch of m[2]) pc += ch === '#' || ch === '♯' ? 1 : -1;
+    return ((pc % 12) + 12) % 12;
+  }
+
+  function chordName(c) {
+    return `${c.root ?? '?'}${c.quality === 'min' ? 'm' : ''}`;
+  }
+
+  let lastChordAudition = null;
+  /** A short triad for one chord (root in octave 3, the song's tuning applied). */
+  function auditionChord(c) {
+    const ctx = audioCtx(transport());
+    const pc = rootPc(c.root);
+    lastChordAudition = { name: chordName(c), start_beat: c.start_beat, midi: [] };
+    flash(`${chordName(c)} · beats ${c.start_beat}–${c.end_beat}`);
+    if (!Number.isFinite(pc)) return;
+    const root = 48 + pc;
+    const notes = [root, root + (c.quality === 'min' ? 3 : 4), root + 7, root + 12];
+    lastChordAudition.midi = notes;
+    if (!ctx) return;
+    try { if (ctx.state !== 'running') ctx.resume().catch(() => {}); } catch { /* ignore */ }
+    const cents = Number.isFinite(state.song?.tuning_cents) ? state.song.tuning_cents : 0;
+    const at = ctx.currentTime + 0.02;
+    const out = ctx.createGain();
+    out.gain.setValueAtTime(0.0001, at);
+    out.gain.exponentialRampToValueAtTime(0.22, at + 0.02);
+    out.gain.setValueAtTime(0.22, at + 0.6);
+    out.gain.exponentialRampToValueAtTime(0.0001, at + 1.1);
+    out.connect(ctx.destination);
+    for (const m of notes) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = 440 * 2 ** ((m + cents / 100 - 69) / 12);
+      osc.connect(out);
+      osc.start(at);
+      osc.stop(at + 1.15);
+      osc.onended = () => osc.disconnect();
+    }
+    setTimeout(() => out.disconnect(), 1400);
+  }
+
+  function chordAt(pos) {
+    return (state.song?.chords || []).find((c) => pos >= c.start_beat && pos < c.end_beat) || null;
   }
 
   function recordTap(e) {
@@ -710,6 +874,7 @@ export default function create(state, app) {
 
   function stopPlay() {
     clearTimeout(replayTimer);
+    stopCountIn();
     const tr = transport();
     if (tr?.playing) tr.stop();
     tap.running = false;
@@ -814,11 +979,16 @@ export default function create(state, app) {
       return false;
     }
     if (p.area !== 'wave' && p.area !== 'lane') return false;
+    if (p.area === 'lane' && p.lane === 'chords') {
+      const c = chordAt(p.pos);
+      if (c) { auditionChord(c); return true; }
+      return false;
+    }
     const b = p.beat;
     if (b) {
       if (p.ctrlKey || p.metaKey) { selectBeat(b.index); togglePin(b.index); return true; }
       selectBeat(b.index);
-      drag = { kind: 'beat', index: b.index, x0: p.x, grabT: p.time, t0: state.grid.times[b.index], beats: state.song.beats, mode: p.altKey ? 'ramp' : 'linear', preview: null, span: dragSpan(b.index, pins) };
+      drag = { kind: 'beat', index: b.index, x0: p.x, grabT: p.time, t0: state.grid.times[b.index], beats: state.song.beats, mode: p.altKey ? 'linear' : 'taper', preview: null, span: dragSpan(b.index, pins) };
       return true;
     }
     drag = { kind: 'region', t0: p.time, x0: p.x };
@@ -921,8 +1091,40 @@ export default function create(state, app) {
       ctx.fillRect(Math.round(x) - 0.5, y + 5, 1, L.height - y - 5);
       ctx.globalAlpha = 1;
     }
+    drawChords(ctx, v);
     drawVox(ctx, v);
     drawTaps(ctx, v);
+  }
+
+  // Chord names in their own lane, one box per chord window. Labels that
+  // would overlap the one before are left out (the box still shows).
+  let chordLabels = [];
+  function drawChords(ctx, v) {
+    chordLabels = [];
+    const lane = v.layout.lanes.find((l) => l.id === 'chords');
+    const chords = state.song?.chords;
+    if (!lane || !chords?.length || lane.h < 8) return;
+    const { p0, p1 } = v.getBeatRange();
+    const y = lane.y + 2, hh = lane.h - 4;
+    ctx.font = `600 11px ${colors.font}`;
+    ctx.textBaseline = 'middle';
+    let labelRight = Math.max(view.laneLabelInset ?? 0, 62);
+    for (const c of chords) {
+      if (c.end_beat < p0 || c.start_beat > p1) continue;
+      const xa = v.posToX(c.start_beat), xb = v.posToX(c.end_beat);
+      ctx.fillStyle = c.quality === 'min' ? 'rgba(160, 130, 255, 0.16)' : 'rgba(90, 169, 255, 0.16)';
+      ctx.fillRect(xa + 1, y, Math.max(1, xb - xa - 2), hh);
+      const name = chordName(c);
+      const tx = Math.max(xa + 4, labelRight + 4);
+      const w = ctx.measureText(name).width;
+      if (tx + w > xb - 2 && xb - xa > 0) continue;
+      ctx.fillStyle = colors.text;
+      ctx.globalAlpha = Number.isFinite(c.confidence) && c.confidence < 0.5 ? 0.6 : 1;
+      ctx.fillText(name, tx, y + hh / 2);
+      ctx.globalAlpha = 1;
+      chordLabels.push({ name, start_beat: c.start_beat, end_beat: c.end_beat, x: tx });
+      labelRight = tx + w;
+    }
   }
 
   function drawVox(ctx, v) {
@@ -1119,6 +1321,11 @@ export default function create(state, app) {
     renderTap();
   }
 
+  function anchorLevelText(x) {
+    if (!Number.isFinite(x)) return '–';
+    return x === 0.5 ? '½×' : `${+x.toFixed(2)}×`;
+  }
+
   function renderTap() {
     const r = tap.result;
     fill(regionInfo, region ? h('span', null, 'Region: ', h('strong', null, regionText(region))) : h('span.muted', null, 'Drag across the waveform to select a region.'));
@@ -1145,6 +1352,10 @@ export default function create(state, app) {
     const delta = r.beats.length - state.song.beats.length;
     fill(tapInfo,
       h('div', null, h('strong', null, `${(60 / f.period).toFixed(2)} BPM`), ` · ${tap.used.length} of ${n} taps used${f.dropped ? `, ${f.dropped} ignored` : ''} · residual ${f.residualMs.toFixed(1)} ms`),
+      Number.isFinite(f.anchorConfidence)
+        ? h('div.anchor-info', { title: 'midio-pixel BeatAnchor: how consistently the taps fell on a beat of the old grid, and the beat level it settled on (1× = the grid beat, 2× = every other beat, ½× = between beats)' },
+          `BeatAnchor: confidence ${pct(f.anchorConfidence)} · level ${anchorLevelText(f.anchorLevel)}`)
+        : null,
       h('div', null, r.mode === 'keep' ? 'Keeps the beat count: positions stay, times move.'
         : r.mode === 'reindex' ? `Re-indexes the region (${delta >= 0 ? '+' : MINUS}${Math.abs(delta)} beats): later placements keep their times.` : 'No change.',
       f.runs > 1 ? ` ${f.runs} runs, longest pause ${f.longestPauseBeats} beats.` : ''));
@@ -1256,6 +1467,10 @@ export default function create(state, app) {
       get redo() { return redoStack.map((x) => x.label); },
       get spots() { return spots.map((s) => ({ ...s })); },
       get playOpts() { return playOpts && { ...playOpts }; },
+      get countIn() { return countIn.times.slice(); },
+      get chordLabels() { return chordLabels.map((c) => ({ ...c })); },
+      get lastChordAudition() { return lastChordAudition && { ...lastChordAudition }; },
+      auditionChordAt: (pos) => { const c = chordAt(pos); if (c) auditionChord(c); return !!c; },
       selectBeat,
       setRegion: (a, b) => setRegion(a, b),
       setTaps,

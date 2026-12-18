@@ -75,11 +75,15 @@ class IntervalIndex {
  */
 export class PitchContext {
   /**
-   * @param {{ song: object, melodyNotes?: Array|null, confidenceThreshold?: number }} opts
-   *   melodyNotes null = the song's detected melody.
+   * @param {{ song: object, melodyNotes?: Array|null, confidenceThreshold?: number, project?: object|null }} opts
+   *   melodyNotes null = the project's melody source when a project is given
+   *   (resolveMelodyNotes: no notes unless melody.source is 'detected', so
+   *   Melody falls back to the Chord target, as the plan does), else the
+   *   song's detected melody.
    */
-  constructor({ song, melodyNotes = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD } = {}) {
+  constructor({ song, melodyNotes = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD, project = null } = {}) {
     this.song = song || {};
+    this._project = project && typeof project === 'object' ? project : null;
     const tc = num(this.song.tuning_cents);
     /** song.tuning_cents, and the same offset in semitones for chord/keysnap/melody targets. */
     this.tuningCents = Number.isFinite(tc) ? tc : 0;
@@ -132,7 +136,7 @@ export class PitchContext {
 
   get melody() {
     if (!this._melody) {
-      const notes = Array.isArray(this._melodyNotes) ? this._melodyNotes : resolveMelodyNotes({ song: this.song });
+      const notes = Array.isArray(this._melodyNotes) ? this._melodyNotes : resolveMelodyNotes({ project: this._project, song: this.song });
       this._melody = new MelodyIndex(notes);
     }
     return this._melody;
@@ -219,10 +223,14 @@ export function pitchTargetIn(ctx, { mode, syllable, pos, manual = null }) {
  * for the contract but unused: chords, keys and notes are all in beats.
  * @param {{ mode: string, syllable: object, pos: number, song: object, grid?: object,
  *   melodyNotes?: Array|null, manual?: {semitones?: number, cents?: number},
- *   confidenceThreshold?: number }} args
+ *   confidenceThreshold?: number, project?: object|null }} args
+ *   project (optional): with melodyNotes null, its melody.source decides the
+ *   notes exactly as buildRenderPlan does (None or an unloaded MIDI = no
+ *   notes = 'chord-fallback'), so a preview matches the placement. Without
+ *   it, null still means the detected melody.
  */
-export function pitchTarget({ mode, syllable, pos, song, grid = null, melodyNotes = null, manual = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD }) {
+export function pitchTarget({ mode, syllable, pos, song, grid = null, melodyNotes = null, manual = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD, project = null }) {
   void grid;
-  const ctx = new PitchContext({ song, melodyNotes, confidenceThreshold });
+  const ctx = new PitchContext({ song, melodyNotes, confidenceThreshold, project });
   return pitchTargetIn(ctx, { mode, syllable, pos, manual });
 }

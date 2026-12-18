@@ -4,7 +4,8 @@
 // word costs one typed dot (rhy.thm), never a wrong cut.
 //
 // Rules, in order:
-//  1. Words split on whitespace. Punctuation is stripped, except an apostrophe
+//  1. Words split on whitespace and on hyphens and dashes (son-of-a-bitch is
+//     four words, mother-fucker two). Punctuation is stripped, except an apostrophe
 //     inside a word (you're) and a dot inside a word, which is a manual split:
 //     moth.er gives "moth", "er", and a dotted word is split at its dots only.
 //  2. Nuclei are runs of vowel letters: a e i o u, and y unless it is
@@ -43,6 +44,10 @@ const UNITS2 = new Set([...DIGRAPHS, ...BLENDS]);
 const STAY_BEHIND = new Set(['ck', 'ng', 'x']);
 const DIGRAPH_SET = new Set(DIGRAPHS);
 
+/** Word breaks: whitespace, and the hyphen and dash characters (ASCII
+ *  hyphen-minus, Unicode hyphen, non-breaking hyphen, figure dash, en and em
+ *  dashes, horizontal bar, minus sign, small and fullwidth hyphen-minus). */
+const WORD_BREAK = /[\s\-\u2010-\u2015\u2212\uFE63\uFF0D]+/u;
 const isLetterOrDigit = (ch) => /[\p{L}\p{N}]/u.test(ch);
 
 /**
@@ -52,7 +57,7 @@ const isLetterOrDigit = (ch) => /[\p{L}\p{N}]/u.test(ch);
 export function syllabify(text) {
   const words = [];
   const syllables = [];
-  for (const token of String(text ?? '').split(/\s+/)) {
+  for (const token of String(text ?? '').split(WORD_BREAK)) {
     const pieces = cleanToken(token);
     if (!pieces) continue;
     const w = words.length;

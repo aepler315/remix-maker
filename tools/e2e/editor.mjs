@@ -18,6 +18,14 @@
 //     into C′ (preselected from C) equals core propagate() and is one undo
 //     step; Copy rhythm with "active voice only" advances the pointers;
 //   - renderer.ensure is asked for the visible entries;
+//   - fixes (2026-12-18): the AudioContext warms on the first pointerdown;
+//     paging past empty sections pops no chooser (a jump offers after a
+//     dwell), a dismissed offer returns, the note matches the selection, the
+//     bar sits over the other half; Copy rhythm sets lastUsed; Esc returns to
+//     the pair the zoom came from; the offset field and cursor stay inside
+//     the song and stale offset messages clear; inspector numbers clamp and
+//     st/¢ lock outside Manual; the fitting status counts fitted renders; the
+//     last section pair shows the song's tail and a cursor past it;
 //   - screenshots at 1920×1080 and 1366×768 (out/e2e/editor-*.png) with
 //     layout checks; key-to-frame latency and held Space (synthetic auto-repeat
 //     at 30 Hz with ~100 blocks on screen).
@@ -42,7 +50,8 @@ async function frames(n = 2) {
   await t.page.evaluate((k) => new Promise((r) => { let i = 0; const f = () => (++i >= k ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
 }
 async function settle() {
-  await t.page.waitForFunction(() => !window.__app.app.current?.debug?.view?.animating, null, { timeout: 5000 });
+  // The view's animation, and a jump's deferred propagation offer (shown or dropped).
+  await t.page.waitForFunction(() => { const d = window.__app.app.current?.debug; return !d?.view?.animating && !(d?.pendingOffer >= 0); }, null, { timeout: 5000 });
   await frames(2);
 }
 async function press(key) { await t.page.keyboard.press(key); await frames(1); }
@@ -119,6 +128,21 @@ async function main() {
     return true;
   });
 
+  // ---- 0. AudioContext warm-up -----------------------------------------------------------------
+  console.log('audio warm-up');
+  {
+    const hasPreview = await t.app(({ state }) => !!state.services.preview);
+    if (hasPreview) {
+      const before0 = await t.app(({ state, app }) => ({ ctx: !!state.services.preview._ctx, warm: app.current.debug.audioWarm }));
+      // A click on an inert part of the editor (the cursor readout): no key yet.
+      await t.page.click('.ed-pos');
+      await frames(2);
+      const after0 = await t.app(({ state, app }) => ({ ctx: !!state.services.preview._ctx, state: state.services.preview._ctx?.state, warm: app.current.debug.audioWarm }));
+      report.warm = { before: before0, after: after0 };
+      c.ok(after0.ctx && after0.warm, `the AudioContext is built before the first key: on mount when the page already had a gesture, else on the first pointerdown (after mount: ${before0.ctx}, after a click: ${after0.ctx}, ${after0.state})`);
+    } else console.log('  (no preview service: warm-up not checked)');
+  }
+
   // ---- 1. opening state -------------------------------------------------------------------
   console.log('opening state');
   let d = await dbg();
@@ -172,6 +196,25 @@ async function main() {
     await t.page.mouse.move(5, 5);
   }
   c.ok(await t.page.evaluate(() => document.querySelector('.ed-cursor').textContent === 'beat 8'), 'cursor readout follows (beat 8)');
+  // Fitting status: the 8 placements show as pending (instant preview) until their fitted renders land.
+  if (await t.app(({ state }) => !!state.services.renderer)) {
+    const seen = await t.page.evaluate(async () => {
+      const out = [];
+      const t0 = performance.now();
+      while (performance.now() - t0 < 30000) {
+        const f = window.__app.app.current.debug.fit;
+        out.push(`${f.state}:${f.fitted}/${f.total}:${f.pendingDrawn}`);
+        if (f.state === 'done' && f.total === 8) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return out.filter((x, i, a) => i === 0 || x !== a[i - 1]);
+    });
+    report.fitStates = seen;
+    c.ok(seen.some((x) => /^pending:\d+\/8:[1-9]/.test(x)), `while fitting, the chip says so and pending blocks are drawn as such (${seen.slice(0, 4).join(' → ')})`);
+    const f = (await dbg()).fit;
+    c.ok(f.state === 'done' && f.fitted === 8 && f.text === 'Fitted 8/8' && f.pendingDrawn === 0, `once rendered: "${f.text}", no pending blocks (${seen.at(-1)})`);
+    c.eq(await t.page.evaluate(() => document.querySelector('.ed-fit').textContent), 'Fitted 8/8', 'the top bar shows the fitting status');
+  } else console.log('  (no renderer: fitting status not checked)');
 
   // ---- 3. R, X, Shift+X, Ctrl+Shift+X, H, S with undo and redo -------------------------------------
   console.log('loop actions with undo / redo');
@@ -325,6 +368,51 @@ async function main() {
 
   // ---- 7. navigation -----------------------------------------------------------------------------
   console.log('navigation');
+  {
+    // Paging past empty sections pops nothing; only where the cursor stays is offered.
+    const back = (await snap()).cursor;
+    const seen = await t.page.evaluate(async () => {
+      const dbg = () => window.__app.app.current.debug;
+      const out = [];
+      const key = (code) => document.dispatchEvent(new KeyboardEvent('keydown', { key: code, code, bubbles: true, cancelable: true }));
+      for (let i = 0; i < 3; i++) {
+        key('PageDown');
+        const t0 = performance.now();
+        while (performance.now() - t0 < 700) { out.push(dbg().propagation?.toIndex ?? -1); await new Promise((r) => setTimeout(r, 50)); }
+      }
+      return { shown: [...new Set(out.filter((x) => x >= 0))], at: window.__app.state.loop.cursor };
+    });
+    c.eq(seen.shown, [], `PageDown ×3 at 700 ms: no chooser for the sections paged past (cursor ${seen.at})`);
+    await settle();
+    d = await dbg();
+    c.ok(d.propagation?.toIndex === 4, `the section the cursor stays in (C′) is offered after the dwell (${JSON.stringify(d.propagation)})`);
+    c.ok(d.propagation && !/Copy exactly is preselected/.test(d.propagation.note) && d.propagation.mode === 'blank',
+      `C′ (its C empty): Blank selected and the note does not claim Copy exactly ("${d.propagation?.note}")`);
+    await press('Escape');
+    await t.app(({ state }, pos) => state.act('setCursor', pos), back);
+    await settle();
+  }
+  {
+    // Leaving the editor during the dwell does not lose the offer: it comes back on return.
+    const back = (await snap()).cursor;
+    const mid = await t.page.evaluate(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', code: 'PageDown', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 200));
+      const pending = window.__app.app.current.debug.pendingOffer;
+      window.__app.app.show('setup');
+      await new Promise((r) => setTimeout(r, 400));
+      window.__app.app.show('editor');
+      return { pending, cursor: window.__app.state.loop.cursor };
+    });
+    c.ok(mid.pending === 2, `PageDown into empty C arms a dwell offer (pending ${mid.pending}, cursor ${mid.cursor})`);
+    await settle();
+    d = await dbg();
+    c.ok(d.propagation?.toIndex === 2 && (await snap()).cursor === mid.cursor,
+      `leaving for Setup during the dwell and coming back still offers C (${JSON.stringify(d.propagation)})`);
+    await press('Escape');
+    await t.app(({ state }, pos) => state.act('setCursor', pos), back);
+    await settle();
+  }
   await press('PageDown');
   await settle();
   d = await dbg(); s = await snap();
@@ -380,6 +468,7 @@ async function main() {
   await settle();
   d = await dbg(); s = await snap();
   c.ok(s.cursor === 47 && d.vi === 1, `the cursor entering the second visible section keeps the view (vi ${d.vi})`);
+  c.ok(d.propagation?.toIndex === 2 && d.propagation.side === 'left', `the offer for the second visible section sits over the first one (${d.propagation?.side})`);
   await t.app(({ state }) => state.act('setCursor', 82));
   await press('KeyH');
   await settle();
@@ -517,6 +606,14 @@ async function main() {
   before = await snap();
   await t.page.selectOption('.in-pitch', 'manual');
   await frames(1);
+  await t.page.fill('.in-semis', '60');
+  await t.page.press('.in-semis', 'Enter');
+  await frames(2);
+  {
+    const ov = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2).override;
+    const shown = await t.page.evaluate(() => document.querySelector('.in-semis').value);
+    c.ok(ov?.semitones === 48 && shown === '48', `st 60 is clamped to the field's max 48 (stored ${ov?.semitones}, shown ${shown})`);
+  }
   await t.page.fill('.in-semis', '20');
   await t.page.press('.in-semis', 'Enter');
   await frames(2);
@@ -542,17 +639,25 @@ async function main() {
   await frames(2);
   ev = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2);
   c.eq(ev.override, { pitch_mode: 'manual', semitones: 20, length_mode: 'overlap', fill: 0.5, formant_preserve: false, cents: -30 }, 'fill, formants and cents overrides');
+  await t.page.fill('.in-fill', '0');
+  await t.page.press('.in-fill', 'Enter');
+  await frames(2);
+  ev = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2);
+  c.ok(ev.override.fill === 0.05, `fill 0 % is clamped to the field's min 5 % (stored ${ev.override.fill})`);
+  await press('Control+KeyZ');
   const undoCount = await t.app(({ state }) => state.loop.history.length);
   await press('Control+KeyZ');
   ev = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2);
   c.ok(ev.override && !('cents' in ev.override) && (await t.app(({ state }) => state.loop.history.length)) === undoCount - 1, 'each override change is one undo step');
-  await t.page.selectOption('.in-pitch', '');
-  await frames(1);
   await t.page.fill('.in-semis', '');
   await t.page.press('.in-semis', 'Enter');
   await frames(1);
+  await t.page.selectOption('.in-pitch', '');
+  await frames(1);
   ev = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2);
   c.ok(!ev.override?.pitch_mode && !('semitones' in (ev.override || {})), 'choosing Project default removes the override key');
+  c.ok(await t.page.evaluate(() => document.querySelector('.in-semis').disabled && document.querySelector('.in-cents').disabled),
+    'outside Manual pitch mode, st and ¢ are locked (they would be stored and do nothing)');
   c.ok(await t.page.evaluate(() => { const el = document.querySelector('.ed-inspector'); return el.scrollHeight <= el.clientHeight + 1; }), '1920: the inspector shows a selection without scrolling');
   await shot('editor-1920-selection');
   // Swap from the tray (with a selection the tray swaps instead of picking).
@@ -680,7 +785,8 @@ async function main() {
   await press('PageDown');
   await settle();
   d = await dbg();
-  c.ok(!d.propagation, 'D, whose offer was dismissed earlier, is not offered again');
+  c.ok(d.propagation?.toIndex === 3, `D, dismissed earlier and still empty, is offered again on coming back (${JSON.stringify(d.propagation)})`);
+  if (d.propagation) await press('Escape');
   // C′: Copy exactly from C is preselected.
   await press('PageDown');
   await settle();
@@ -709,7 +815,11 @@ async function main() {
   c.eq((await snap()).events.filter((e) => inSec(e, secs[4])), expectExact, 'Redo brings it back');
   // A′ (6): Copy rhythm from A, active voice only, through the bar's controls.
   await press('PageDown'); await settle();
-  if ((await dbg()).propagation?.toIndex === 5) await press('Escape');
+  d = await dbg();
+  if (d.propagation?.toIndex === 5) {
+    c.ok(d.propagation.mode === 'blank' && !/Copy exactly is preselected/.test(d.propagation.note), `D′ (its D empty): the note matches Blank ("${d.propagation.note}")`);
+    await press('Escape');
+  }
   await press('PageDown'); await settle();
   d = await dbg();
   c.ok(d.propagation?.toIndex === 6 && d.propagation.mode === 'exact' && d.propagation.from === 0, `A′ preselects Copy exactly from A (${JSON.stringify(d.propagation)})`);
@@ -727,9 +837,14 @@ async function main() {
   c.eq(gotA2, expectRhythm.events, 'Copy rhythm (voice 1 only) matches core propagate()');
   c.ok(gotA2.every((e) => e.voice === before.activeVoice), 'only the active voice was copied');
   c.eq(after.pointers, expectRhythm.pointers, `Copy rhythm continues the pointers (c1 → ${expectRhythm.pointers.c1})`);
+  {
+    const lastPl = [...gotA2].filter((e) => e.type === 'place').sort((a, b) => a.pos - b.pos || a.voice - b.voice).at(-1);
+    c.ok(lastPl && after.lastUsed.c1 === lastPl.syllable, `Copy rhythm sets lastUsed to the last syllable it placed (${after.lastUsed.c1}, was ${before.lastUsed.c1})`);
+  }
   await press('Control+KeyZ');
   s = await snap();
   c.ok(s.events.filter((e) => inSec(e, secs[6])).length === 0 && JSON.stringify(s.pointers) === JSON.stringify(before.pointers), 'Undo removes the rhythm copy and restores the pointers');
+  c.eq(s.lastUsed, before.lastUsed, 'Undo restores lastUsed too');
   // "Copy section…" opens the bar for any section on demand.
   await t.page.click('.ed-copy');
   await frames(1);
@@ -780,6 +895,29 @@ async function main() {
       await frames(2);
       const fit = await t.page.evaluate(() => { const el = document.querySelector('.ed-inspector'); return { sh: el.scrollHeight, ch: el.clientHeight }; });
       c.ok(fit.sh <= fit.ch + 1, `1366: the inspector shows a selection with warnings without scrolling (${fit.sh} / ${fit.ch} px)`);
+      // Nothing in the inspector is cut off: facts and the select labels fit (M5 at 1366).
+      const clip = await t.page.evaluate(() => {
+        const facts = [...document.querySelectorAll('.ed-inspector .insp-facts dd')].map((dd) => ({ t: dd.textContent, over: dd.scrollWidth > dd.clientWidth + 1 }));
+        const sels = ['.in-pitch', '.in-length', '.in-formant', '.in-swap'].map((q) => {
+          const sel = document.querySelector(q);
+          const cs = getComputedStyle(sel);
+          const span = document.createElement('span');
+          span.style.font = cs.font;
+          span.style.position = 'absolute';
+          span.style.whiteSpace = 'pre';
+          span.textContent = sel.options[sel.selectedIndex]?.textContent ?? '';
+          document.body.appendChild(span);
+          const w = span.getBoundingClientRect().width;
+          span.remove();
+          // Text box: the select minus its padding and the drop-down arrow (~16 px).
+          const room = sel.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 16;
+          return { q, t: span.textContent, w: Math.round(w), room: Math.round(room), over: w > room + 0.5 };
+        });
+        return { facts, sels };
+      });
+      report.inspector1366 = clip;
+      c.ok(clip.facts.every((f) => !f.over), `1366: every inspector fact fits (${clip.facts.filter((f) => f.over).map((f) => f.t).join(' | ') || 'none cut'})`);
+      c.ok(clip.sels.every((x) => !x.over), `1366: the inspector selects show their whole label (${clip.sels.filter((x) => x.over).map((x) => `${x.t} ${x.w}>${x.room}`).join(' | ') || 'none cut'})`);
       await shot('editor-1366-selection');
       await press('Escape');
     }
@@ -894,11 +1032,110 @@ async function main() {
   c.ok(d.lanes.length === 16 && act?.id === 9 && act.h >= 22 && others.every((l) => l.h < act.h && l.h >= 5), `16 voices: active lane ${act?.h} px, the others ${others[0]?.h} px strips`);
   await shot('editor-1920-voices');
 
+  await fixes();
+
   fs.writeFileSync(path.join(OUT, 'editor-report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ latency: report.latency, held: report.held, layout: report.layout }, null, 1));
 
   const errors = t.errors();
   c.eq(errors, [], 'no console errors or page errors');
+}
+
+/** Section 14: the 2026-12-18 acceptance fixes that need their own setup. */
+async function fixes() {
+  console.log('fixes');
+  let d, s;
+  const fx = {};
+  report.fixes = fx;
+  const info = await t.app(({ state }) => ({
+    dur: state.song.duration_s, nSec: state.sections.length,
+    last: state.sections.at(-1), prev: state.sections.at(-2),
+    endPos: state.grid.posAt(state.song.duration_s), lastBeat: state.grid.lastPos,
+  }));
+  await t.app(({ state }) => { state.act('setVoice', 1); state.act('setStep', 1); });
+  if (await t.page.evaluate(() => document.querySelector('.ed-step') === document.activeElement)) await t.page.evaluate(() => document.activeElement.blur());
+
+  // Esc returns to the pair the zoom was entered from (A · B, beat 30 in B).
+  {
+    // Page back to A · B.
+    for (let i = 0; i < info.nSec; i++) { await t.page.keyboard.press('PageUp'); await frames(1); }
+    await settle();
+    if ((await dbg()).propagation) await press('Escape');
+    c.eq((await dbg()).vi, 0, 'fixes: A · B shown');
+    const p = await pointAt(30, 'wave');
+    await t.page.mouse.click(p.x, p.y);
+    await settle();
+    d = await dbg();
+    c.ok(d.mode === 'beat' && d.zoomK === 30, 'fixes: beat 30 (in B) zoomed from A · B');
+    // The offset field: a huge value is clamped to the song, with a note.
+    await t.page.fill('.zoom-offset', '+99999999999999999999/3');
+    await t.page.press('.zoom-offset', 'Enter');
+    await frames(2);
+    s = await snap();
+    const msg = await t.page.evaluate(() => ({ t: document.querySelector('.zoom-err').textContent, bad: document.querySelector('.zoom-offset').classList.contains('bad') }));
+    fx.huge = { cursor: s.cursor, msg };
+    c.ok(Number.isFinite(s.cursor) && s.cursor <= info.endPos + 1e-6 && s.cursor > info.lastBeat - 1, `a huge offset stops at the song end (${s.cursor} ≤ ${r1(info.endPos)}), "${msg.t}"`);
+    await settle();
+    // Back to beat 30's zoom for the remaining checks.
+    await t.app(({ app }) => app.current.debug.zoomBeat(30));
+    await settle();
+    // A bad offset, then another way of moving the cursor: the message goes.
+    await t.page.fill('.zoom-offset', '1/0');
+    await t.page.press('.zoom-offset', 'Enter');
+    await frames(1);
+    const errShown = await t.page.evaluate(() => document.querySelector('.zoom-err').textContent);
+    await t.page.evaluate(() => document.activeElement?.blur());
+    await press('ArrowRight');
+    await frames(2);
+    const errAfter = await t.page.evaluate(() => ({ t: document.querySelector('.zoom-err').textContent, bad: document.querySelector('.zoom-offset').classList.contains('bad') }));
+    c.ok(errShown.length > 0 && errAfter.t === '' && !errAfter.bad, `an offset error ("${errShown}") clears once the cursor moves another way`);
+    await press('Escape');
+    await settle();
+    d = await dbg();
+    c.ok(d.mode === 'sections' && d.vi === 0, `Esc returns to A · B, the pair the zoom came from (vi ${d.vi})`);
+  }
+  // Beat 0 zoom: the cursor never goes before beat 0.
+  {
+    await t.app(({ app }) => app.current.debug.zoomBeat(0));
+    await settle();
+    await press('ArrowLeft');
+    await frames(1);
+    s = await snap();
+    c.eq(s.cursor, 0, 'in the beat-0 zoom, ← keeps the cursor at beat 0 (no negative position)');
+    const lineLeft = await pointAt(-0.25, 'wave');
+    await t.page.mouse.click(lineLeft.x, lineLeft.y);
+    await frames(2);
+    s = await snap();
+    c.ok(s.cursor >= 0, `clicking the −1/4 line keeps the cursor at ${s.cursor}`);
+    c.ok(!/bar \d+\.0\b/.test(await t.page.evaluate(() => document.querySelector('.ed-cursor-bar').textContent)), 'the bar readout never reads ".0"');
+    await press('Escape');
+    await settle();
+  }
+
+  // The last pair shows the song's tail; a cursor and placements past it stay in view, with a warning.
+  {
+    await t.app(({ state }) => state.act('setVoice', 7));
+    await press('PageDown'); // explicit jumps to the end
+    for (let i = 0; i < info.nSec; i++) { await t.page.keyboard.press('PageDown'); await frames(1); }
+    await settle();
+    if ((await dbg()).propagation) await press('Escape');
+    d = await dbg();
+    fx.lastPair = { vi: d.vi, t1: d.t1, dur: info.dur };
+    c.ok(d.vi === info.nSec - 2 && d.t1 >= info.dur, `the last pair runs to the song end (${r1(d.t1)} s ≥ ${r1(info.dur)} s)`);
+    await t.app(({ state }, p) => state.act('setCursor', p), Math.floor(info.lastBeat) - 2);
+    await settle();
+    const statuses = [];
+    for (let i = 0; i < 5; i++) { await press('Space'); await settle(); statuses.push((await dbg()).status); }
+    d = await dbg();
+    const cur = await t.app(({ app, state }) => { const v = app.current.debug.view; return { x: v.posToX(state.loop.cursor), w: v.width, cursor: state.loop.cursor }; });
+    fx.tail = { cur, statuses };
+    c.ok(cur.x >= 0 && cur.x <= cur.w, `the cursor past the last beat line stays on screen (x ${r1(cur.x)} of ${r1(cur.w)}, beat ${cur.cursor})`);
+    const lastBlocks = d.blocks.filter((b) => b.voice === 7 && b.kind === 'place' && b.pos >= Math.floor(info.lastBeat) - 2 - 1e-6);
+    c.ok(lastBlocks.length === 5 && lastBlocks.every((b) => b.x0 < cur.w - 2), `the 5 placements at the end are all on screen (${lastBlocks.map((b) => r1(b.x0)).join(', ')})`);
+    c.ok(statuses.some((x) => /past the end of the song/.test(x)), `a placement past the song end says so ("${statuses.at(-1)}")`);
+    await shot('editor-1920-song-end');
+  }
+
 }
 
 async function shot(name) {

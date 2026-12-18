@@ -167,3 +167,66 @@ test('exportProjectZip: every folder file, project.json first, round-trips throu
   assert.equal(exportFileName(state, 'zip'), 'Zip _ test.zip');
   assert.equal(exportFileName(state, 'vocal'), 'Zip _ test - vocal.wav');
 });
+
+test('exportMix: levels are snapshotted when the export starts; a level change mid-render does not reach the file (M7)', { skip: !have && 'fixtures or wasm missing' }, async () => {
+  const state = await fixtureState({ seconds: 4 });
+  state.setMix({ song_gain_db: 0, vocal_gain_db: 0, duck_db: 0 });
+  const render = async (job) => new Float32Array(job.leadIn + job.bodyOut).fill(0.1);
+  const ref = await exportMix(state, { render });
+  let calls = 0;
+  const racing = async (job) => {
+    // The user moves the sliders while the first syllable renders.
+    if (calls++ === 0) state.setMix({ duck_db: 12, song_gain_db: -6, vocal_gain_db: 3 });
+    await new Promise((r) => setTimeout(r, 0));
+    return render(job);
+  };
+  state.setMix({ song_gain_db: 0, vocal_gain_db: 0, duck_db: 0 });
+  const raced = await exportMix(state, { render: racing });
+  assert.ok(calls > 1);
+  assert.equal(state.project.mix.duck_db, 12, 'the change itself did land in the project');
+  assert.deepEqual(raced.levels, { song_gain_db: 0, vocal_gain_db: 0, duck_db: 0 });
+  assert.deepEqual(ref.levels, raced.levels);
+  const a = new Uint8Array(await ref.arrayBuffer());
+  const b = new Uint8Array(await raced.arrayBuffer());
+  assert.equal(a.length, b.length);
+  assert.ok(Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0, 'the raced export is byte-identical to the reference');
+  // The next export picks the new levels up.
+  const after = await exportMix(state, { render });
+  assert.deepEqual(after.levels, { song_gain_db: -6, vocal_gain_db: 3, duck_db: 12 });
+});
+
+test('renderMix: copies the levels at the call; the master limiter gain reduction is a warning and on the result (M7)', async () => {
+  const sr = 8000;
+  const n = sr * 3;
+  const bedCh = Float32Array.from({ length: n }, (_, i) => 0.79 * Math.sin((2 * Math.PI * 220 * i) / sr));
+  const entry = { key: '1@0', clipId: 'c', syllableId: 's1', sliceStart: 0, sliceEnd: 0.1, leadIn: 0, bodyOut: 0.5, renderBody: 0.5, audioStart: 1, audioEnd: 1.5, soundEnd: 1.5, truncateAt: null, fadeInMs: 0, fadeOutMs: 0, pitch: { shift: 0, skipped: false }, formantPreserve: true, anchorTime: 1 };
+  const mix = { song_gain_db: 12, vocal_gain_db: 0, duck_db: 3 };
+  const r = await renderMix({
+    plan: [entry],
+    clipOf: () => ({ mono: new Float32Array(sr).fill(0.05), buffer: { sampleRate: sr } }),
+    bed: { channels: [bedCh], sampleRate: sr },
+    mix,
+    render: async (job) => { mix.song_gain_db = 0; await new Promise((res) => setTimeout(res, 0)); return new Float32Array(job.leadIn + job.bodyOut).fill(0.05); },
+  });
+  assert.deepEqual(r.levels, { song_gain_db: 12, vocal_gain_db: 0, duck_db: 3 });
+  assert.ok(r.master.gainReductionDb < -10 && r.master.gainReductionDb > -12, `${r.master.gainReductionDb}`);
+  assert.ok(r.warnings.some((w) => /^master limiter reduced the mix by up to 1\d\.\d dB/.test(w)), r.warnings.join('; '));
+});
+
+test('renderMix: a placement past the engine stretch cap is reported', async () => {
+  const sr = 8000;
+  const base = { clipId: 'c', syllableId: 's1', sliceStart: 0, sliceEnd: 0.02, leadIn: 0, truncateAt: null, fadeInMs: 0, fadeOutMs: 0, pitch: { shift: 0, skipped: false }, formantPreserve: true };
+  const plan = [
+    { ...base, key: '1@0', bodyOut: 0.1, renderBody: 0.1, audioStart: 0, audioEnd: 0.1, soundEnd: 0.1, anchorTime: 0 },
+    { ...base, key: '1@4', bodyOut: 70, renderBody: 70, audioStart: 1, audioEnd: 71, soundEnd: 71, anchorTime: 1 },
+  ];
+  const r = await renderMix({
+    plan,
+    clipOf: () => ({ mono: new Float32Array(sr).fill(0.1), buffer: { sampleRate: sr } }),
+    render: async (job) => new Float32Array(job.leadIn + job.bodyOut),
+    vocalOnly: true,
+  });
+  const capped = r.warnings.filter((w) => w.includes("engine's limit"));
+  assert.equal(capped.length, 1, r.warnings.join('; '));
+  assert.match(capped[0], /^1@4: stretched past the engine's limit; it fades out after \d+\.\d\d s of its 70\.00 s slot$/);
+});

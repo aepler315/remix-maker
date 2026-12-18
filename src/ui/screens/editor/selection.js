@@ -101,6 +101,6 @@ export function melodySource(state) {
 
 export const MELODY_LABEL = { midi: 'Melody (MIDI)', detected: 'Melody (detected, rough)' };
 export const MELODY_TITLE = {
-  midi: 'Melody notes from the MIDI file, aligned on the Song screen',
-  detected: 'Melody notes detected from the recording: rough, right on pitch about half the time. Load a MIDI file on the Song screen for an accurate melody',
+  midi: 'Melody notes from the MIDI file, aligned on the Mix tab',
+  detected: 'Melody notes detected from the recording: rough, right on pitch about half the time. Load a MIDI file on the Mix tab for an accurate melody',
 };

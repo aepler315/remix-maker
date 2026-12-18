@@ -129,6 +129,17 @@ try {
   await page.click('[data-nudge="-0.25"]');
   await waitMelody('offset_beats', 1.25);
   c.ok(sameShape(await notes(), base, (x) => x + 1.25), 'nudge −1/4 gives offset 1.25');
+  // ±bar inside Hyrule's 3-beat pickup moves a whole 4/4 bar, and says so (M6).
+  {
+    const bars = await page.$$eval('#mix-melody .mix-nudge', (bs) => bs.filter((b) => /bar/.test(b.textContent)).map((b) => ({ label: b.textContent, nudge: +b.dataset.nudge, title: b.title })));
+    c.ok(bars.length === 2 && bars[0].nudge === -4 && bars[1].nudge === 4 && bars.every((b) => /\(4 beats\)/.test(b.title)),
+      `±bar in the pickup is a 4-beat bar: ${JSON.stringify(bars)}`);
+    await page.click('#mix-melody [data-nudge="4"]');
+    await waitMelody('offset_beats', 5.25);
+    await page.click('#mix-melody [data-nudge="-4"]');
+    await waitMelody('offset_beats', 1.25);
+    c.ok(sameShape(await notes(), base, (x) => x + 1.25), '+bar then −bar returns to 1.25');
+  }
   await page.fill('#mix-offset', '-1');
   await page.press('#mix-offset', 'Enter');
   await waitMelody('offset_beats', -1);
@@ -409,6 +420,10 @@ try {
     await page.waitForTimeout(200);
     const p4 = await tr();
     c.ok(p4.playing && p4.solo === null && !p4.metronome && !p4.loop, `Space plays from the cursor: ${JSON.stringify(p4)}`);
+    // One Stop while playing: the play button is a pressed toggle, not a second "■ Stop".
+    const stops = await page.getByRole('button', { name: /Stop/ }).count();
+    c.eq(stops, 1, 'exactly one Stop button while playing from the cursor');
+    c.eq(await page.$eval('#mix-play-cursor', (e) => e.getAttribute('aria-pressed')), 'true', 'the cursor play button shows pressed while it plays');
     await page.keyboard.press('Space');
     await page.waitForTimeout(60);
     c.ok(!(await tr()).playing, 'Space again stops');
@@ -418,7 +433,9 @@ try {
     const p5 = await tr();
     // The transport starts early enough for the first syllable's lead-in (transport.js), so allow it.
     c.ok(p5.playing && p5.solo === 'song' && !p5.loop && p5.pos >= sec[0] - 1 && p5.pos < sec[1], `Play section with the song soloed: ${JSON.stringify(p5)} in ${JSON.stringify(sec)}`);
-    c.eq(await page.$eval('#mix-play-section', (e) => e.textContent), '■ Stop', 'the section button becomes Stop while it plays');
+    c.ok(await page.$eval('#mix-play-section', (e) => e.getAttribute('aria-pressed') === 'true' && e.classList.contains('active') && e.textContent === '▶ Section'),
+      'the section button shows pressed (not a second Stop) while it plays');
+    c.eq(await page.getByRole('button', { name: /Stop/ }).count(), 1, 'exactly one Stop button while a section plays');
     await page.click('#mix-play-section');
     await page.waitForTimeout(60);
     c.ok(!(await tr()).playing, 'the section button stops it');
@@ -431,7 +448,8 @@ try {
       await page.keyboard.press(key);
       const opened = await chooser;
       const pl = (await tr()).playing;
-      c.ok(opened && !pl, `${key} on ${sel} opens the file picker (${opened}) without playing (${pl})`);
+      const foc = opened ? '' : await page.evaluate((s) => { const a = document.activeElement; return `; focus on ${a?.tagName}.${a?.className}, drop is focused: ${a === document.querySelector(s)}, connected: ${!!document.querySelector(s)?.isConnected}`; }, sel);
+      c.ok(opened && !pl, `${key} on ${sel} opens the file picker (${opened}) without playing (${pl})${foc}`);
       if (pl) await page.click('#mix-stop');
       // Chrome drops a picker request that comes while the previous one is still settling.
       await page.waitForTimeout(150);
@@ -514,6 +532,45 @@ try {
     c.ok(bedOnly[0] > 1e-3 && bedOnly[1] < 1e-6, `the mix carries the stem bed where the vocal export is silent: ${bedOnly.map((x) => x.toExponential(2)).join(' / ')}`);
     const link = await page.$eval('#mix-download', (e) => ({ download: e.getAttribute('download'), href: e.href }));
     c.ok(link.download === mix.name && link.href.startsWith('blob:'), `a "Download again" <a download> link: ${link.download}`);
+    // Both WAVs stay downloadable, newest first (journey: the card used to keep only the last one).
+    const cards = () => page.$$eval('#mix-export-result .mix-export-done', (es) => es.map((e) => ({ kind: e.dataset.kind, href: e.querySelector('a.mix-download')?.href || '', download: e.querySelector('a.mix-download')?.getAttribute('download') })));
+    const c2 = await cards();
+    c.ok(c2.length === 2 && c2[0].kind === 'mix' && c2[1].kind === 'vocal' && c2[1].download === vocal.name && c2.every((x) => x.href.startsWith('blob:')),
+      `mix and vocal cards both keep a download link: ${JSON.stringify(c2)}`);
+    // The card says which levels were mixed and what the master limiter did (M7).
+    const mixInfo = await page.$eval('#mix-export-result .mix-export-done[data-kind=mix]', (e) => ({
+      levels: e.querySelector('.mix-levels-used')?.dataset ? { ...e.querySelector('.mix-levels-used').dataset } : null,
+      master: e.querySelector('.mix-master') ? { ...e.querySelector('.mix-master').dataset, text: e.querySelector('.mix-master').textContent } : null,
+    }));
+    const blobInfo = await t.app(({ app }) => { const b = app.instances.get('mix').lastExport.blob; return { levels: b.levels, master: b.master, warnings: b.warnings }; });
+    const proj = await t.app(({ state }) => ({ ...state.project.mix }));
+    c.ok(mixInfo.levels && +mixInfo.levels.duck === proj.duck_db && +mixInfo.levels.song === (proj.song_gain_db || 0) && blobInfo.levels.duck_db === proj.duck_db,
+      `levels used are on the card and the blob: ${JSON.stringify(mixInfo.levels)} ${JSON.stringify(blobInfo.levels)}`);
+    c.ok(mixInfo.master && Number.isFinite(+mixInfo.master.gainReductionDb) && near(+mixInfo.master.gainReductionDb, blobInfo.master.gainReductionDb, 1e-9),
+      `master limiter gain reduction on the card: ${JSON.stringify(mixInfo.master)}`);
+    report.export.master = blobInfo.master;
+
+    // A level change during the export does not reach the file (M7): the levels are read at the click.
+    {
+      const before = await t.app(({ state }) => ({ ...state.project.mix }));
+      const seq0 = await t.app(({ app }) => app.instances.get('mix').lastExport.seq);
+      const dl0 = downloads;
+      // Click and change the levels in one task, so the change always lands while the export renders.
+      const clickedWhile = await t.app(({ state }) => {
+        document.querySelector('#mix-export-mix').click();
+        const busy = document.querySelector('#mix-export-mix').disabled;
+        state.setMix({ duck_db: 12, song_gain_db: -6 });
+        return busy;
+      });
+      c.ok(clickedWhile, 'the export was running when the levels changed');
+      await page.waitForFunction((n) => (window.__app.app.instances.get('mix').lastExport?.seq || 0) > n, seq0, { timeout: 120000 });
+      // Its download event arrives a little later; let it land before the cancel check counts downloads.
+      for (let i = 0; i < 100 && downloads === dl0; i++) await page.waitForTimeout(50);
+      const raced = await t.app(({ app }) => app.instances.get('mix').lastExport.blob.levels);
+      c.ok(raced.duck_db === before.duck_db && raced.song_gain_db === (before.song_gain_db || 0),
+        `a mid-export level change is not in the file: mixed ${JSON.stringify(raced)}, set before ${JSON.stringify(before)}`);
+      await t.app(({ state }, b) => state.setMix({ duck_db: b.duck_db, song_gain_db: b.song_gain_db || 0 }), before);
+    }
 
     // Cancel: abort before the first render returns.
     const n0 = downloads;
@@ -537,6 +594,11 @@ try {
     `project.json keeps the alignment: ${JSON.stringify(pj.melody)}`);
   c.ok(pj.mix.bed === 'file' && pj.mix.bed_files?.length === 2 && pj.mix.duck_db === 6, `project.json keeps the mix: ${JSON.stringify(pj.mix)}`);
   report.zip = { name: zip.name, bytes: bytes.length, files: names.length };
+  if (exp.fit) {
+    const kinds = await page.$$eval('#mix-export-result .mix-export-done', (es) => es.map((e) => e.dataset.kind + (e.querySelector('a.mix-download') ? '+link' : '')));
+    const newest = await page.$eval('#mix-download', (e) => e.dataset.kind);
+    c.ok(kinds.join(',') === 'zip+link,mix+link,vocal+link' && newest === 'zip', `after the zip every export is still on the card, newest first: ${kinds}`);
+  }
   fs.rmSync(zip.target, { force: true });
 
   // ---- a different MIDI starts neutral, with the old alignment one click away ----------
@@ -578,6 +640,26 @@ try {
   });
   report.layout1366 = fits;
   c.ok(fits.scroll <= 0, `everything fits at 1366x768 without scrolling: ${JSON.stringify(fits)}`);
+  // Older exports' compact cards keep their whole brief (peak and warning count) visible at
+  // 1366: nothing clipped, and the warning count shown whenever the export had warnings.
+  const compact = await t.app(({ app }) => {
+    const byKind = new Map((app.instances.get('mix').exports || []).map((x) => [x.kind, x.blob.warnings?.length || 0]));
+    return [...document.querySelectorAll('#mix-export-result .mix-export-done.compact')].map((e) => {
+      const els = [e, ...e.querySelectorAll('*')];
+      const clipped = els.filter((x) => x.scrollWidth > x.clientWidth + 1 && getComputedStyle(x).overflowX !== 'visible').map((x) => x.className);
+      const brief = e.querySelector('.mix-export-brief');
+      const br = brief?.getBoundingClientRect(), cr = e.getBoundingClientRect();
+      return { kind: e.dataset.kind, text: brief?.textContent || '', warnings: byKind.get(e.dataset.kind) ?? -1,
+        shown: e.querySelector('.mix-export-brief-warn')?.dataset.warnings || '', clipped, inside: !!br && br.right <= cr.right + 0.5 && br.width > 0 };
+    });
+  });
+  report.compact1366 = compact;
+  if (exp.fit) {
+    c.ok(compact.length === 2 && compact.every((x) => x.clipped.length === 0 && x.inside && x.text.includes('peak') && x.text.includes('dBFS')),
+      `compact export cards show their whole brief at 1366x768: ${JSON.stringify(compact)}`);
+    c.ok(compact.every((x) => x.warnings >= 0 && (x.warnings === 0 ? x.shown === '' : x.shown === String(x.warnings) && x.text.includes(`${x.warnings} warning`))),
+      `compact export cards show the warning count: ${JSON.stringify(compact.map((x) => [x.kind, x.warnings, x.shown]))}`);
+  }
   await t.shot('mix-1366');
   // A misaligned MIDI at 1366: flags on the strip and the chips.
   await page.click('#mix-scale [data-scale="1"]');

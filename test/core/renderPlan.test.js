@@ -446,6 +446,13 @@ test('pitch modes and overrides flow through: keysnap, natural, melody (MIDI and
   close(byKey(q, '1@0').pitch.targetMidi, 41 - 0.12, 1e-9); // in the tuned frame 46.36 is 5.36 above F2, 6.64 below F3
   assert.equal(byKey(q, '1@6').pitch.usedMode, 'melody');
 
+  // Source None (null): the Mix screen promises the Chord target, so the
+  // detected notes in song.json are not used (acceptance M6 p5-none).
+  ctx.project.melody.source = null;
+  q = buildRenderPlan({ project: ctx.project, song, clips: [CLIP1], grid: ctx.grid });
+  assert.equal(byKey(q, '1@0').pitch.usedMode, 'chord-fallback');
+  assert.equal(byKey(q, '1@0').pitch.reason, 'no melody note');
+
   // project threshold applies
   ctx.project.melody.source = 'detected';
   ctx.project.melody.confidence_threshold = 0.05;
@@ -569,4 +576,99 @@ test('performance: 2,000 events across 40 voices in < 50 ms', (t) => {
   assert.ok(median < 50, `median ${median} ms`);
   // The cold run (JIT warm-up included) is reported, not asserted: on a loaded
   // machine one cold sample is noise, and the median carries the budget.
+});
+
+// ---- Hold wins (owner decision 2026-12-18; acceptance verify-M5) -----------
+
+test('Hold wins: an explicit hold stretches a Stretch body to pos + hold with no later event', () => {
+  const ctx = setup();
+  // Space@70, H, H (case E): no later event at all.
+  const p = plan(ctx, [{ ...place(3, 70, 'c1s6'), hold: 3 }, place(4, 70, 'c1s6')]);
+  const held = byKey(p, '3@70');
+  assert.equal(held.endReason, 'hold');
+  assert.equal(held.holdEnd, 73);
+  close(held.audioEnd, ctx.grid.timeAt(73), 1e-9, 'the body runs to beat 73');
+  close(held.bodyOut, ctx.grid.timeAt(73) - ctx.grid.timeAt(70));
+  assert.ok(held.stretch > 4, `stretched ${held.stretch}`);
+  const plain = byKey(p, '4@70');
+  assert.equal(plain.endReason, 'natural', 'no H pressed: natural length, as before');
+  assert.equal(plain.holdEnd, null);
+});
+
+test('Hold wins: a hold reaching a next syllable in the next section meets it with the crossfade', () => {
+  const ctx = setup();
+  // Section A ends at 32. Space@30, H@31, Space@32 (case F).
+  const p = plan(ctx, [{ ...place(4, 30, 'c1s7'), hold: 2 }, place(4, 32, 'c1s8'), place(5, 30, 'c1s7'), place(5, 32, 'c1s8')]);
+  const a = byKey(p, '4@30'), b = byKey(p, '4@32');
+  assert.equal(a.endReason, 'next');
+  close(a.bodyOut, b.audioStart - a.anchorTime);
+  close(a.audioEnd, b.audioStart + CROSSFADE_MS / 1000);
+  assert.equal(b.fadeInMs, CROSSFADE_MS);
+  assert.equal(byKey(p, '5@30').endReason, 'section-end', 'without H the section rule still applies');
+  // A hold that ends before the next-section event: the body stops at the hold's end.
+  const ctx2 = setup();
+  const q = plan(ctx2, [{ ...place(4, 30, 'c1s7'), hold: 1 }, place(4, 34, 'c1s8')]);
+  assert.equal(byKey(q, '4@30').endReason, 'hold');
+  close(byKey(q, '4@30').audioEnd, ctx2.grid.timeAt(31));
+});
+
+test('Hold wins: rests still end a held body; a next event in the section is unchanged; fill applies', () => {
+  const ctx = setup();
+  const p = plan(ctx, [{ ...place(1, 70, 'c1s6'), hold: 4 }, rest(1, 72), { ...place(2, 10, 'c1s6'), hold: 1 }, place(2, 14, 'c1s7')]);
+  const r = byKey(p, '1@70');
+  assert.equal(r.endReason, 'rest');
+  close(r.audioEnd, ctx.grid.timeAt(72));
+  const n = byKey(p, '2@10');
+  assert.equal(n.endReason, 'next', 'a later event in the section already holds it longer');
+  close(n.bodyOut, byKey(p, '2@14').audioStart - n.anchorTime);
+  const ctx2 = setup();
+  const q = plan(ctx2, [{ ...place(1, 70, 'c1s6', { fill: 0.5 }), hold: 2 }]);
+  close(byKey(q, '1@70').bodyOut, (ctx2.grid.timeAt(72) - ctx2.grid.timeAt(70)) * 0.5);
+});
+
+test('Hold wins: Overlap sustains to the hold end; a hard rest still cuts it', () => {
+  const ctx = setup();
+  const p = plan(ctx, [
+    { ...place(1, 70, 'c1s6', { length_mode: 'overlap' }), hold: 2 },
+    place(1, 71, 'c1s7', { length_mode: 'overlap' }),
+    { ...place(2, 70, 'c1s8', { length_mode: 'overlap' }), hold: 0.25 },
+    { ...place(3, 70, 'c1s6', { length_mode: 'overlap' }), hold: 3 }, rest(3, 71, true),
+  ]);
+  const o = byKey(p, '1@70');
+  assert.equal(o.endReason, 'hold');
+  close(o.audioEnd, ctx.grid.timeAt(72), 1e-9, 'rings over the later placement, sustained to beat 72');
+  const longNatural = byKey(p, '2@70');
+  assert.equal(longNatural.endReason, 'natural', 'a natural body longer than the hold is left alone');
+  close(longNatural.bodyOut, longNatural.naturalBody);
+  const cut = byKey(p, '3@70');
+  assert.equal(cut.endReason, 'hard-rest');
+  close(cut.truncateAt, ctx.grid.timeAt(71));
+});
+
+test('Hold wins: a hold never shortens a Stretch syllable below its natural length (review finding)', () => {
+  const ctx = setup();
+  // A hold of a quarter beat is shorter than c1s8's natural body: before the
+  // fix fitHold cut the body to pos + hold (stretch < 1).
+  const p = plan(ctx, [
+    { ...place(1, 70, 'c1s8'), hold: 0.25 },
+    { ...place(2, 30, 'c1s8'), hold: 0.25 }, place(2, 34, 'c1s7'),
+    { ...place(3, 70, 'c1s8', { fill: 0.5 }), hold: 1 },
+  ]);
+  const short = byKey(p, '1@70');
+  assert.ok(ctx.grid.timeAt(70.25) - ctx.grid.timeAt(70) < short.naturalBody, 'the hold is shorter than the natural body');
+  assert.equal(short.endReason, 'natural');
+  close(short.bodyOut, short.naturalBody);
+  assert.equal(short.stretch, 1);
+  assert.equal(short.holdEnd, 70.25, 'the hold is still reported');
+  const sec = byKey(p, '2@30');
+  assert.equal(sec.endReason, 'section-end', 'a short hold leaves the section rule in place');
+  close(sec.bodyOut, sec.naturalBody);
+  // Fill scales the held slot; a filled slot under the natural body keeps natural.
+  const filled = byKey(p, '3@70');
+  if ((ctx.grid.timeAt(71) - ctx.grid.timeAt(70)) * 0.5 < filled.naturalBody) {
+    assert.equal(filled.endReason, 'natural');
+    close(filled.bodyOut, filled.naturalBody);
+  } else {
+    assert.equal(filled.endReason, 'hold');
+  }
 });

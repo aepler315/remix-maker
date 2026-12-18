@@ -21,15 +21,28 @@ import { measureSlice, clipContext, voicedFrames, findAnchor } from '../../src/s
 import { buildClip, validateClip } from '../../src/speech/clip.js';
 
 const TRANSCRIPT = 'moth.er fuck.er son of a bitch';
-// Hand-fixed cuts for clip1 (seconds), set from the band envelope and the
-// 4-10 kHz fricative band, so anchor tests are not masked by cut errors.
-const HAND_CUTS = [0.30, 0.785, 1.17, 1.49, 1.69, 2.07, 2.16, 2.49, 3.28];
-// Praat (to_pitch_ac, floor 65 Hz, ceiling 600 Hz) median per hand slice; "a" is unvoiced there.
-const PRAAT_HZ = [438.8, 309.8, 432.8, 417.3, 427.2, 400.1, null, 406.9];
+// Hand-fixed cuts for clip1 (seconds): the syllable boundaries of the
+// acoustic reference (.smoke/accept/m2-truth/truth.json), start of "moth" to
+// end of "bitch", so anchor tests are not masked by cut errors. The same cuts
+// build fixtures/clip_c1.json (tools/build-e2e-fixtures.mjs).
+const HAND_CUTS = [0.445, 0.803, 1.158, 1.49, 1.685, 2.085, 2.17, 2.495, 3.3];
+// The reference's vowel onsets, one per hand slice.
+const TRUTH_VOWELS = [0.467, 0.808, 1.237, 1.505, 1.846, 2.09, 2.175, 2.548];
+// Before the truth cuts: the first hand cuts, set from the band envelope and
+// the 4-10 kHz fricative band. Kept for the drag tests (more slices, other
+// edges).
+const OLD_HAND_CUTS = [0.30, 0.785, 1.17, 1.49, 1.69, 2.07, 2.16, 2.49, 3.28];
+// Praat (to_pitch_ac, floor 65 Hz, ceiling 1000 Hz) median per hand slice.
+// "er" of "mother" is a 640 Hz yelp: with the old 600 Hz ceiling Praat read
+// it an octave down (309.8 Hz), as did this tracker. "a" is unvoiced at 600 Hz
+// and has 6 scattered frames at 1 kHz: no reference.
+const PRAAT_HZ = [452.5, 643.8, 432.5, 417.3, 426.7, 400.1, null, 406.9];
 
 let clip1;
 const loadClip1 = () => (clip1 ??= readWavMono(fixture('clip1.wav')));
-const handSlices = () => HAND_CUTS.slice(0, -1).map((s, i) => ({ start: s, end: HAND_CUTS[i + 1] }));
+const slicesOf = (cuts) => cuts.slice(0, -1).map((s, i) => ({ start: s, end: cuts[i + 1] }));
+const handSlices = () => slicesOf(HAND_CUTS);
+const dragSlices = () => [...slicesOf(HAND_CUTS), ...slicesOf(OLD_HAND_CUTS)];
 
 test('clip1: nothing louder than the noise floor before 0.44 s (why Whisper MOTHER 0.02 is wrong)', { skip: skipUnless('clip1.wav') }, () => {
   const { sampleRate, mono } = loadClip1();
@@ -45,37 +58,42 @@ test('clip1: nothing louder than the noise floor before 0.44 s (why Whisper MOTH
   assert.ok(m.voiced > 0.8 && m.f0_hz > 380, `0.46-0.60: voiced ${m.voiced}, f0 ${m.f0_hz}`);
 });
 
-test('clip1: anchors on hand-fixed slices vs the oracle', { skip: skipUnless('clip1.wav') }, () => {
+test('clip1: every anchor on the hand slices within 15 ms of the vowel onset (acceptance M2)', { skip: skipUnless('clip1.wav') }, () => {
+  // The anchor is the vowel onset (owner's decision 2026-12-18). Measured
+  // against the reference: +4 +3 +11 -1 +3 -5 +8 0 ms. The plain steepest
+  // rise was +4 +3 +11 -1 -62 +33 +43 -42 ("son" on a hammer-hit residue,
+  // "of" and "a" late in connected speech, "bitch" on its /b/ burst).
   const { sampleRate, mono } = loadClip1();
   const sl = handSlices();
   const labels = syllabify(TRANSCRIPT).syllables.map((s) => s.label);
-  const anchors = sl.map((s) => measureSlice(mono, sampleRate, s).anchor);
-  const err = (i, t) => Math.abs(anchors[i] - t) * 1000;
-  // moth / er / fuck / er: measured -4, +1, +18, -26 ms.
-  for (const [i, t] of [[0, CLIP1_ORACLE.moth], [1, CLIP1_ORACLE.er1], [2, CLIP1_ORACLE.fuck], [3, CLIP1_ORACLE.er2]]) {
-    assert.ok(err(i, t) <= 30, `${labels[i]}: anchor ${anchors[i].toFixed(3)} vs ${t} (${err(i, t).toFixed(0)} ms)`);
+  const errs = sl.map((s, i) => (measureSlice(mono, sampleRate, s).anchor - TRUTH_VOWELS[i]) * 1000);
+  const list = errs.map((e) => e.toFixed(0)).join(' ');
+  errs.forEach((e, i) => assert.ok(Math.abs(e) <= 15, `${labels[i]}: ${e.toFixed(0)} ms (${list})`));
+  // The first hand cuts sit up to 145 ms off the truth cuts; the anchors
+  // still land on the vowels (only "of", whose old start cut is 20 ms before
+  // its vowel, inside "son", reads -20 ms).
+  slicesOf(OLD_HAND_CUTS).forEach((s, i) => {
+    const e = (measureSlice(mono, sampleRate, s).anchor - TRUTH_VOWELS[i]) * 1000;
+    assert.ok(Math.abs(e) <= (i === 5 ? 25 : 15), `old hand ${labels[i]}: ${e.toFixed(0)} ms`);
+  });
+  for (let i = 0; i < sl.length; i++) {
+    const a = measureSlice(mono, sampleRate, sl[i]).anchor;
+    assert.ok(a >= sl[i].start && a < sl[i].end);
   }
-  // Known misses, kept visible rather than widened away: "son" anchors on a
-  // rise at 1.78 s (Demucs residue of a hammer hit, 1.795 s in the raw mix)
-  // 56 ms before the vowel; "bitch" anchors on its /b/ burst at 2.506 s, 44 ms
-  // before the vowel. Both stay under 60 ms; the slice editor's draggable
-  // anchor is the fix (see findAnchor for the refinement that was rejected).
-  assert.ok(err(4, CLIP1_ORACLE.son) <= 60, `son ${anchors[4]}`);
-  assert.ok(err(7, CLIP1_ORACLE.bitch) <= 60, `bitch ${anchors[7]}`);
-  for (let i = 0; i < sl.length; i++) assert.ok(anchors[i] >= sl[i].start && anchors[i] < sl[i].end);
 });
 
 test('clip1_raw (the same take before separation): anchors on the hand slices', { skip: skipUnless('clip1_raw.wav') }, () => {
-  // The raw take carries the game music and the hammer hits. Measured: moth
-  // +3, er +1, fuck -60 (its /f/), er -26, son -56, bitch -42 ms. A voicing
-  // check that fixed son and bitch on the stem moved fuck to +87 ms here.
+  // The raw take carries the game music and the hammer hits, which mask the
+  // voicing of "fuck", "son" and "bitch" (the music is louder than their
+  // vowels' first periods), and the rise rule decides there. Measured against
+  // the reference vowels: +11 +3 -74 (the /f/) -1 +26 -5 +8 -40 (the /b/) ms.
   const { sampleRate, mono } = readWavMono(fixture('clip1_raw.wav'));
   const anchors = handSlices().map((s) => measureSlice(mono, sampleRate, s).anchor);
-  const want = [[0, 'moth', 10], [1, 'er1', 10], [2, 'fuck', 65], [3, 'er2', 30], [4, 'son', 60], [7, 'bitch', 50]];
-  for (const [i, k, tol] of want) {
-    const e = (anchors[i] - CLIP1_ORACLE[k]) * 1000;
-    assert.ok(Math.abs(e) <= tol, `${k}: anchor ${anchors[i].toFixed(3)} (${e.toFixed(0)} ms)`);
-  }
+  const tol = [15, 10, 80, 10, 30, 10, 15, 45];
+  anchors.forEach((a, i) => {
+    const e = (a - TRUTH_VOWELS[i]) * 1000;
+    assert.ok(Math.abs(e) <= tol[i], `slice ${i}: anchor ${a.toFixed(3)} (${e.toFixed(0)} ms)`);
+  });
 });
 
 test('clip1 and clip1_raw: dragging a cut 100 ms or more from the anchor leaves it put', { skip: skipUnless('clip1.wav', 'clip1_raw.wav') }, () => {
@@ -86,7 +104,7 @@ test('clip1 and clip1_raw: dragging a cut 100 ms or more from the anchor leaves 
   // contract's 60% window at work, not instability.
   for (const name of ['clip1.wav', 'clip1_raw.wav']) {
     const { sampleRate, mono } = readWavMono(fixture(name));
-    for (const s of handSlices()) {
+    for (const s of dragSlices()) {
       const a0 = measureSlice(mono, sampleRate, s).anchor;
       for (let d = -50; d <= 50; d++) {
         const end = s.end + d / 1000, start = s.start + (d * 0.6) / 1000;
@@ -108,7 +126,7 @@ test('clip1 and clip1_raw: a cut drag moves the anchor only by bringing a rise i
   // belongs to the slice editor. Drags of +-120 ms, both cuts, 1 ms steps.
   for (const name of ['clip1.wav', 'clip1_raw.wav']) {
     const { sampleRate, mono } = readWavMono(fixture(name));
-    for (const s of handSlices()) {
+    for (const s of dragSlices()) {
       const a0 = findAnchor(mono, sampleRate, s.start, s.end), w0 = s.start + 0.6 * (s.end - s.start);
       for (let d = -120; d <= 120; d++) {
         for (const t of [{ start: s.start, end: s.end + d / 1000 }, { start: s.start + d / 1000, end: s.end }]) {
@@ -122,6 +140,19 @@ test('clip1 and clip1_raw: a cut drag moves the anchor only by bringing a rise i
     }
     const er2 = (e) => findAnchor(mono, sampleRate, 1.49, e);
     assert.ok(Math.abs(er2(1.74) - 1.504) < 0.002 && Math.abs(er2(1.75) - 1.645) < 0.003, `${name} er2: ${er2(1.74)} / ${er2(1.75)}`);
+  }
+});
+
+test('clip1: a shortened "son" keeps its anchor at its vowel, not the burst before it (review round 2)', { skip: skipUnless('clip1.wav') }, () => {
+  // Dragging the end of [1.685, 2.085] in to 1.949 puts the vowel onset
+  // (1.849) 6 ms past the 60% window. The anchor used to jump back 65 ms to
+  // the drum-bleed burst at 1.784; now it stays at the window's end, next to
+  // the vowel, and follows the window while the vowel is the slice's loudest
+  // sound.
+  const { sampleRate, mono } = loadClip1();
+  for (let end = 1.949; end >= 1.92; end -= 0.001) {
+    const a = findAnchor(mono, sampleRate, 1.685, end), w = 1.685 + 0.6 * (end - 1.685);
+    assert.ok(Math.abs(a - w) < 0.0005 && a > 1.82, `end ${end.toFixed(3)}: anchor ${a}`);
   }
 });
 
@@ -146,17 +177,20 @@ test('clip1: proposeCuts with and without the expected count; one phrase', { ski
   const r = proposeCuts(mono, sampleRate, { expected: n });
   assert.equal(r.slices.length, n);
   assert.equal(r.mismatch, 0);
-  // Speech starts after Whisper's 0.02 and before the first vowel (0.46).
-  assert.ok(r.speech.start > 0.2 && r.speech.start < 0.47, `speech start ${r.speech.start}`);
+  // Speech starts at the voice: "moth" begins at 0.445 s in the reference.
+  // The extent walk used to stop on the ~250 Hz bleed before it and take the
+  // whole 200 ms lead-in cap (0.300 s).
+  assert.ok(Math.abs(r.speech.start - 0.445) <= 0.015, `speech start ${r.speech.start}`);
+  assert.ok(Math.abs(free.speech.start - 0.445) <= 0.015, `free speech start ${free.speech.start}`);
   assert.ok(r.speech.end > 2.9 && r.speech.end <= mono.length / sampleRate);
   // The first and last syllables' vowels fall in the first and last-but-one
   // slices; the known errors are extra cuts inside "mo" (0.556) and inside
   // "bitch" (2.718), with the fuck|er and of|a cuts missing.
   assert.ok(r.slices[0].start < CLIP1_ORACLE.moth && r.slices[0].end > CLIP1_ORACLE.moth);
   assert.deepEqual(splitPhrases(r.slices, mono, sampleRate), new Array(8).fill(0));
-  // The auto "moth" slice (0.300-0.556) holds more /m/ murmur frames
-  // (132-306 Hz) than vowel frames; Praat gives 428.9 Hz over that span. Its
-  // pitch used to read 300.7 Hz.
+  // The auto "moth" slice (0.456-0.556) is the vowel; Praat gives 428.9 Hz
+  // over the old 0.300-0.556 slice, whose /m/ murmur frames (132-306 Hz) once
+  // pulled its pitch to 300.7 Hz.
   const moth = measureSlice(mono, sampleRate, r.slices[0]);
   assert.ok(Math.abs(12 * Math.log2(moth.f0_hz / 428.9)) <= 1, `auto moth f0 ${moth.f0_hz}`);
   assert.equal(moth.f0_confident, true);
@@ -215,6 +249,25 @@ test('clip1: buildClip on hand slices gives a valid clip near the Praat median',
   assert.ok(clip.f0_median_hz > 395 && clip.f0_median_hz < 440, `median ${clip.f0_median_hz}`);
   assert.deepEqual(clip.syllables.map((s) => s.label), ['moth', 'er', 'fuck', 'er', 'son', 'of', 'a', 'bitch']);
   assert.equal(clip.phrases.length, 1);
+});
+
+test('clip1 and clip1_raw: the 640 Hz "er" of mother survives the octave guard (acceptance M2)', { skip: skipUnless('clip1.wav', 'clip1_raw.wav') }, () => {
+  // Praat (1 kHz ceiling): 643.8 Hz, about 7 semitones over the clip's
+  // ~420 Hz median. The guard used to fold it to ~320 Hz on the raw take
+  // (median 414 Hz, +7.6 st); its slice's clear octave-up reading exempts it.
+  // A user-moved anchor is kept as it is.
+  for (const name of ['clip1.wav', 'clip1_raw.wav']) {
+    const { sampleRate, mono } = readWavMono(fixture(name));
+    const slices = handSlices();
+    slices[4] = { ...slices[4], anchor: 1.78421, anchor_manual: true };
+    const clip = buildClip({ id: 'c1', audio: name, sampleRate, transcript: TRANSCRIPT, slices, mono });
+    const er = clip.syllables[1];
+    assert.ok(Math.abs(1200 * Math.log2(er.f0_hz / 643.8)) <= 50, `${name} er: ${er.f0_hz} Hz`);
+    assert.equal(er.f0_confident, true, `${name} er confident`);
+    assert.equal(clip.syllables[4].anchor, 1.78421, `${name} manual anchor`);
+    assert.equal(clip.syllables[4].anchor_manual, true);
+    assert.ok(!('octave_up' in er), 'octave_up is not serialized');
+  }
 });
 
 // Hand-tuned vowel onsets in vox_full seconds, from the prior
@@ -377,13 +430,18 @@ function devSetAnchorErrors(file) {
 }
 
 test('dev set: anchors on dip-cut and proposed slices, raw source and stem', { skip: skipUnless('vox_full.wav') }, () => {
-  // Pinned at the plain steepest-rise rule's measured values. Hand slices of
-  // the example clip alone could not catch it, so this is where an anchor
-  // refinement has to prove itself: the voicing check rejected in review
-  // round 2 gave raw dip 32 within 50 ms, raw auto 29 (median 38.2 ms) and
-  // stem auto 33.
-  const cases = [['vox_full', fixture('vox_full.wav'), { dip: [48, 30.4, 33], auto: [50, 30.7, 33] }]];
-  if (STEM) cases.push(['stem', STEM, { dip: [48, 26.8, 35], auto: [50, 27.3, 35] }]);
+  // Pinned at the vowel-onset rule's measured values (acceptance M2). The
+  // plain steepest-rise rule measured, as [n, median ms, within 50 ms]: raw
+  // dip [48, 30.4, 33], raw auto [50, 30.7, 33], stem dip [48, 26.8, 35],
+  // stem auto [50, 27.3, 35]. The vowel onset is better within 50 ms on the
+  // dip slices (38 and 37), worse by 2 on the auto slices and worse in the
+  // median: it moves 19-20 of the 48 anchors, about as many closer to these
+  // onsets as further (the nasal before "nail" counts as its vowel, the /w/ of
+  // "why" does not). These onsets come from the prior vox.py and are coarse:
+  // on the example clip they sit up to 25 ms from the acoustic reference,
+  // where the vowel onset is within 11 ms on all eight syllables.
+  const cases = [['vox_full', fixture('vox_full.wav'), { dip: [48, 30.4, 38], auto: [50, 40.9, 31] }]];
+  if (STEM) cases.push(['stem', STEM, { dip: [48, 30.4, 37], auto: [50, 33.1, 33] }]);
   for (const [name, file, want] of cases) {
     const got = devSetAnchorErrors(file);
     for (const k of ['dip', 'auto']) {
@@ -394,4 +452,15 @@ test('dev set: anchors on dip-cut and proposed slices, raw source and stem', { s
       assert.ok(g.within50 >= w50, msg);
     }
   }
+});
+
+test('fixtures/clip_c1.json: the reference cuts and the true pitch of "er" (regenerated by tools/build-e2e-fixtures.mjs)', { skip: skipUnless('clip_c1.json') }, () => {
+  const c1 = JSON.parse(fs.readFileSync(fixture('clip_c1.json'), 'utf8'));
+  const cuts = [...c1.syllables.map((s) => s.start), c1.syllables.at(-1).end];
+  cuts.forEach((t, i) => assert.ok(Math.abs(t - HAND_CUTS[i]) <= 0.002, `cut ${i}: ${t} vs ${HAND_CUTS[i]}`));
+  const er = c1.syllables[1];
+  assert.ok(Math.abs(1200 * Math.log2(er.f0_hz / 643.8)) <= 50 && er.f0_confident === true, `er: ${er.f0_hz} Hz`);
+  c1.syllables.forEach((s, i) => assert.ok(Math.abs(s.anchor - TRUTH_VOWELS[i]) <= 0.015, `${s.label}: anchor ${s.anchor}`));
+  const auto = JSON.parse(fs.readFileSync(fixture('clip_c1_auto.json'), 'utf8'));
+  assert.ok(Math.abs(auto.syllables[0].start - 0.445) <= 0.015, `auto start ${auto.syllables[0].start}`);
 });

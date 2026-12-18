@@ -31,6 +31,7 @@
 .verify-toggle:hover { border-color: var(--muted); color: var(--text); }
 .verify-toggle input { accent-color: var(--good); width: 16px; height: 16px; margin: 0; }
 .verify-toggle.on { color: var(--good); border-color: rgba(90, 209, 154, .55); background: rgba(90, 209, 154, .10); }
+.next-btn { flex: none; white-space: nowrap; }
 
 /* ---- transport bar ---- */
 .grid-bar { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -66,8 +67,10 @@
 .tap-info { display: grid; gap: 2px; min-height: 18px; }
 .tap-warn { color: var(--warn); display: grid; gap: 2px; }
 .tap-warn:empty { display: none; }
+.anchor-info { color: var(--muted); }
 
-.grid-help { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
+/* The only list of the grid keys: it wraps rather than clip (1366 × 768). */
+.grid-help { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; color: var(--faint); }
 
 /* 1366 × 768 and other narrow windows: tighter header, tools stay in one row. */
 @media (max-width: 1500px) {

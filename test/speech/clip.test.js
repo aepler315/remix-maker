@@ -189,3 +189,19 @@ test('buildClip: a region slice inside a pause joins the next phrase, one split 
   assert.equal(clip.phrases[1].start, clip.syllables[1].start);
   assert.deepEqual(validateClip(clip), { ok: true, errors: [], warnings: [] });
 });
+
+test('buildClip: a clear octave-up reading a whole octave over the median is still folded (review round 2)', () => {
+  // A 300 Hz voice whose third syllable is at 600 Hz: the frame tracker
+  // (500 Hz ceiling) reads 300 there and the slice's octave test clearly
+  // reads 600 (measureSlice octave_up). 12 st over the median is the guard's
+  // own case, so it folds; the exemption covers only 7-9.5 st (the 640 Hz
+  // "er" of the example). Before the bound it stayed at 600 Hz, confident.
+  const x = new Float32Array(Math.round(2 * SR));
+  addNoise(x, SR, { amp: 0.002 });
+  for (const [t0, f0] of [[0.1, 300], [0.35, 300], [0.6, 600], [1.15, 310]]) addVowel(x, SR, { t0, t1: t0 + 0.2, f0 });
+  const slices = [{ start: 0.08, end: 0.33 }, { start: 0.33, end: 0.58 }, { start: 0.58, end: 0.9 }, { start: 1.1, end: 1.5 }];
+  const clip = buildClip({ id: 'c1', audio: 'x.wav', sampleRate: SR, transcript: 'a b c d', slices, mono: x });
+  assert.ok(Math.abs(clip.f0_median_hz - 300) < 15, `median ${clip.f0_median_hz}`);
+  const c = clip.syllables[2];
+  assert.ok(Math.abs(c.f0_hz - 300) < 3 && c.f0_confident === false, `${c.f0_hz} ${c.f0_confident}`);
+});

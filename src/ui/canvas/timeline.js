@@ -182,6 +182,32 @@ const TOKEN = {
 const TIMING_LOG = 2048;
 const SMOOTH_TAU_MS = 55;
 
+/**
+ * Time range [t0, t1] of `count` sections from index i. When the last of them
+ * is the song's last section, t1 reaches the song's end (`duration`) when that
+ * is later than the last beat line, and any `include` time past t1 is
+ * brought in; either extension adds a small margin (`tail` of the span, at
+ * least 0.25 s) so what sits at the very end is not drawn on the edge.
+ * @param {Array<{ start_beat: number, end_beat: number }>} sections
+ * @param {{ timeAt: (pos: number) => number }} grid
+ * @param {number} i @param {number} [count]
+ * @param {{ duration?: number, include?: number, tail?: number }} [o]
+ * @returns {{ t0: number, t1: number }|null}
+ */
+export function sectionsTimeRange(sections, grid, i, count = 2, { duration = 0, include = null, tail = 0.015 } = {}) {
+  const s = sections || [];
+  if (!s.length || !grid) return null;
+  const a = Math.max(0, Math.min(s.length - 1, i));
+  const b = Math.min(s.length - 1, a + Math.max(1, count) - 1);
+  const t0 = grid.timeAt(s[a].start_beat);
+  let t1 = grid.timeAt(s[b].end_beat);
+  const base = t1;
+  if (b === s.length - 1 && Number.isFinite(duration) && duration > t1) t1 = duration;
+  if (Number.isFinite(include) && include > t1) t1 = include;
+  if (t1 > base) t1 += Math.max(0.25, (t1 - t0) * tail);
+  return { t0, t1 };
+}
+
 /** One pointer event in timeline terms; beat/sub/chip are computed on first read. */
 export class TimelinePointer {
   constructor(view, e) {
@@ -436,13 +462,16 @@ export class TimelineView {
     this.setTimeRange(r.t0, r.t1, opts);
   }
 
-  /** `count` sections starting at index i (the editor's two-section view). */
-  showSections(i, count = 2, opts) {
-    const s = this.sections;
-    if (!s.length || !this.grid) return;
-    const a = Math.max(0, Math.min(s.length - 1, i));
-    const b = Math.min(s.length - 1, a + Math.max(1, count) - 1);
-    this.setBeatRange(s[a].start_beat, s[b].end_beat, opts);
+  /**
+   * `count` sections starting at index i (the editor's two-section view).
+   * A range that ends with the last section runs on to the end of the song
+   * (its audio outlasts the last beat line), and `opts.include` (seconds), a
+   * time past that end such as a cursor beyond the song, widens it further.
+   * See sectionsTimeRange.
+   */
+  showSections(i, count = 2, opts = {}) {
+    const r = sectionsTimeRange(this.sections, this.grid, i, count, { duration: this.duration, include: opts?.include });
+    if (r) this.setTimeRange(r.t0, r.t1, opts);
   }
 
   /** Zoom by `factor` (< 1 zooms in) keeping the time under x fixed. */

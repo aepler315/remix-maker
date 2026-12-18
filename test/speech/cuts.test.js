@@ -262,3 +262,21 @@ test('splitPhrases: a slice wholly inside a pause does not count the pause twice
   addNoise(z, SR, { t0: 0.8, t1: 0.9, amp: 0.1, seed: 3 });
   assert.deepEqual(splitPhrases([{ start: 0.15, end: 0.8 }, { start: 0.8, end: 0.9 }, { start: 0.9, end: 1.55 }], z, SR), [0, 1, 2]);
 });
+
+test('proposeCuts: a leading /s/ before a stop closure stays in the speech (review round 2)', () => {
+  // Room tone, then 120 ms of hiss, a closure of room tone, then a vowel: the
+  // closure is the lead-in's quietest point, but the hiss before it is speech.
+  // Room tone within 30 dB of the vowel lets the walk reach the hiss; the
+  // start must stay at or before it. Before the fix it landed in the closure.
+  for (const [floorDb, gap] of [[-40, 0.06], [-35, 0.04], [-38, 0.05]]) {
+    const n = Math.round(1.6 * SR), x = new Float32Array(n);
+    const r = (() => { let s = 1; return () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff * 2 - 1; }; })();
+    const fl = 10 ** (floorDb / 20), sa = 10 ** (-22 / 20);
+    for (let i = 0; i < n; i++) x[i] = fl * r();
+    let prev = 0;
+    for (let i = Math.round(0.3 * SR); i < Math.round(0.42 * SR); i++) { const v = r(); x[i] += 0.7 * sa * (v - prev); prev = v; }
+    addVowel(x, SR, { t0: 0.42 + gap, t1: 0.77 + gap, f0: 180, amp: 0.3, attackMs: 10 });
+    const p = proposeCuts(x, SR, { expected: 1 });
+    assert.ok(p.speech.start <= 0.31, `floor ${floorDb} gap ${gap}: speech starts at ${p.speech.start}`);
+  }
+});

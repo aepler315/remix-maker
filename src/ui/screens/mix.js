@@ -42,6 +42,8 @@ const GM_FAMILIES = ['Piano', 'Chromatic perc.', 'Organ', 'Guitar', 'Bass', 'Str
 const CHORD_MATCH_FLOOR = 0.4;
 const pct = (x) => `${Math.round(x * 100)}%`;
 const fmtDb = (db) => (Number.isFinite(db) ? `${db > 0 ? '+' : db < 0 ? '−' : ''}${Math.abs(db).toFixed(1)}` : '−∞');
+/** A level for the export card: "+6.0 dB", "0.0 dB"; unsigned for ducking ("3.0 dB"). */
+const fmtLevel = (db, signed = true) => (Number.isFinite(+db) ? `${signed ? fmtDb(+db) : Math.abs(+db).toFixed(1)} dB` : '–');
 
 // Song peaks cost one pass over every sample; screens are recreated per
 // project, buffers are not, so the cache lives with the buffer.
@@ -169,6 +171,30 @@ export function chordMatchBySection(notes, song) {
   return out;
 }
 
+/**
+ * Beats in "one bar" for the MIDI offset's −bar / +bar nudges, at offset
+ * `off` (song beats). It is the meter of the bar the offset moves through:
+ * the bar under the offset for +bar, the bar just before it for −bar. A
+ * pickup bar (beats before the first downbeat) or an offset before the song
+ * counts as the first full bar, so a 3-beat pickup in a 4/4 song never makes
+ * a bar nudge 3 beats (M6). 4 when the grid has no bars.
+ * @param {{ bars: () => object[], barAt: (pos: number) => object }|null} grid BeatGrid
+ * @param {number} off offset in beats
+ * @param {1|-1} [dir] +1 for +bar, −1 for −bar
+ * @returns {number}
+ */
+export function barNudgeBeats(grid, off, dir = 1) {
+  const bars = grid?.bars?.();
+  if (!bars?.length) return 4;
+  const firstFull = bars.find((b) => !b.pickup) || bars[0];
+  const x = +off || 0;
+  const pos = dir < 0 ? x - 1e-4 : x; // past barAt's 1e-6 snap
+  let bar = pos < firstFull.startPos ? firstFull : grid.barAt(pos);
+  if (!bar || bar.pickup) bar = firstFull;
+  const m = bar.meter;
+  return Number.isFinite(m) && m > 0 ? m : 4;
+}
+
 function sectionOf(secs, pos) {
   let lo = 0, hi = secs.length - 1;
   if (!secs.length || pos < secs[0].start_beat || pos >= secs[hi].end_beat) return -1;
@@ -222,7 +248,9 @@ export default function create(state, app) {
   let planBlocks = null; // [{ a, b, color }] vocal spans for the vocal lane
   let previewThreshold = null; // slider value while dragging, before it is committed
   let exporting = null; // { kind, controller }
-  let lastExport = null; // { url, name, blob }
+  let lastExport = null; // { url, name, blob, kind, ms, seq } of the newest export
+  const exportsByKind = new Map(); // kind -> the newest result of that kind (each keeps its own object URL)
+  let exportSeq = 0;
   let bedSig = '';
   let laneSig = '';
   let laneFont = null;
@@ -230,8 +258,10 @@ export default function create(state, app) {
 
   // ---- DOM skeleton ----
   const btn = (cls, props, ...kids) => h(`button.btn${cls}`, props, ...kids);
-  const playCursorBtn = btn('.primary#mix-play-cursor', { title: 'Play from the cursor (Space)', onclick: () => toggle('cursor') }, '▶ From cursor');
-  const playSectionBtn = btn('#mix-play-section', { title: 'Play the chosen section (Enter)', onclick: () => toggle('section') }, '▶ Section');
+  // The play buttons are toggles (pressed while they play; a second click
+  // stops), like Loop: '■ Stop' is only ever the one Stop button.
+  const playCursorBtn = btn('.primary#mix-play-cursor', { title: 'Play from the cursor (Space)', 'aria-pressed': 'false', onclick: () => toggle('cursor') }, '▶ From cursor');
+  const playSectionBtn = btn('#mix-play-section', { title: 'Play the chosen section (Enter)', 'aria-pressed': 'false', onclick: () => toggle('section') }, '▶ Section');
   const loopBtn = btn('#mix-loop', { title: 'Loop the chosen section (L)', 'aria-pressed': 'false', onclick: () => toggle('loop') }, '⟲ Loop section');
   const stopBtn = btn('#mix-stop', { title: 'Stop (Esc)', disabled: true, onclick: () => stop() }, '■ Stop');
   const sectionSel = h('select#mix-section', { title: 'Section to play or loop' });
@@ -336,10 +366,11 @@ export default function create(state, app) {
     const playing = !!tr?.playing;
     if (!playing) mode = null;
     for (const b of [playCursorBtn, playSectionBtn, loopBtn]) b.disabled = !tr;
-    playCursorBtn.textContent = mode === 'cursor' ? '■ Stop' : '▶ From cursor';
-    playSectionBtn.textContent = mode === 'section' ? '■ Stop' : '▶ Section';
-    loopBtn.classList.toggle('active', mode === 'loop');
-    loopBtn.setAttribute('aria-pressed', String(mode === 'loop'));
+    for (const [b, kind, title] of [[playCursorBtn, 'cursor', 'Play from the cursor (Space)'], [playSectionBtn, 'section', 'Play the chosen section (Enter)'], [loopBtn, 'loop', 'Loop the chosen section (L)']]) {
+      b.classList.toggle('active', mode === kind);
+      b.setAttribute('aria-pressed', String(mode === kind));
+      b.title = mode === kind ? `${title}: playing, click again to stop` : title;
+    }
     stopBtn.disabled = !playing;
     for (const [b, on] of [[metroBtn, metronome], [soloVocalBtn, solo === 'vocal'], [soloSongBtn, solo === 'song']]) {
       b.classList.toggle('active', on);
@@ -646,13 +677,14 @@ export default function create(state, app) {
     };
     v.on(offInput, 'change', commitOffset);
     v.on(offInput, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commitOffset(); } });
-    const meter = state.grid?.barAt(Math.max(0, off))?.meter || 4;
+    const barBack = barNudgeBeats(state.grid, off, -1);
+    const barFwd = barNudgeBeats(state.grid, off, 1);
     const nudge = (delta, label, title) => h('button.btn.small.mix-nudge', { disabled: !midiOn, title, dataset: { nudge: String(delta) }, onclick: () => nudgeOffset(delta) }, label);
     const offRead = h('span.small.muted.num.mix-offset-read', null, `${ro.beats} beats · ${ro.ms}`);
     const offsetRow = h('div.mix-offset-row', null,
-      nudge(-meter, '−bar', `One bar earlier (${meter} beats)`), nudge(-1, '−1', 'One beat earlier'), nudge(-0.25, '−¼', 'A quarter beat earlier'),
+      nudge(-barBack, '−bar', `One bar earlier (${barBack} beats)`), nudge(-1, '−1', 'One beat earlier'), nudge(-0.25, '−¼', 'A quarter beat earlier'),
       offInput,
-      nudge(0.25, '+¼', 'A quarter beat later'), nudge(1, '+1', 'One beat later'), nudge(meter, '+bar', `One bar later (${meter} beats)`),
+      nudge(0.25, '+¼', 'A quarter beat later'), nudge(1, '+1', 'One beat later'), nudge(barFwd, '+bar', `One bar later (${barFwd} beats)`),
       offRead, offErr);
 
     // Beat scale
@@ -946,6 +978,9 @@ export default function create(state, app) {
   const cancelBtn = btn('.small#mix-export-cancel', { onclick: () => exporting?.controller.abort() }, 'Cancel');
   const progressBox = h('div.mix-progress.hidden#mix-progress', null, h('div.progress', null, progressBar), h('div.row', null, progressText, h('span.spacer'), cancelBtn));
   const resultBox = h('div.mix-export-result#mix-export-result');
+  const exportStatus = h('div.small.mix-export-status');
+  const exportList = h('div.mix-export-list');
+  resultBox.append(exportStatus, exportList);
   const exportNote = h('p.small.muted.mix-export-note');
   let exporter = null;
 
@@ -985,6 +1020,7 @@ export default function create(state, app) {
     progressBox.classList.remove('hidden');
     showProgress({ phase: 'render', done: 0, total: 0 });
     progressText.textContent = kind === 'zip' ? 'Packing the project' : 'Starting';
+    fill(exportStatus);
     const t0 = performance.now();
     try {
       let blob;
@@ -999,10 +1035,10 @@ export default function create(state, app) {
       showResult(kind, blob, name, performance.now() - t0);
     } catch (e) {
       if (e?.name === 'AbortError') {
-        fill(resultBox, h('div.small.muted.mix-export-cancelled', { dataset: { kind } }, 'Export cancelled.'));
+        fill(exportStatus, h('div.small.muted.mix-export-cancelled', { dataset: { kind } }, 'Export cancelled.'));
       } else {
         console.warn('export failed:', e);
-        fill(resultBox, h('div.small.bad-text', null, `Export failed: ${e?.message || e}`));
+        fill(exportStatus, h('div.small.bad-text.mix-export-failed', { dataset: { kind } }, `Export failed: ${e?.message || e}`));
         toast(`Export failed: ${e?.message || e}`, 'error', 6000);
       }
     } finally {
@@ -1012,17 +1048,59 @@ export default function create(state, app) {
     }
   }
 
+  /**
+   * Every export stays downloadable: one card per kind (mix, vocal, zip),
+   * newest first. Exporting a kind again replaces its card and frees only its
+   * old object URL. The newest card's link is #mix-download.
+   */
   function showResult(kind, blob, name, ms) {
-    if (lastExport?.url) URL.revokeObjectURL(lastExport.url);
+    const old = exportsByKind.get(kind);
+    if (old?.url) URL.revokeObjectURL(old.url);
     const url = URL.createObjectURL(blob);
-    lastExport = { url, name, blob, kind };
+    lastExport = { url, name, blob, kind, ms, seq: ++exportSeq };
+    exportsByKind.set(kind, lastExport);
+    renderResults();
+  }
+
+  function renderResults() {
+    const list = [...exportsByKind.values()].sort((a, b) => b.seq - a.seq);
+    fill(exportList, list.map((x, i) => resultCard(x, i === 0)));
+  }
+
+  function resultCard({ kind, blob, name, ms, url, seq }, newest) {
     const what = kind === 'zip' ? 'Project zip' : kind === 'vocal' ? 'Vocal line WAV' : 'Mix WAV';
+    const link = h(`a.btn.small.mix-download${newest ? '#mix-download' : ''}`, { href: url, download: name, title: name, dataset: { kind } }, 'Download again');
+    if (!newest) {
+      // Older exports stay compact: name and link on one line, then size or peak
+      // and the warning count on a second line that wraps rather than clipping
+      // (the Export panel is ~345 px wide at 1366x768).
+      const nWarn = blob.warnings?.length || 0;
+      const brief = [h('span.mix-export-brief-main', null, kind === 'zip' ? `${(blob.size / 1e6).toFixed(1)} MB` : `peak ${fmtDb(blob.peakDb)} dBFS`)];
+      if (nWarn) brief.push(' · ', h('span.warn-text.mix-export-brief-warn', { dataset: { warnings: String(nWarn) } }, `${nWarn} warning${nWarn === 1 ? '' : 's'}`));
+      return h('div.mix-export-done.compact', { dataset: { kind, seq: String(seq) }, title: nWarn ? blob.warnings.slice(0, 10).join('\n') : name },
+        h('div.row', null, h('b', null, what), h('span.spacer'), link),
+        h('div.muted.small.num.mix-export-brief', null, brief));
+    }
     const lines = [];
     if (kind !== 'zip') {
       const dur = blob.frames / blob.sampleRate;
       lines.push(h('div.num', null, `${fmtTime(dur)} · ${blob.sampleRate / 1000} kHz · 24-bit · ${(blob.size / 1e6).toFixed(1)} MB`));
       lines.push(h('div.num.mix-peak', { dataset: { peak: String(blob.peak), peakDb: String(blob.peakDb) } }, 'Peak ', h('b', null, `${fmtDb(blob.peakDb)} dBFS`),
         Number.isFinite(blob.vocalPeak) && blob.vocalPeak > 0 ? h('span.muted', null, ` · vocal bus before the limiter ${fmtDb(20 * Math.log10(blob.vocalPeak))} dBFS`) : null));
+      const m = blob.master;
+      if (m) {
+        const gr = Number.isFinite(m.gainReductionDb) ? m.gainReductionDb : 0;
+        const heavy = !!blob.warnings?.some((w) => w.startsWith('master limiter'));
+        lines.push(h(`div.num.mix-master${heavy ? '.warn-text' : ''}`, { dataset: { gainReductionDb: String(gr), reducedSec: String(m.reducedSec ?? 0) } },
+          'Master limiter ', h('b', null, gr < -0.05 ? `−${(-gr).toFixed(1)} dB` : 'idle'),
+          gr < -0.05 ? h('span.muted', null, ` at most${m.reducedSec > 0 ? ` · over 1 dB for ${m.reducedSec.toFixed(1)} s` : ''}`) : null,
+          heavy ? h('span', null, ' · lower the song or vocal level to avoid it') : null));
+      }
+      const lv = blob.levels;
+      if (lv) {
+        lines.push(h('div.num.muted.mix-levels-used', { dataset: { song: String(lv.song_gain_db), vocal: String(lv.vocal_gain_db), duck: String(lv.duck_db) } },
+          `Levels: song ${fmtLevel(lv.song_gain_db)} · vocal ${fmtLevel(lv.vocal_gain_db)} · ducking ${fmtLevel(lv.duck_db, false)}`));
+      }
       if (blob.offsetSec > 0) lines.push(h('div.muted', null, `Starts ${blob.offsetSec.toFixed(3)} s before the song: a lead-in is padded with silence.`));
       if (blob.warnings?.length) {
         lines.push(h('details.mix-export-warn', null, h('summary.warn-text', null, `${blob.warnings.length} warning${blob.warnings.length === 1 ? '' : 's'}`),
@@ -1031,11 +1109,9 @@ export default function create(state, app) {
     } else {
       lines.push(h('div.num', null, `${(blob.size / 1e6).toFixed(1)} MB`));
     }
-    fill(resultBox,
-      h('div.mix-export-done', { dataset: { kind } },
-        h('div.row', null, h('b', null, what), h('span.muted.small.num', null, `in ${(ms / 1000).toFixed(1)} s`), h('span.spacer'),
-          h('a.btn.small#mix-download', { href: url, download: name, title: name }, 'Download again')),
-        h('div.small', null, lines)));
+    return h('div.mix-export-done', { dataset: { kind, seq: String(seq) } },
+      h('div.row', null, h('b', null, what), h('span.muted.small.num', null, `in ${(ms / 1000).toFixed(1)} s`), h('span.spacer'), link),
+      h('div.small', null, lines));
   }
 
   // ---- keyboard -------------------------------------------------------------------
@@ -1127,7 +1203,8 @@ export default function create(state, app) {
       bedView.dispose();
       midiDrop.dispose();
       exporting?.controller.abort();
-      if (lastExport?.url) URL.revokeObjectURL(lastExport.url);
+      for (const x of exportsByKind.values()) if (x.url) URL.revokeObjectURL(x.url);
+      exportsByKind.clear();
       lastExport = null;
       view?.dispose();
       view = null;
@@ -1135,6 +1212,8 @@ export default function create(state, app) {
     onKey,
     // For the e2e and the shell's debugging.
     get lastExport() { return lastExport; },
+    /** Every kept export, newest first: [{ url, name, blob, kind, ms, seq }]. */
+    get exports() { return [...exportsByKind.values()].sort((a, b) => b.seq - a.seq); },
     get fitVerdicts() { return fitVerdicts; },
   };
 }

@@ -216,24 +216,34 @@ function regularRun(beats, idx) {
 }
 
 /**
- * Drag one beat to `newT`. The beats between the nearest pinned beat on each
- * side (or the grid's first/last beat when no pin is there; those stay put)
- * and the dragged beat re-interpolate linearly in index. The dragged beat
- * becomes pinned. `newT` is clamped so every interval stays at least
- * MIN_BEAT_GAP_S long.
+ * Drag one beat to `newT` (owner's decision 2026-12-18, "Beat drag and nudge
+ * warp, keeping detail").
  *
- * `opts.mode: 'ramp'` (not the default) spreads the drag's displacement
- * linearly instead, which keeps the analysed drift and sub-beat refinement
- * of the beats in between; it falls back to 'linear' when the ramp would
- * reorder beats.
+ * The beats between the nearest pinned beat on each side (or the grid's
+ * first/last beat when no pin is there; those stay put) and the dragged beat
+ * move too, but by default (`mode: 'taper'`) each keeps its own offset from
+ * the old grid: beat j moves by d·w(j), where d is the dragged beat's move and
+ * w is a raised-cosine taper in index, w = (1 − cos(π·u))/2 with u = 0 at the
+ * pin (or grid end) and u = 1 at the dragged beat. So the move is largest at
+ * the dragged beat, zero at the pins and smooth in between, and refined beats
+ * keep their refinement. When the taper would put two beats closer than
+ * MIN_BEAT_GAP_S it falls back to 'linear' with a warning.
+ *
+ * `mode: 'linear'` (Alt+drag) is the old straight-line re-spacing: the beats
+ * in between re-interpolate linearly in index between the pins and the
+ * dragged beat. `mode: 'ramp'` spreads the displacement linearly in index (a
+ * triangular taper); it is kept for compatibility.
+ *
+ * The dragged beat becomes pinned. `newT` is clamped so every interval to a
+ * pin stays at least MIN_BEAT_GAP_S per beat long.
  * @param {Array<{t: number, downbeat: boolean}>} beats
  * @param {number} index
  * @param {number} newT seconds
  * @param {Set<number>} [pinned] not mutated
- * @param {{ mode?: 'linear'|'ramp' }} [opts]
+ * @param {{ mode?: 'taper'|'linear'|'ramp' }} [opts]
  * @returns {{ beats, pinned: Set<number>, mapPos, warnings: string[] }}
  */
-export function dragBeat(beats, index, newT, pinned = new Set(), { mode = 'linear' } = {}) {
+export function dragBeat(beats, index, newT, pinned = new Set(), { mode = 'taper' } = {}) {
   const n = beats.length;
   const pins = new Set(pinned || []);
   if (!Number.isInteger(index) || index < 0 || index >= n) {
@@ -267,17 +277,18 @@ export function dragBeat(beats, index, newT, pinned = new Set(), { mode = 'linea
   const old = cloneBeats(beats);
   const d = t - old[index].t;
   out[index].t = t;
-  let ramped = mode === 'ramp';
-  if (ramped) {
-    for (let j = L + 1; j < index; j++) out[j].t = old[j].t + d * ((j - L) / (index - L));
-    for (let j = index + 1; j < R; j++) out[j].t = old[j].t + d * ((R - j) / (R - index));
+  let warped = mode === 'taper' || mode === 'ramp';
+  if (warped) {
+    const w = mode === 'ramp' ? (u) => u : taperWeight;
+    for (let j = L + 1; j < index; j++) out[j].t = old[j].t + d * w((j - L) / (index - L));
+    for (let j = index + 1; j < R; j++) out[j].t = old[j].t + d * w((R - j) / (R - index));
     const a = Math.max(0, L), b = Math.min(n - 1, R);
     for (let j = a + 1; j <= b; j++) {
-      if (!(out[j].t - out[j - 1].t >= MIN_BEAT_GAP_S - 1e-12)) { ramped = false; break; }
+      if (!(out[j].t - out[j - 1].t >= MIN_BEAT_GAP_S - 1e-12)) { warped = false; break; }
     }
-    if (!ramped) warnings.push('ramp would reorder beats; re-interpolated linearly instead');
+    if (!warped) warnings.push('keeping each beat\u2019s offset would reorder them; re-spaced them in a straight line instead');
   }
-  if (!ramped) {
+  if (!warped) {
     if (L >= 0) {
       const tL = old[L].t;
       for (let j = L + 1; j < index; j++) out[j].t = tL + (t - tL) * ((j - L) / (index - L));
@@ -289,6 +300,98 @@ export function dragBeat(beats, index, newT, pinned = new Set(), { mode = 'linea
   }
   pins.add(index);
   return { beats: out, pinned: pins, mapPos: identity, warnings };
+}
+
+/** The drag taper: 0 at a pin (u = 0), 1 at the dragged beat (u = 1), smooth at both. */
+export function taperWeight(u) {
+  return u <= 0 ? 0 : u >= 1 ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * u);
+}
+
+/**
+ * Nudge one beat by `dtSec` (the ±1 / ±10 ms keys and buttons). Only that
+ * beat moves (owner's decision 2026-12-18): it is clamped to stay at least
+ * MIN_BEAT_GAP_S from both neighbours, and it becomes pinned, like a dragged
+ * beat, so a later drag does not undo the hand correction.
+ * @param {Array<{t: number, downbeat: boolean}>} beats
+ * @param {number} index
+ * @param {number} dtSec
+ * @param {Set<number>} [pinned] not mutated
+ * @returns {{ beats, pinned: Set<number>, mapPos, warnings: string[] }}
+ */
+export function nudgeBeat(beats, index, dtSec, pinned = new Set()) {
+  const n = beats.length;
+  const pins = new Set(pinned || []);
+  if (!Number.isInteger(index) || index < 0 || index >= n) {
+    return { ...unchanged(beats, `beat ${index} is not in the grid`), pinned: pins };
+  }
+  const dt = +dtSec;
+  if (!Number.isFinite(dt)) return { ...unchanged(beats, 'nudge is not a number'), pinned: pins };
+  const out = cloneBeats(beats);
+  const warnings = [];
+  const old = out[index].t;
+  let t = old + dt;
+  if (index > 0 && t < out[index - 1].t + MIN_BEAT_GAP_S) {
+    const lo = out[index - 1].t + MIN_BEAT_GAP_S;
+    t = old < lo ? old : lo;
+    warnings.push('beat clamped: it cannot pass the beat before it');
+  }
+  if (index < n - 1 && t > out[index + 1].t - MIN_BEAT_GAP_S) {
+    const hi = out[index + 1].t - MIN_BEAT_GAP_S;
+    t = old > hi ? old : hi;
+    warnings.push('beat clamped: it cannot pass the beat after it');
+  }
+  out[index].t = t;
+  pins.add(index);
+  return { beats: out, pinned: pins, mapPos: identity, warnings };
+}
+
+// Whole-beat spans ---------------------------------------------------------
+
+const PRIMES = /[\u2032\u2033\u2034']+$/;
+const zero = (x) => x + 0; // −0 → 0
+
+/**
+ * Put span boundaries back on whole beats after a re-indexing map (a tempo
+ * change, a re-indexed tap region). Sections, chords and key regions sit on
+ * whole beats (ARCHITECTURE "Sections"), but a piecewise-linear map leaves
+ * them at fractional positions (245.0256) or before beat 0 (−0.5 after a
+ * phase-1 halve). Each boundary is rounded to the nearest beat and clamped to
+ * beat 0 or later; spans that rounding collapses are dropped.
+ *
+ * `tile: true` (sections) also makes the list tile [start, end] with no gaps:
+ * the first span starts at `start`, the last ends at `end`, and each span
+ * starts where the one before it ends. When a span is dropped, `repeat_of`
+ * is recomputed from the labels (first span with the same base letter).
+ * Melody notes and placements are not spans and keep their exact moments.
+ * @param {Array<{start_beat: number, end_beat: number}>} list
+ * @param {{ tile?: boolean, start?: number, end?: number }} [opts]
+ * @returns {Array} new span objects (other fields copied)
+ */
+export function snapSpans(list, { tile = false, start = 0, end = null } = {}) {
+  if (!Array.isArray(list)) return list;
+  const r = (x) => (Number.isFinite(x) ? zero(Math.max(0, Math.round(x))) : x);
+  let out = list.map((o) => ({ ...o, start_beat: r(o.start_beat), end_beat: r(o.end_beat) }));
+  if (tile && out.length) {
+    out[0].start_beat = zero(Math.round(start));
+    if (Number.isFinite(end)) out[out.length - 1].end_beat = zero(Math.round(end));
+    for (let i = 1; i < out.length; i++) out[i].start_beat = out[i - 1].end_beat;
+  }
+  const before = out.length;
+  out = out.filter((o) => o.end_beat > o.start_beat);
+  if (tile && out.length && out.length < before) {
+    // Re-tile over a dropped span and re-point repeat_of.
+    out[0].start_beat = zero(Math.round(start));
+    for (let i = 1; i < out.length; i++) out[i].start_beat = out[i - 1].end_beat;
+    if (out.some((o) => 'repeat_of' in o)) {
+      const first = new Map();
+      out.forEach((o, i) => {
+        const base = String(o.label ?? '').replace(PRIMES, '');
+        if (first.has(base)) o.repeat_of = first.get(base);
+        else { first.set(base, i); if ('repeat_of' in o) o.repeat_of = null; }
+      });
+    }
+  }
+  return out;
 }
 
 // Tap fitting ------------------------------------------------------------

@@ -35,7 +35,7 @@ import path from 'node:path';
 import { openApp } from '../lib/browser.mjs';
 import { checker, OUT } from './lib.mjs';
 
-const PORT = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7)) || Number(process.env.TIMELINE_E2E_PORT) || 8147;
+const PORT = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7)) || Number(process.env.TIMELINE_E2E_PORT) || Number(process.env.E2E_PORT) || 8147;
 const URL_PATH = '/trial/timeline.html';
 const HEADED = process.argv.includes('--headed');
 const FRAMES = 180;

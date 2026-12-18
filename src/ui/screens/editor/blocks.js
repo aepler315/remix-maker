@@ -7,10 +7,14 @@
 // the anchor is drawn lighter, the anchor (the beat it lands on) gets a tick,
 // an Overlap syllable is drawn hollow because it rings over what follows.
 // Rests are hatched; hard rests in the warning red. An entry with warnings
-// carries an amber dot (the screen shows the list in a DOM tooltip).
+// carries an amber dot (the screen shows the list in a DOM tooltip). A
+// placement whose fitted render is not ready yet (it plays the instant
+// detuned preview) is drawn paler with a dashed bottom edge.
 //
 // The hit list lives in typed arrays that grow and are reused, so a redraw
 // per keypress allocates nothing per block.
+
+import { labelPlacement } from './rules.js';
 
 const INIT_CAP = 256;
 /** A rest block shows the silence up to the next event in its voice, at most this many beats. */
@@ -24,7 +28,7 @@ export class BlockLayer {
     this.refs = [];
     /** Plan entries drawn in the last frame (what renderer.ensure keeps fitted). */
     this.visible = [];
-    this.stats = { blocks: 0, rests: 0, ms: 0 };
+    this.stats = { blocks: 0, rests: 0, pending: 0, ms: 0 };
     this._labelW = new Map();
     this._hatch = new Map();
     this._grow(INIT_CAP);
@@ -72,6 +76,14 @@ export class BlockLayer {
     };
   }
 
+  /** True when a place block of `voice` from the last draw overlaps x in [xa, xb). Allocates nothing. */
+  placeOverlaps(voice, xa, xb) {
+    for (let i = 0; i < this.n; i++) {
+      if (this.kind[i] === KIND_PLACE && this.refs[i].voice === voice && this.x1[i] > xa && this.x0[i] < xb) return true;
+    }
+    return false;
+  }
+
   /** Every hit rectangle of the last draw (debug and e2e). */
   list() {
     const out = [];
@@ -109,7 +121,8 @@ export class BlockLayer {
    * @param {import('../../canvas/timeline.js').TimelineView} v
    * @param {{ plan: object[], events: object[], grid: object, lanes: Map<number, {y: number, h: number}>,
    *   colorOf: (clipId: string) => string, labelOf: (sid: string) => string, colors: object,
-   *   selected: {voice: number, pos: number}|null, dimKey: string|null }} o
+   *   selected: {voice: number, pos: number}|null, dimKey: string|null,
+   *   isFitted?: (entry: object) => boolean }} o isFitted: false draws the block as still fitting
    */
   draw(ctx, v, o) {
     const t = performance.now();
@@ -122,8 +135,10 @@ export class BlockLayer {
     const sel = o.selected;
     let selRect = null;
     let rests = 0;
+    let pendingN = 0;
+    const fontFull = `600 11px ${colors.font}`, fontSmall = `600 9px ${colors.font}`;
     ctx.textBaseline = 'middle';
-    ctx.font = `600 11px ${colors.font}`;
+    ctx.font = fontFull;
 
     // Rests first: a placement drawn after them stays on top. Walk backward
     // from just past the view so the next event in each voice is known.
@@ -208,24 +223,40 @@ export class BlockLayer {
         ctx.setLineDash([4, 3]);
         ctx.strokeRect(xa + 0.5, y + 0.5, Math.max(0, x1 - xa - 1), hh - 1);
         ctx.setLineDash([]);
-      } else {
+      }
+      const pending = o.isFitted ? !o.isFitted(e) : false;
+      if (pending) pendingN++;
+      if (!overlap) {
         ctx.fillStyle = color;
-        ctx.globalAlpha = dim ? 0.3 : 0.82;
+        ctx.globalAlpha = dim ? 0.3 : pending ? 0.5 : 0.82;
         ctx.fillRect(xa, y, x1 - xa, hh);
         ctx.globalAlpha = dim ? 0.35 : 1;
+      }
+      if (pending && x1 - xa > 4) {
+        // Still the instant preview: a dashed bottom edge until the fitted render lands.
+        ctx.strokeStyle = colors.text;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xa + 2, y + hh - 1.25);
+        ctx.lineTo(x1 - 1, y + hh - 1.25);
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
       // Anchor tick: where the syllable lands on the grid.
       ctx.fillStyle = overlap ? color : 'rgba(255, 255, 255, 0.9)';
       ctx.fillRect(Math.round(xa) - 1, y, 2, hh);
       if (hh >= 12) {
         const label = o.labelOf(e.syllableId);
-        const lx = Math.max(xa + 4, inset + 2);
-        const room = x1 - lx - 3;
-        if (label && room > 6) {
+        if (label) {
           const w = this._textW(ctx, label);
-          ctx.fillStyle = overlap ? colors.text : '#0b0d12';
-          if (w <= room) ctx.fillText(label, lx, y + hh / 2 + 0.5);
-          else if (room > 9) ctx.fillText(label[0], lx, y + hh / 2 + 0.5);
+          const chipBottom = lane.y + 2 + Math.min(18, lane.h - 4);
+          const lp = labelPlacement({ xa, x1, inset, y, hh, w, chipBottom });
+          if (lp.fit !== 'none') {
+            ctx.fillStyle = overlap ? colors.text : '#0b0d12';
+            if (lp.fit === 'small') { ctx.font = fontSmall; ctx.fillText(label, lp.x, lp.y); ctx.font = fontFull; }
+            else ctx.fillText(lp.fit === 'full' ? label : label[0], lp.x, lp.y);
+          }
         }
       }
       const warn = e.warnings && e.warnings.length > 0;
@@ -253,6 +284,7 @@ export class BlockLayer {
     }
     this.stats.blocks = this.visible.length;
     this.stats.rests = rests;
+    this.stats.pending = pendingN;
     this.stats.ms = performance.now() - t;
   }
 }

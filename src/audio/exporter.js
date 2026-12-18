@@ -19,7 +19,7 @@
 import { mixdown } from './mixdown.js';
 import { encodeWav } from './wav.js';
 import { writeZip } from '../store/zip.js';
-import { fitJobFor, shapeEntry } from './renderer.js';
+import { fitJobFor, fitCapOf, shapeEntry } from './renderer.js';
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const yieldToUi = () => new Promise((r) => setTimeout(r, 0));
@@ -40,6 +40,23 @@ function channelsOf(buf) {
   return out;
 }
 
+/** The three export levels of a project mix as a fresh object (missing ones are 0 dB). */
+export function levelsOf(mix) {
+  const num = (v) => (v == null || v === '' ? 0 : +v);
+  return { song_gain_db: num(mix?.song_gain_db), vocal_gain_db: num(mix?.vocal_gain_db), duck_db: num(mix?.duck_db) };
+}
+
+/** The master stage's report on a result: { gainReductionDb (≤ 0), reducedSec, ceilingDb }, or null when it did not run. */
+function masterOf(r) {
+  const m = r.master;
+  if (!m) return null;
+  return {
+    gainReductionDb: Number.isFinite(m.gainReductionDb) ? m.gainReductionDb : (m.minGain < 1 ? 20 * Math.log10(m.minGain) : 0),
+    reducedSec: Number.isFinite(m.reducedSec) ? m.reducedSec : 0,
+    ceilingDb: Number.isFinite(m.ceilingDb) ? m.ceilingDb : -1,
+  };
+}
+
 /**
  * Render every entry of a plan with `render(job)` and mix it (the core of
  * exportMix, usable in Node).
@@ -54,9 +71,14 @@ function channelsOf(buf) {
  * @param {(p: { phase: string, done: number, total: number }) => void} [opts.onProgress]
  * @param {AbortSignal} [opts.signal]
  * @param {number} [opts.concurrency] renders in flight at once
- * @returns {Promise<object>} mixdown's result plus `stats` and the skipped-entry warnings
+ * @returns {Promise<object>} mixdown's result plus `stats`, the skipped-entry
+ *   warnings and `levels` (the song/vocal/duck dB actually mixed, read when the call started)
  */
 export async function renderMix({ plan, clipOf, bed = null, mix = {}, render, vocalOnly = false, quality = 'export', onProgress = null, signal = null, concurrency = 4 }) {
+  // Levels are read now, before the first await: a level changed while the
+  // export renders must not reach the file (M7). setMix mutates the project's
+  // mix object in place, so a caller may well pass the live one.
+  const levels = levelsOf(mix);
   const warnings = [];
   const jobs = [];
   const slices = new Map();
@@ -66,6 +88,10 @@ export async function renderMix({ plan, clipOf, bed = null, mix = {}, render, vo
     const sr = clip?.buffer?.sampleRate ?? clip?.sampleRate ?? clip?.json?.sample_rate;
     const job = clip ? fitJobFor(entry, clip.mono, sr, quality, slices) : null;
     if (!job) { warnings.push(`${entry.key}: no audio for ${entry.syllableId}; skipped`); continue; }
+    const cap = fitCapOf(job);
+    if (cap?.capped) {
+      warnings.push(`${entry.key}: stretched past the engine's limit; it fades out after ${(cap.audibleSamples / sr).toFixed(2)} s of its ${((job.leadIn + job.bodyOut) / sr).toFixed(2)} s slot`);
+    }
     jobs.push({ entry, job, sr });
   }
   const total = jobs.length;
@@ -104,12 +130,13 @@ export async function renderMix({ plan, clipOf, bed = null, mix = {}, render, vo
     bed,
     entries: parts.filter(Boolean),
     sampleRate,
-    songGainDb: mix?.song_gain_db ?? 0,
-    vocalGainDb: mix?.vocal_gain_db ?? 0,
-    duckDb: mix?.duck_db ?? 0,
+    songGainDb: levels.song_gain_db,
+    vocalGainDb: levels.vocal_gain_db,
+    duckDb: levels.duck_db,
     vocalOnly,
     masterLimiter: true,
   });
+  r.levels = levels;
   r.warnings = [...warnings, ...r.warnings];
   // Warn, never block: a silent vocal file is still written, but the UI must be able to say so.
   const placed = parts.some(Boolean);
@@ -134,7 +161,12 @@ export async function renderMix({ plan, clipOf, bed = null, mix = {}, render, vo
 /**
  * The mix (or the vocal line alone) as a 24-bit WAV Blob. The Blob carries
  * `peak` (linear), `peakDb`, `vocalPeak`, `offsetSec` (silence padded before
- * song time 0), `sampleRate`, `frames`, `warnings` and `stats`.
+ * song time 0), `sampleRate`, `frames`, `warnings`, `stats`, `levels`
+ * ({ song_gain_db, vocal_gain_db, duck_db } as mixed: a snapshot taken when
+ * the export started) and `master` ({ gainReductionDb ≤ 0, reducedSec,
+ * ceilingDb } of the always-on master limiter; reducedSec is the time it held
+ * more than 1 dB of reduction). Sustained or deep reduction is also a
+ * warning (mixdown MASTER_WARN_*).
  *
  * @param {object} state AppState
  * @param {{ vocalOnly?: boolean, onProgress?: Function, signal?: AbortSignal,
@@ -147,14 +179,17 @@ export async function exportMix(state, { vocalOnly = false, onProgress = null, s
   const renderFn = render || (fitClient ? (job) => fitClient.render(job, { priority: 'now' }) : null);
   if (!renderFn) throw new Error('Export needs the fit engine (FitClient), which is not available');
   if (!state?.isOpen) throw new Error('No project is open');
+  // Everything the file depends on is captured here, when the export starts:
+  // the plan, the bed and the levels (a copy: setMix edits project.mix in place).
   const plan = state.plan || [];
   const bedBuf = state.bedOrSong;
   const bed = bedBuf ? { channels: channelsOf(bedBuf), sampleRate: bedBuf.sampleRate } : null;
+  const levels = levelsOf(state.project?.mix);
   const r = await renderMix({
     plan,
     clipOf: (id) => state.clipById(id),
     bed,
-    mix: state.project?.mix,
+    mix: levels,
     render: renderFn,
     vocalOnly,
     onProgress,
@@ -178,6 +213,8 @@ export async function exportMix(state, { vocalOnly = false, onProgress = null, s
     vocalOnly,
     warnings: r.warnings,
     stats: r.stats,
+    levels: r.levels,
+    master: masterOf(r),
   });
   try { onProgress?.({ phase: 'done', done: r.stats.entries, total: r.stats.entries }); } catch { /* ignore */ }
   return blob;

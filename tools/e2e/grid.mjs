@@ -318,11 +318,139 @@ try {
     c.ok(near(n.beats[6][0] - orig.beats[6][0], 0.012, 1e-9), `. . Shift+. nudge the selected beat 12 ms later (${((n.beats[6][0] - orig.beats[6][0]) * 1000).toFixed(3)} ms)`);
     c.ok(n.beats.every((b, i) => i === 6 || b[0] === orig.beats[i][0]), 'between pinned neighbours only the nudged beat moves');
     const ul = await dbg(({ app }) => app.current.debug.undo);
-    c.eq(ul.slice(-2), ['pin around beat 6', 'move beat 6'], 'repeated nudges of one beat are one undo step');
+    c.eq(ul.slice(-2), ['pin around beat 6', 'nudge beat 6'], 'repeated nudges of one beat are one undo step');
     await page.keyboard.press('Control+z');
     c.eq((await snap()).beats, orig.beats, 'undo nudge');
     await page.keyboard.press('Control+z');
     c.eq((await snap()).pins, [], 'undo pin neighbours');
+  }
+
+  // ---- fixer pass (defects routed to the grid track) -------------------------------------------
+  {
+    // M1: a nudge with no pins moves the selected beat only (owner's decision
+    // 2026-12-18); it used to re-time the whole song.
+    await zoomBeats(-0.5, 12.5);
+    const p9 = await xyAt(9);
+    await page.mouse.click(p9.x, p9.y);
+    c.eq(await dbg(({ app }) => app.current.debug.pins), [], 'no pins before the bare nudge');
+    await page.keyboard.press('Period');
+    let s = await snap();
+    const movedIdx = s.beats.map((b, i) => (b[0] !== orig.beats[i][0] ? i : -1)).filter((i) => i >= 0);
+    c.eq(movedIdx, [9], `a 1 ms nudge with no pins moves beat 9 only (moved: ${movedIdx.length} beats)`);
+    c.ok(near(s.beats[9][0] - orig.beats[9][0], 0.001, 1e-9), 'the nudged beat moved 1 ms');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).beats, orig.beats, 'undo the bare nudge');
+    c.eq((await snap()).pins, [], 'undo the bare nudge: pins restored');
+
+    // M4: a drag keeps every other beat's own offset (a smooth taper to the
+    // grid ends); Alt+drag is the old straight-line re-spacing.
+    const dragOnce = async (alt) => {
+      const a = await xyAt(10);
+      if (alt) await page.keyboard.down('Alt');
+      await page.mouse.move(a.x, a.y);
+      await page.mouse.down();
+      for (let k = 1; k <= 6; k++) await page.mouse.move(a.x - 4 * k, a.y);
+      await page.mouse.up();
+      if (alt) await page.keyboard.up('Alt');
+      return snap();
+    };
+    const expFor = (mode) => dbg(async ({ state }, [base, m]) => {
+      const { dragBeat } = await import('/src/core/gridEdit.js');
+      const B = base.map(([tt, d]) => ({ t: tt, downbeat: d }));
+      return dragBeat(B, 10, state.song.beats[10].t, new Set(), m ? { mode: m } : undefined).beats.map((b) => [b.t, b.downbeat]);
+    }, [orig.beats, mode]);
+    s = await dragOnce(false);
+    const d10 = s.beats[10][0] - orig.beats[10][0];
+    c.ok(d10 < -0.01, `beat 10 dragged earlier (${(d10 * 1000).toFixed(1)} ms)`);
+    c.eq(s.beats, await expFor(null), 'drag: beats equal the default (taper) dragBeat');
+    const mv = s.beats.map((b, i) => b[0] - orig.beats[i][0]);
+    c.ok(mv.every((x) => x <= 1e-12 && x >= d10 - 1e-12), 'taper drag: no beat moves further than the dragged beat, nor the other way');
+    c.ok(mv[0] === 0 && mv[322] === 0, 'taper drag: the grid ends stay');
+    const lin = await expFor('linear');
+    c.ok(maxAbs(s.beats.map((b) => b[0]), lin.map((b) => b[0])) > 1e-4, 'the default drag is not the straight-line re-spacing');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).beats, orig.beats, 'undo taper drag');
+    s = await dragOnce(true);
+    c.eq(s.beats, await expFor('linear'), 'Alt+drag: beats equal dragBeat(…, { mode: "linear" })');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).beats, orig.beats, 'undo Alt+drag');
+    c.eq((await snap()).pins, [], 'undo Alt+drag: pins restored');
+    const help = await page.textContent('.beat-help');
+    c.ok(/taper/.test(help) && /Alt\+drag/.test(help) && /one beat only/.test(help), `the Beat tool explains drag, Alt+drag and nudge (${help})`);
+    c.eq(await page.textContent('.scope-select option[value="local"]'), 'up to odd bars', 'the local downbeat scope says how far it reaches');
+
+    // M1: Enter in the ms field applies the shift and gives the keys back to the grid.
+    await page.fill('.ms-input', '-25');
+    await page.press('.ms-input', 'Enter');
+    c.ok(await page.evaluate(() => !document.activeElement?.classList.contains('ms-input')), 'Enter leaves the ms field');
+    c.ok(near((await snap()).beats[0][0] - orig.beats[0][0], -0.025, 1e-9), 'Enter shifted the grid −25 ms');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).beats, orig.beats, 'Ctrl+Z right after Enter undoes the field shift');
+    c.eq(await undoDepth(), 0, 'nothing left on the grid undo stack');
+
+    // M1: a shift right after ticking Grid verified is its own undo step.
+    await page.keyboard.press('ArrowLeft');
+    await page.click('.verify-toggle');
+    await page.keyboard.press('ArrowLeft');
+    c.eq(await undoDepth(), 2, 'the verify tick seals the shift before it (two undo steps)');
+    await page.keyboard.press('Control+z');
+    s = await snap();
+    c.ok(near(s.beats[0][0] - orig.beats[0][0], -0.001, 1e-9), 'one Ctrl+Z after verify+shift leaves the grid at −1 ms');
+    c.eq(await dbg(({ state }) => state.song.grid_verified), true, 'and the verified tick is back');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).beats, orig.beats, 'a second Ctrl+Z undoes the first shift');
+    c.eq(await dbg(({ state }) => !!state.song.grid_verified), false, 'and the grid is unverified as at the start');
+
+    // M1: chord names are drawn on the grid, and a click on one plays it.
+    await zoomBeats(-0.5, 24.5);
+    const cl = await dbg(({ app }) => app.current.debug.chordLabels);
+    const songChords = await dbg(({ state }) => state.song.chords.filter((x) => x.start_beat < 24).map((x) => `${x.root}${x.quality === 'min' ? 'm' : ''}`));
+    report.chordLabels = cl;
+    c.ok(cl.length >= 3 && cl.every((x) => songChords.includes(x.name)), `chord names are drawn in the Chords lane (${cl.map((x) => x.name).join(' ')})`);
+    const lane = await dbg(({ app }) => { const v = app.current.debug.view; const l = v.layout.lanes.find((x) => x.id === 'chords'); const r = v.dynamicCanvas.getBoundingClientRect(); return { y: r.top + l.y + l.h / 2, left: r.left }; });
+    const cx = await dbg(({ app }) => app.current.debug.view.posToX(8.5));
+    const chord85 = await dbg(({ state }) => { const x = state.song.chords.find((q) => 8.5 >= q.start_beat && 8.5 < q.end_beat); return `${x.root}${x.quality === 'min' ? 'm' : ''}`; });
+    await page.mouse.click(lane.left + cx, lane.y);
+    const aud = await dbg(({ app }) => app.current.debug.lastChordAudition);
+    c.ok(aud && aud.name === chord85 && aud.midi.length >= 3, `a click on a chord plays it (${JSON.stringify(aud)})`);
+    c.eq((await snap()).beats, orig.beats, 'a chord click changes nothing');
+
+    // M4: halving drops pins that sit on removed beats, and says so.
+    await zoomBeats(160, 180);
+    const p171 = await xyAt(171);
+    await page.mouse.click(p171.x, p171.y);
+    await page.keyboard.press('n');
+    c.eq((await snap()).pins, [170, 172], 'N pins 170 and 172');
+    await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((x) => x.remove()));
+    await page.keyboard.press('BracketLeft');
+    const toasts = await page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].map((x) => x.textContent));
+    c.ok(toasts.some((x) => /2 pins .*dropped/.test(x)), `halving warns that two pins were dropped (${toasts.join(' | ')})`);
+    c.ok(toasts.some((x) => /1 placement now sits before beat 0/.test(x)), 'halving warns that the placement on beat 0 now sits before the first section');
+    c.ok(await dbg(({ state }) => state.plan.some((e) => e.pos === -0.5)), 'that placement still plays (it is in the render plan)');
+    // M4: halving (phase 1) keeps the sections on whole beats from beat 0.
+    s = await snap();
+    c.eq(s.sections[0][0], 0, `halve: section A still starts at beat 0 (${s.sections[0][0]})`);
+    c.ok(s.sections.every(([a, b]) => Number.isInteger(a) && Number.isInteger(b)) && s.sections.every(([a], k) => !k || a === s.sections[k - 1][1]), `halve: sections tile on whole beats (${JSON.stringify(s.sections)})`);
+    c.ok(s.chords.every(([a, b]) => Number.isInteger(a) && Number.isInteger(b) && a >= 0), 'halve: chords on whole beats');
+    c.eq(s.sections[s.sections.length - 1][1], s.beats.length - 1, 'halve: sections end on the last beat');
+    await page.keyboard.press('Control+z');
+    s = await snap();
+    c.eq([s.beats, s.sections, s.chords, s.events], [orig.beats, orig.sections, orig.chords, orig.events], 'undo halve restores beats, sections, chords and placements exactly');
+    await page.keyboard.press('Control+y');
+    c.eq((await snap()).sections[0][0], 0, 'redo halve: sections on whole beats again');
+    await page.keyboard.press('Control+z');
+    await page.keyboard.press('Control+z');
+    c.eq((await snap()).pins, [], 'pins undone');
+    c.eq((await snap()).beats, orig.beats, 'grid back after the halve checks');
+
+    // journey: a next-step button.
+    c.eq((await page.textContent('.next-btn'))?.trim(), 'Next: Clips →', 'the Song screen has a next-step button');
+    await page.click('.next-btn');
+    await page.waitForFunction(() => window.__app.app.currentName === 'clips', null, { timeout: 10000 });
+    c.ok(true, 'Next goes to the Clips step');
+    await page.click('#topbar .tab[data-screen="grid"]');
+    await page.waitForFunction(() => window.__app.app.currentName === 'grid', null, { timeout: 10000 });
+    await settle();
   }
 
   // ---- tap along: a re-indexed region past beat 100 ------------------------------------------
@@ -349,6 +477,7 @@ try {
     await frames();
     const info = await page.textContent('.tap-info');
     c.ok(/Re-indexes the region \(\+3 beats\)/.test(info) && /BPM/.test(info) && /24 of 24 taps used/.test(info), `fit preview readout (${info})`);
+    c.ok(/BeatAnchor: confidence \d+% · level [\d.½]+×/.test(info), `the tap readout shows BeatAnchor's confidence and level (${info})`);
     c.eq((await snap()).beats, orig.beats, 'the fitted result is only a preview until applied');
     await shot('grid-tap-preview');
     await page.click('.apply-tap-btn');
@@ -363,6 +492,9 @@ try {
     c.ok(near(s.times[inside], orig.times[inside], 1e-6) && s.events[inside].pos !== 157, `apply: a placement inside the region keeps its time (pos ${s.events[inside].pos})`);
     c.ok(s.sections.every(([x], k) => (orig.sections[k][0] >= 171 ? x === orig.sections[k][0] + 3 : orig.sections[k][0] <= 149 ? x === orig.sections[k][0] : true)), 'apply: sections after the region shift by +3 beats');
     c.ok(near(s.cursor, orig.cursor, 1e-9), 'apply: the editor cursor stays');
+    c.ok(s.sections.every(([x, y]) => Number.isInteger(x) && Number.isInteger(y)) && s.sections.every(([x], k) => !k || x === s.sections[k - 1][1]), `apply: sections stay on whole beats and tile (${JSON.stringify(s.sections)})`);
+    c.ok(s.chords.every(([x, y]) => Number.isInteger(x) && Number.isInteger(y) && y > x), 'apply: chords stay on whole beats');
+    c.ok(await dbg(({ state }) => (state.song.key_regions || []).every((k) => Number.isInteger(k.start_beat) && Number.isInteger(k.end_beat))), 'apply: key regions stay on whole beats');
     await page.keyboard.press('Control+z');
     const u = await snap();
     c.eq(u.beats, orig.beats, 'undo tap: beats restored');
@@ -499,6 +631,17 @@ try {
     c.ok(before.mode && after.tap.mode === before.mode && after.tap.times.length === before.times.length && !after.tap.running && !after.playing, `T after the pass ends keeps the fitted result (${before.times.length} taps, ${after.tap.mode}, playing ${after.playing})`);
     await page.click('.discard-tap-btn');
     c.eq((await snap()).beats, orig.beats, 'a discarded tap pass changes nothing');
+
+    // M4: a tap pass at the song start still gets a one-bar count-in (before
+    // 0 s, with its own clicks there).
+    await dbg(({ app, state }) => app.current.debug.setRegion(0.02, state.grid.timeAt(12)));
+    await page.keyboard.press('t');
+    await page.waitForFunction(() => window.__app.state.services.transport.playing, null, { timeout: 5000 });
+    const ci = await dbg(({ state, app }) => { const g = state.grid, p0 = g.posAt(0.02); return { o: app.current.debug.playOpts, clicks: app.current.debug.countIn, bar: g.timeAt(p0 - (g.barAt(Math.max(0, p0))?.meter || 4)) }; });
+    c.ok(ci.o.from < 0 && near(ci.o.from, ci.bar, 1e-6), `a tap pass at the song start starts a bar early (from ${ci.o.from.toFixed(3)} s)`);
+    c.ok(ci.clicks.length >= 3 && ci.clicks.every((x) => x < 0), `count-in clicks on the beats before the song (${ci.clicks.map((x) => x.toFixed(2)).join(', ')})`);
+    await page.keyboard.press('Escape');
+    await page.click('.discard-tap-btn');
   }
 
   // ---- grid verified ---------------------------------------------------------------------------
@@ -573,7 +716,7 @@ try {
       const tools = [...document.querySelectorAll('.grid-tool')].map((x) => x.getBoundingClientRect());
       return {
         view: r('.grid-view').height, toolsBottom: Math.max(...tools.map((x) => x.bottom)), helpBottom: r('.grid-help').bottom,
-        sameRow: tools.every((x) => Math.abs(x.top - tools[0].top) < 1), headRight: r('.verify-toggle').right,
+        sameRow: tools.every((x) => Math.abs(x.top - tools[0].top) < 1), headRight: Math.max(r('.verify-toggle').right, r('.next-btn').right),
         overflowX: document.querySelector('#screen').scrollWidth > document.querySelector('#screen').clientWidth,
         overflowY: document.querySelector('#screen').scrollHeight > document.querySelector('#screen').clientHeight,
       };
@@ -582,6 +725,9 @@ try {
     c.ok(lay.view >= 200, `1366: the timeline keeps ${lay.view.toFixed(0)} px`);
     c.ok(lay.sameRow && lay.toolsBottom <= 768 && lay.helpBottom <= 768 && !lay.overflowX && !lay.overflowY, `1366: everything fits without scrolling (${JSON.stringify(lay)})`);
     c.ok(lay.headRight <= 1366, 'the verified toggle is on screen');
+    const hp = await page.evaluate(() => { const e = document.querySelector('.grid-help'); const n = document.querySelector('.next-btn').getBoundingClientRect(); return { sw: e.scrollWidth, cw: e.clientWidth, nextRight: n.right }; });
+    c.ok(hp.sw <= hp.cw, `1366: the key help line is not clipped (${hp.sw} ≤ ${hp.cw})`);
+    c.ok(hp.nextRight <= 1366, `1366: the Next button is on screen (${hp.nextRight})`);
     await shot('grid-1366');
     await zoomBeats(148, 176);
     await dbg(({ app, state }) => {

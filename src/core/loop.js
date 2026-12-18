@@ -10,7 +10,7 @@
 // unbounded and in memory only (spec: undo history is derived data).
 
 import { canonicalPos, samePos, sectionAt, POS_EPSILON } from './grid.js';
-import { putEvent, removeEvent, normalizeEvent, voicesInUse, clipIdOf } from './project.js';
+import { putEvent, removeEvent, normalizeEvent, voicesInUse, clipIdOf, holdBeats, remapEvent } from './project.js';
 import { addBeats, LATTICE_MAX_DEN } from './positions.js';
 
 /**
@@ -151,6 +151,11 @@ export class PlacementLoop {
     this.sections = sections || [];
     this._undo = [];
     this._redo = [];
+    // Hold wins: the cursor a placement (or the H that last held it) left,
+    // { voice, pos, until }. H measures contiguity from it, so a step or
+    // triplet change between the placement and H still holds. Not saved in
+    // the session; a reopened project falls back to the step rule.
+    this._sounding = null;
     /** What opening the project had to repair (a hand-edited project.json). */
     this.repairs = [];
     if (!isNormalized(project.events)) {
@@ -329,6 +334,7 @@ export class PlacementLoop {
 
   _snap() {
     return {
+      sounding: this._sounding,
       cursor: this.cursor,
       activeClip: this.activeClip,
       activeVoice: this.activeVoice,
@@ -388,6 +394,7 @@ export class PlacementLoop {
     const wrapped = this._advancePointer(clipId, this.pointers[clipId]);
     this.lastUsed[clipId] = syl.id;
     this._advance();
+    this._sounding = { voice: event.voice, pos: event.pos, until: this.cursor };
     const removed = replaced ? [replaced] : [];
     this._record('place', before, [event], removed);
     return { added: [copyEvent(event)], removed: removed.map(copyEvent), audition: copyEvent(event), message: null, label: 'place', wrapped };
@@ -404,6 +411,7 @@ export class PlacementLoop {
     const { event, replaced } = this._placeEvent(syl.id, opposite);
     this.lastUsed[clipId] = syl.id;
     this._advance();
+    this._sounding = { voice: event.voice, pos: event.pos, until: this.cursor };
     const removed = replaced ? [replaced] : [];
     this._record('repeat', before, [event], removed);
     const message = last ? null : `Nothing to repeat yet: placed ${syl.label ?? syl.id}, the pointer syllable, and left the pointer on it`;
@@ -444,12 +452,56 @@ export class PlacementLoop {
     };
   }
 
-  /** H: advance over a beat with nothing placed (writes no event). */
+  /**
+   * H: advance over a step with nothing placed. Owner decision "Hold wins"
+   * (2026-12-18): the active voice's previous syllable (its last event at
+   * or before the cursor, when that is a placement) keeps sounding through
+   * the held step, so its `hold` is extended to the new cursor and saved in
+   * project.json. No new event is written. When the voice's previous event
+   * is a rest, or there is none, Hold only advances.
+   * The Change reports the held placement as removed (old) and added (new),
+   * so the plan is rebuilt; `audition` stays null.
+   */
   hold() {
     const before = this._snap();
+    const from = this.cursor;
     this._advance();
+    const prev = this._lastEventAtOrBefore(this.activeVoice, from);
+    // Only a syllable still sounding into this step is held: the step starts
+    // where the placement (or the last H on it) left the cursor, whatever the
+    // step is now, or within one current step of the placement or of its
+    // hold's end. A cursor moved far past it holds nothing (the gap was
+    // never held).
+    const isPlace = !!prev && prev.type === 'place';
+    const a = this._sounding;
+    const contiguous = isPlace && !!a && a.voice === prev.voice
+      && Math.abs(a.pos - prev.pos) <= POS_EPSILON && Math.abs(a.until - from) <= POS_EPSILON;
+    const reach = isPlace ? (holdBeats(prev.hold) > 0 ? prev.pos + holdBeats(prev.hold) : prev.pos) + this.effectiveStep : -Infinity;
+    if (isPlace && (contiguous || from <= reach + POS_EPSILON)) {
+      this._sounding = { voice: prev.voice, pos: prev.pos, until: this.cursor };
+      const want = holdBeats(this.cursor - prev.pos);
+      const had = holdBeats(prev.hold);
+      if (want > had) {
+        const { event, replaced } = putEvent(this.project, { ...copyEvent(prev), hold: want });
+        const removed = replaced ? [replaced] : [];
+        this._record('hold', before, [event], removed);
+        return { ...emptyChange(null, 'hold'), added: [copyEvent(event)], removed: removed.map(copyEvent) };
+      }
+    }
     this._record('hold', before, [], []);
     return emptyChange(null, 'hold');
+  }
+
+  /** The last event of a voice at or before pos (within POS_EPSILON), or null. */
+  _lastEventAtOrBefore(voice, pos) {
+    const ev = this.project.events;
+    let lo = 0, hi = ev.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ev[mid].pos <= pos + POS_EPSILON / 2) lo = mid + 1; else hi = mid;
+    }
+    for (let i = lo - 1; i >= 0; i--) if (ev[i].voice === voice) return ev[i];
+    return null;
   }
 
   /**
@@ -470,6 +522,7 @@ export class PlacementLoop {
     this.lastUsed[hit.clipId] = syllableId;
     if (this.activeClip) this.lastUsed[this.activeClip] = syllableId;
     this._advance();
+    this._sounding = { voice: event.voice, pos: event.pos, until: this.cursor };
     const removed = replaced ? [replaced] : [];
     this._record('pick', before, [event], removed);
     return { added: [copyEvent(event)], removed: removed.map(copyEvent), audition: copyEvent(event), message: null, label: 'pick', wrapped };
@@ -495,6 +548,7 @@ export class PlacementLoop {
     for (const e of entry.removed) putEvent(this.project, e);
     entry.hooks?.undo?.();
     this._restore(entry.before, entry.keys);
+    this._sounding = entry.before.sounding ?? null;
     this._redo.push(entry);
     this._sync();
     return {
@@ -511,6 +565,7 @@ export class PlacementLoop {
     for (const e of entry.added) putEvent(this.project, e);
     entry.hooks?.redo?.();
     this._restore(entry.after, entry.keys);
+    this._sounding = entry.after.sounding ?? null;
     this._undo.push(entry);
     this._sync();
     return {
@@ -569,6 +624,13 @@ export class PlacementLoop {
     this.activeVoice = v;
     if (this.activeClip) this.clipVoices[this.activeClip] = v;
     this._sync();
+    // Spec-compliant, but say when two clips now share a home voice: Tab no
+    // longer separates them and one clip's placement replaces the other's.
+    const sharing = this.clipIds.filter((id) => id !== this.activeClip && this.clipVoices[id] === v);
+    if (sharing.length) {
+      const list = sharing.join(', ');
+      return emptyChange(`Voice ${v}, shared with clip ${list}: Tab no longer separates them, and a placement replaces the other clip's at the same position`, 'voice');
+    }
     return emptyChange(`Voice ${v}`, 'voice');
   }
 
@@ -672,11 +734,15 @@ export class PlacementLoop {
   remapPositions(label, mapPos, hooks = null) {
     let merged = 0;
     const change = this.applyEdit(label, (project, loop) => {
-      const moved = project.events.map((e) => ({ ...copyEvent(e), pos: canonicalPos(mapPos(e.pos)) }));
+      // remapEvent also scales a hold, so it keeps its musical end.
+      const moved = project.events.map((e) => remapEvent(e, mapPos));
       const r = normalizeEventList(moved);
       merged = r.merged;
       setArray(project.events, r.events);
       loop.cursor = canonicalPos(mapPos(loop.cursor));
+      // The Hold anchor is in the old beats: move it with everything else.
+      const a = loop._sounding;
+      if (a) loop._sounding = { voice: a.voice, pos: canonicalPos(mapPos(a.pos)), until: canonicalPos(mapPos(a.until)) };
     }, hooks);
     if (merged) change.message = `${merged} event${merged === 1 ? '' : 's'} merged onto a shared position`;
     return change;

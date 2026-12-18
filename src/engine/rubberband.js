@@ -22,8 +22,8 @@
 //   46 ms body at 3x came out 12,390 of 12,916 samples); 3,000+ was fine.
 //   And R3 fades out wherever its analysis windows run into the end of the
 //   input: a body that simply ends there goes quiet well before the end of
-//   its stretched length (a 37 ms body at 19x was audible for 550 of 725 ms,
-//   a 100 ms body at 8x ended at 80-85%). So the body is always followed by
+//   its stretched length (on an earlier cut of clip1's "of", a 37 ms body at
+//   19x was audible for 550 of 725 ms; a 100 ms body at 8x ended at 80-85%). So the body is always followed by
 //   a tail extension of continuing signal (fillTail: a pitch period of its
 //   end looped, or a mirror where it is unvoiced), at least TAIL_EXTEND long and
 //   long enough that the stretched segment reaches TAIL_GUARD. The whole
@@ -32,8 +32,8 @@
 //   (Zeros in place of the extension fix the length but not the fade; a
 //   second key frame at the end makes R3 fail to reach large ratios inside
 //   the segment.)
-// - Cost follows the engine's output, extension included (about 75 ms of
-//   render per second of output), so it is capped on that, not on the
+// - Cost follows the engine's output, extension included (41-65 ms of render
+//   per second of output in the trial's app jobs), so it is capped on that, not on the
 //   stretch ratio, and a held syllable fills its slot: the engine renders up
 //   to MAX_TAIL_OVERHEAD x the requested output (at least ENGINE_FLOOR_SECONDS,
 //   at most MAX_ENGINE_SECONDS), and at most MAX_SEGMENT_RATIO (R3's own
@@ -43,9 +43,10 @@
 //   length stays exact.
 // - rubberband_reset() clears the key-frame map, so every render sets ratio,
 //   scale, expected duration, max process size and map again. A reset R3
-//   stretcher renders bit-identically to a fresh one; a reset R2 stretcher
-//   does not (of 72 trial renders, 15 came out the wrong length and 22
-//   threw), so R2 stretchers are never reused.
+//   stretcher renders bit-identically to a fresh one (72/72 in the trial); a
+//   reset R2 stretcher does not (2026-12-18 trial: 17 of 72 renders matched a
+//   fresh instance, 23 came out the wrong length and 8 threw; the counts move
+//   between runs and cuts), so R2 stretchers are never reused.
 
 import { RubberBandInterface, RubberBandOption } from '../../vendor/rubberband-wasm/index.esm.js';
 
@@ -85,7 +86,16 @@ export const MAX_TAIL_OVERHEAD = 4;
  * scale) cannot pass 512, where its input hop would drop below one sample
  * ("Ratio yields ideal inhop < minimum, results may be suspect", seen at 450x
  * +2.5 st), and it refuses a max process size (1024 x ratio here) over
- * 524,288. So 500x unshifted, 250x at +12 st: a 37 ms body fills 18.5 s.
+ * 524,288. So 500x unshifted, 250x at +12 st: a 37 ms body fills at most
+ * 18.5 s. A longer request stops there, fades over CAP_FADE_MS and is silent
+ * to its exact length; lastRender.capped and lastRender.segOut report it (the
+ * renderer and UI must surface it: docs/engine-trial.md, "Stretch cap").
+ * The cap keeps each render under 512, but not the transition on a reused
+ * stretcher: after a capped +12 st render (time ratio ~352x, pitch scale 2),
+ * the next job's time ratio briefly meets the old pitch scale (~704x) and R3
+ * logs the inhop warning once. The output is still bit-identical to a fresh
+ * render (.smoke/fix/review-engine-doc/reuse-after-cap.mjs); setting the
+ * pitch scale before the time ratio on reuse would avoid the log line.
  */
 export const MAX_SEGMENT_RATIO = 500;
 /** Fade (ms) before the silence that fills a capped stretch. */
@@ -93,9 +103,11 @@ const CAP_FADE_MS = 5;
 
 /**
  * Engine settings per job quality. Both are R3 (EngineFiner): R2 (EngineFaster)
- * misplaces the anchor by up to 50 ms whenever it shifts pitch, which breaks
- * the anchor pin (docs/engine-trial.md, criterion 2), and R3 with a snapped
- * pitch scale already renders at 0.05-0.13 of real time. The pitch option has no
+ * misplaces the anchor whenever it shifts pitch (probe max 82.4 ms at -7 st and
+ * 39.3 ms at +7 st, against 1.7 ms unshifted, in the 2026-12-18 trial), which
+ * breaks the anchor pin (docs/engine-trial.md, criterion 2), and R3 with a
+ * snapped pitch scale already renders at a median 0.055-0.136 of real time in
+ * the Chrome worker (worst single render 0.31). The pitch option has no
  * effect in offline mode (bit-identical output), so it is not a knob here.
  */
 export const ENGINE_PRESETS = Object.freeze({

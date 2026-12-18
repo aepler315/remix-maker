@@ -103,6 +103,17 @@
 .mix-export-warn summary { cursor: pointer; }
 .mix-export-warn ul { margin: 4px 0 0; padding-left: 18px; max-height: 120px; overflow: auto; }
 .mix-export-result a.btn { text-decoration: none; }
+.mix-export-result { display: grid; gap: 6px; }
+.mix-export-status:empty { display: none; }
+.mix-export-list { display: grid; gap: 6px; }
+/* Older exports (every kind stays downloadable) are compact cards under the newest one: name + link, then a brief line that wraps instead of clipping. */
+.mix-export-done.compact { padding: 4px 10px; gap: 0; }
+.mix-export-done.compact .row { gap: 8px; flex-wrap: nowrap; min-width: 0; align-items: center; }
+.mix-export-done.compact b { white-space: nowrap; flex: none; }
+.mix-export-done.compact .mix-export-brief { display: block; overflow-wrap: anywhere; line-height: 1.25; }
+.mix-export-done.compact .mix-export-brief > span { white-space: nowrap; }
+.mix-export-done.compact .spacer { flex: 1 1 0; min-width: 0; }
+.mix-export-done.compact a.btn { flex: none; }
 
 @media (max-width: 1500px) {
   .mix-transport { gap: 8px; }

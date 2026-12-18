@@ -129,13 +129,15 @@ export class MelodyIndex {
 /**
  * The notes Melody mode should use for a project.
  * - Notes passed in (an aligned MIDI melody from analysis/midi.js) win.
- * - A project whose source is "midi" but has no notes loaded gets none, so
- *   every Melody placement falls back to Chord rather than silently using
- *   the rough detected notes the user did not choose.
- * - Otherwise ("detected" or unset) the song's detected melody.
+ * - With a project, only melody.source "detected" reads the song's detected
+ *   melody. Source null (the Mix screen's None, a new project's default) or
+ *   "midi" with no notes loaded gets none, so every Melody placement uses
+ *   the Chord target ('chord-fallback'), as the Mix and Setup screens say,
+ *   rather than silently using rough notes the user did not choose.
+ * - Without a project (a standalone pitchTarget call), the detected melody.
  */
-export function resolveMelodyNotes({ project, song, midiNotes = null }) {
+export function resolveMelodyNotes({ project = null, song, midiNotes = null } = {}) {
   if (Array.isArray(midiNotes)) return midiNotes;
-  if (project?.melody?.source === 'midi') return [];
+  if (project && project.melody?.source !== 'detected') return [];
   return detectedMelody(song);
 }

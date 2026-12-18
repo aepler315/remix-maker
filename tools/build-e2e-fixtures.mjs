@@ -31,10 +31,12 @@ const slices = prop.slices ?? (() => {
 })();
 // clip_c1_auto.json: the automatic head start. clip_c1.json: hand-checked
 // cuts (test/speech/fixtures.test.js HAND_CUTS), i.e. what the slice editor
-// produces once a user has confirmed the cuts.
+// produces once a user has confirmed the cuts. The cuts are the syllable
+// boundaries of the acoustic reference (.smoke/accept/m2-truth/truth.json),
+// from the start of "moth" to the end of "bitch".
 const auto = buildClip({ id: 'c1', audio: 'clip1.wav', sampleRate, transcript, slices, labels, mono });
 fs.writeFileSync(path.join(FX, 'clip_c1_auto.json'), `${JSON.stringify(auto, null, 1)}\n`);
-const HAND_CUTS = [0.30, 0.785, 1.17, 1.49, 1.69, 2.07, 2.16, 2.49, 3.28];
+const HAND_CUTS = [0.445, 0.803, 1.158, 1.49, 1.685, 2.085, 2.17, 2.495, 3.3];
 const hand = HAND_CUTS.slice(0, -1).map((start, i) => ({ start, end: HAND_CUTS[i + 1] }));
 const clip = buildClip({ id: 'c1', audio: 'clip1.wav', sampleRate, transcript, slices: hand, labels, mono });
 fs.writeFileSync(path.join(FX, 'clip_c1.json'), `${JSON.stringify(clip, null, 1)}\n`);

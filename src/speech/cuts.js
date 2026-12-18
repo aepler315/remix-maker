@@ -49,7 +49,17 @@ const MERGE_BELOW_DB = 5;
  *  envelope drops this far below that nucleus, but no further than the caps. */
 const EXTENT_DROP_DB = 30;
 const LEAD_CAP_S = 0.2;
+const EXTENT_MIN_SLACK_DB = 1;
 const TAIL_CAP_S = 0.5;
+/** A fricative before a stop closure ("sp", "st", "sk" at the start of a
+ *  clip): above FRIC_HZ, a run of at least FRIC_MIN_S standing FRIC_DB over
+ *  the level at the lead-in minimum and ending at most FRIC_GAP_S before it
+ *  keeps the lead-in from that run on (see speechExtent). */
+const FRIC_HZ = 3000;
+const FRIC_DB = 12;
+const FRIC_MIN_S = 0.03;
+const FRIC_GAP_S = 0.15;
+const FRIC_WIN_S = 0.01;
 /** Cut refinement: search the 1 ms envelope this far either side of the coarse dip. */
 const CUT_REFINE_S = 0.02;
 /** A cut with a silent run at least this long between it and the next
@@ -398,16 +408,65 @@ function firstRunEndingAfter(runs, t) {
  *  thresholding the whole clip, keeps a breath or a thump well before the
  *  first syllable out of its lead-in. */
 function speechExtent(mono, sampleRate, firstFrame, lastFrame, hop, duration) {
-  const { db: a } = activityEnvelope(mono, sampleRate);
+  const { db: a, fine } = activityEnvelope(mono, sampleRate);
   const n = a.length;
   const first = Math.min(n - 1, firstFrame), last = Math.min(n - 1, lastFrame);
   let i = first;
   const stopA = a[first] - EXTENT_DROP_DB, capA = Math.max(0, first - Math.round(LEAD_CAP_S / hop));
   while (i > capA && a[i - 1] > stopA) i--;
+  // The walk can stop on bleed or room tone that sits within EXTENT_DROP_DB
+  // of the first syllable (the example's ~250 Hz bleed, -31 to -17 dB re the
+  // clip's peak before "moth"), and then the lead-in is the cap. The voice
+  // starts where the sound last stands at its lowest before the first
+  // nucleus: the latest 1 ms frame within EXTENT_MIN_SLACK_DB of the minimum
+  // of the fine envelope between the walk's stop and the nucleus.
+  const f0k = Math.round(i * hop / fine.hop), f1k = Math.min(fine.db.length - 1, Math.round(first * hop / fine.hop));
+  let mn = Infinity;
+  for (let k = f0k; k <= f1k; k++) if (fine.db[k] < mn) mn = fine.db[k];
+  let kMin = -1;
+  for (let k = f1k; k >= f0k; k--) if (fine.db[k] <= mn + EXTENT_MIN_SLACK_DB) { kMin = k; break; }
+  // The minimum can also be a stop closure after a fricative ("st..."): the
+  // fricative is speech, and its hiss stands well over the closure's above
+  // 3 kHz, where low bleed has nothing. Such a run moves the start back to
+  // it (never past the walk's stop).
+  let startS = kMin > f0k ? kMin * fine.hop : i * hop;
+  if (kMin > f0k) startS = fricativeLeadIn(mono, sampleRate, i * hop, startS) ?? startS;
   let j = last;
   const stopB = a[last] - EXTENT_DROP_DB, capB = Math.min(n - 1, last + Math.round(TAIL_CAP_S / hop));
   while (j < capB && a[j + 1] > stopB) j++;
-  return { start: Math.max(0, i * hop), end: Math.min(duration, (j + 1) * hop) };
+  return { start: Math.max(0, startS), end: Math.min(duration, (j + 1) * hop) };
+}
+
+/** Start of the high-frequency run that a lead-in minimum at `to` follows
+ *  (FRIC_* above), or null. Filters only [from, to], so it costs a few ms. */
+function fricativeLeadIn(mono, sampleRate, from, to) {
+  const pad = Math.round(0.02 * sampleRate);
+  const a0 = Math.max(0, Math.round(from * sampleRate) - pad), b0 = Math.min(mono.length, Math.round(to * sampleRate) + pad);
+  if (b0 - a0 < 4 * pad) return null;
+  const w = 2 * Math.PI * FRIC_HZ / sampleRate, cw = Math.cos(w);
+  const sections = [0.5411961, 1.306563].map((Q) => {
+    const alpha = Math.sin(w) / (2 * Q), a = 1 + alpha;
+    return { b0: (1 + cw) / 2 / a, b1: -(1 + cw) / a, b2: (1 + cw) / 2 / a, a1: -2 * cw / a, a2: (1 - alpha) / a };
+  });
+  const hf = filtfilt(mono.subarray(a0, b0), sections, pad);
+  const cum = new Float64Array(hf.length + 1);
+  for (let i = 0; i < hf.length; i++) cum[i + 1] = cum[i] + hf[i] * hf[i];
+  const half = Math.round(FRIC_WIN_S * sampleRate / 2);
+  const dbAt = (t) => {
+    const c = Math.round(t * sampleRate) - a0;
+    const a = Math.max(0, c - half), b = Math.min(hf.length, c + half);
+    return 10 * Math.log10((cum[b] - cum[a]) / Math.max(1, b - a) + 1e-20);
+  };
+  const ref = dbAt(to) + FRIC_DB;
+  const minRun = Math.round(FRIC_MIN_S / FINE_HOP_S);
+  // Walk back from the minimum: skip the closure (at most FRIC_GAP_S), then
+  // the run of hiss, if any.
+  let t = to, gapEnd = to - FRIC_GAP_S;
+  while (t > from && t > gapEnd && dbAt(t) < ref) t -= FINE_HOP_S;
+  if (t <= from || t <= gapEnd) return null;
+  let n = 0;
+  while (t > from && dbAt(t) >= ref) { t -= FINE_HOP_S; n++; }
+  return n >= minRun ? Math.max(from, t) : null;
 }
 
 /**

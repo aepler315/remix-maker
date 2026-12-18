@@ -14,6 +14,28 @@ const MODES = [
   ['exact', 'Copy exactly', 'Same positions and the same syllables'],
 ];
 
+/**
+ * The bar's preselection and its note. Copy exactly is preselected only when
+ * the suggested source (an earlier section with a matching label) is itself a
+ * candidate, i.e. holds events; the note says what is actually selected.
+ * @param {{ mode: string, from?: number }} suggestion core suggestSource()
+ * @param {Array<{ index: number }>} candidates
+ * @param {Array<{ label?: string }>} sections
+ * @param {boolean} empty the target section holds nothing yet
+ * @returns {{ mode: 'exact'|'blank', from: number|null, note: string }}
+ */
+export function initialChoice(suggestion, candidates, sections, empty) {
+  const exact = suggestion?.mode === 'exact' && candidates.some((c) => c.index === suggestion.from);
+  const from = exact ? suggestion.from : candidates[0]?.index ?? null;
+  const fallback = empty ? 'Placing here without choosing starts it blank.' : 'Copying replaces what this section holds in the copied voices.';
+  let note = fallback;
+  if (exact) note = `Its label matches ${sections[suggestion.from]?.label}: Copy exactly is preselected.`;
+  else if (suggestion?.mode === 'exact' && sections[suggestion.from]) {
+    note = `Its label matches ${sections[suggestion.from].label}, which is empty: ${empty ? 'Blank is preselected.' : fallback}`;
+  }
+  return { mode: exact ? 'exact' : 'blank', from, note };
+}
+
 export class PropagationBar {
   /**
    * @param {{ onApply: (choice: { toIndex: number, mode: string, from: number, activeOnly: boolean }) => void,
@@ -51,24 +73,23 @@ export class PropagationBar {
 
   /**
    * @param {{ toIndex: number, sections: object[], candidates: Array<{ index: number, count: number }>,
-   *   suggestion: { mode: string, from?: number }, activeVoice: number, empty: boolean }} o
+   *   suggestion: { mode: string, from?: number }, activeVoice: number, empty: boolean,
+   *   side?: 'left'|'right' }} o side: which half of the timeline the bar covers (the one the user is not working in)
    */
-  show({ toIndex, sections, candidates, suggestion, activeVoice, empty }) {
+  show({ toIndex, sections, candidates, suggestion, activeVoice, empty, side = 'right' }) {
     this.toIndex = toIndex;
     const sec = sections[toIndex];
     fill(this.title, h('span.muted', null, empty ? 'New section' : 'Copy into'), h('strong', null, ` ${sec?.label ?? toIndex} `),
       h('span.muted.small.num', null, `beats ${sec?.start_beat}–${sec?.end_beat}`));
     fill(this.from, candidates.map((c) => h('option', { value: String(c.index) },
       `${sections[c.index]?.label ?? c.index} (beats ${sections[c.index]?.start_beat}–${sections[c.index]?.end_beat}, ${c.count} event${c.count === 1 ? '' : 's'})`)));
-    const fromDefault = suggestion.mode === 'exact' && candidates.some((c) => c.index === suggestion.from)
-      ? suggestion.from : candidates[0]?.index;
-    if (fromDefault != null) this.from.value = String(fromDefault);
+    const c = initialChoice(suggestion, candidates, sections, empty);
+    if (c.from != null) this.from.value = String(c.from);
     this.activeOnly.checked = false;
     this.activeLabel.textContent = ` active voice only (voice ${activeVoice})`;
-    this.note.textContent = suggestion.mode === 'exact'
-      ? `Its label matches ${sections[suggestion.from]?.label}: Copy exactly is preselected.`
-      : empty ? 'Placing here without choosing starts it blank.' : 'Copying replaces what this section holds in the copied voices.';
-    this.setMode(suggestion.mode === 'exact' && fromDefault === suggestion.from ? 'exact' : 'blank');
+    this.note.textContent = c.note;
+    this.setMode(c.mode);
+    this.el.classList.toggle('left', side === 'left');
     this.el.hidden = false;
   }
 

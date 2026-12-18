@@ -105,6 +105,8 @@ export function buildClip({
 
   let nextLabel = 0;
   const syllables = [];
+  // measureSlice's octave_up per syllable, for the octave guard (not serialized).
+  const clearUp = [];
   const bounds = [];
   for (const i of order) {
     const src = slices[i];
@@ -147,6 +149,7 @@ export function buildClip({
       syl.anchor = m.anchor;
       syl.f0_hz = m.f0_hz;
       syl.f0_confident = m.f0_confident;
+      clearUp[syllables.length] = m.octave_up;
       syl.voiced = m.voiced;
       syl.loudness_db = Number.isFinite(m.loudness_db) ? m.loudness_db : null;
       const f = sliceFades(mono, sampleRate, b);
@@ -180,7 +183,7 @@ export function buildClip({
   if (mono) {
     const wordBounds = bounds.filter((_, k) => syllables[k].kind === 'word');
     medianHz = clipMedianHz(mono, sampleRate, wordBounds.length ? wordBounds : bounds);
-    octaveGuard(syllables, medianHz);
+    octaveGuard(syllables, medianHz, clearUp);
     const phraseOf = splitPhrases(bounds, mono, sampleRate);
     syllables.forEach((s, k) => { s.phrase = phraseOf[k]; });
   } else {

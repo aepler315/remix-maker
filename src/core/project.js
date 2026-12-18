@@ -4,6 +4,21 @@
 // and rest, kept sorted by position then voice, with (voice, pos) unique.
 // Everything else (undo history, fitted-clip caches, waveform peaks) is
 // derived and can be rebuilt from song.json, the clip files and this.
+//
+// Event shapes:
+//   { type: 'place', voice, pos, syllable, override?, hold? }
+//   { type: 'rest',  voice, pos, hard }
+// `hold` (optional, beats > 0) records explicit H presses after a placement
+// (owner decision "Hold wins", 2026-12-18): the syllable keeps sounding
+// until pos + hold even when no later event in its voice follows within the
+// section (Stretch stretches its body to there, Overlap sustains at least to
+// there). It is relative to the event's own pos, so a drag or a propagated
+// copy keeps it; a grid remap scales it (remapEvent). An older reader that
+// does not know the field just plays natural length, as before.
+//
+// mix levels (song_gain_db, vocal_gain_db, duck_db) are finite numbers.
+// parseProject coerces a hand-edited null or string level to the default and
+// reports it through its `warnings` option.
 
 import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 
@@ -59,8 +74,42 @@ export function normalizeEvent(e) {
     if (e.syllable == null || e.syllable === '') return null;
     out.syllable = String(e.syllable);
     if (e.override && typeof e.override === 'object' && Object.keys(e.override).length) out.override = { ...e.override };
+    const hold = holdBeats(e.hold);
+    if (hold > 0) out.hold = hold;
   } else {
     out.hard = !!e.hard;
+  }
+  return out;
+}
+
+/**
+ * A valid hold length in beats (finite, > POS_EPSILON, a number or numeric
+ * string), canonicalized like a position; 0 for anything else. An invalid
+ * hold drops only the field, never the event.
+ */
+export function holdBeats(v) {
+  const x = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  if (!Number.isFinite(x) || !(x > POS_EPSILON)) return 0;
+  return canonicalPos(x);
+}
+
+/** Beat where an event's explicit hold ends (pos + hold), or null without one. */
+export function holdEnd(e) {
+  const h = holdBeats(e?.hold);
+  return h > 0 ? canonicalPos(+e.pos + h) : null;
+}
+
+/**
+ * An event moved through a grid-edit position map (gridEdit mapPos): pos
+ * maps, and a hold keeps its musical end, map(pos + hold) − map(pos). A copy.
+ */
+export function remapEvent(e, mapPos) {
+  const out = { ...e, pos: canonicalPos(mapPos(e.pos)) };
+  if (e.override) out.override = { ...e.override };
+  const end = holdEnd(e);
+  if (end !== null) {
+    const h = holdBeats(canonicalPos(mapPos(end)) - out.pos);
+    if (h > 0) out.hold = h; else delete out.hold;
   }
   return out;
 }
@@ -175,6 +224,7 @@ export function validateProject(json) {
     if (!Number.isFinite(e.pos)) errors.push(`event ${i}: pos is not a number`);
     if (!(Number.isInteger(e.voice) && e.voice >= 1)) errors.push(`event ${i}: voice must be an integer >= 1`);
     if (e.type === 'place' && !e.syllable) errors.push(`event ${i}: place without syllable`);
+    if (e.hold !== undefined && (e.type !== 'place' || !(holdBeats(e.hold) > 0))) warnings.push(`event ${i}: hold ${JSON.stringify(e.hold)} ignored (a positive number of beats on a place event)`);
     const o = e.override || {};
     if (o.pitch_mode && !PITCH_MODES.includes(o.pitch_mode)) errors.push(`event ${i}: unknown pitch_mode ${o.pitch_mode}`);
     if (o.length_mode && !LENGTH_MODES.includes(o.length_mode)) errors.push(`event ${i}: unknown length_mode ${o.length_mode}`);
@@ -190,15 +240,46 @@ export function validateProject(json) {
     const a = events[i - 1], b = events[i];
     if (a && b && compareEvents(a, b) > 0) { warnings.push('events are not sorted'); break; }
   }
+  if (json.mix !== undefined && (json.mix === null || typeof json.mix !== 'object')) warnings.push('mix is not an object');
+  else if (json.mix) for (const k of MIX_LEVELS) if (k in json.mix && !isLevel(json.mix[k])) warnings.push(`mix.${k} ${JSON.stringify(json.mix[k])} is not a number of dB`);
   return { ok: errors.length === 0, errors, warnings };
+}
+
+/** The mix levels in dB; each must be a finite number. */
+export const MIX_LEVELS = Object.freeze(['song_gain_db', 'vocal_gain_db', 'duck_db']);
+const isLevel = (v) => typeof v === 'number' && Number.isFinite(v);
+
+/**
+ * The mix block merged over the defaults, every level a finite number: a
+ * null, string, boolean or non-finite level falls back to its default
+ * (spec: project files are safe to hand-edit, so the screen, the preview and
+ * the export must all read one value). Each fallback adds a warning.
+ */
+export function normalizeMix(mix, warnings = null) {
+  const def = createProject().mix;
+  const raw = mix && typeof mix === 'object' && !Array.isArray(mix) ? mix : {};
+  if (mix != null && raw !== mix) warnings?.push('mix is not an object: default mix used');
+  const out = { ...def, ...raw };
+  for (const k of MIX_LEVELS) {
+    if (isLevel(out[k])) continue;
+    warnings?.push(`mix.${k} ${JSON.stringify(out[k] ?? null)} is not a number of dB: using the default ${def[k]} dB`);
+    out[k] = def[k];
+  }
+  return out;
 }
 
 export function serializeProject(project) {
   return `${JSON.stringify({ ...project, events: normalizeEvents(project.events) }, null, 2)}\n`;
 }
 
-/** Parse project.json text, filling any missing optional field. */
-export function parseProject(text) {
+/**
+ * Parse project.json text (or an already parsed object), filling any missing
+ * optional field. Idempotent: parsing a parsed project changes nothing.
+ * @param {string|object} text
+ * @param {{ warnings?: string[] }} [opts] repairs a hand-edited file needed
+ *   (a mix level that was not a number) are pushed onto `warnings`
+ */
+export function parseProject(text, { warnings = null } = {}) {
   const raw = typeof text === 'string' ? JSON.parse(text) : text;
   const base = createProject({ songFile: raw.song || 'song.json', clipFiles: raw.clips || [] });
   return {
@@ -206,7 +287,7 @@ export function parseProject(text) {
     ...raw,
     defaults: { ...base.defaults, ...(raw.defaults || {}) },
     melody: { ...base.melody, ...(raw.melody || {}) },
-    mix: { ...base.mix, ...(raw.mix || {}) },
+    mix: normalizeMix(raw.mix, warnings),
     session: { ...base.session, ...(raw.session || {}) },
     events: normalizeEvents(Array.isArray(raw.events) ? raw.events : []),
   };

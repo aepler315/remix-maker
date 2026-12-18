@@ -5,9 +5,10 @@ import { AppState } from '../../src/ui/state.js';
 import { createProject } from '../../src/core/project.js';
 import { buildRenderPlan, renderLengths } from '../../src/core/renderPlan.js';
 import { BeatGrid } from '../../src/core/grid.js';
-import { fitJobKey } from '../../src/engine/rubberband.js';
+import fs from 'node:fs';
+import { fitJobKey, loadRubberBand, renderFit } from '../../src/engine/rubberband.js';
 import {
-  Renderer, fitJobFor, shapeFor, shapeEntry, expectedLength, predictNext, sourceKeyOf, truncateSampleOf, rawSliceOf, RawCache,
+  Renderer, fitCapOf, fitJobFor, shapeFor, shapeEntry, expectedLength, predictNext, sourceKeyOf, truncateSampleOf, rawSliceOf, RawCache,
 } from '../../src/audio/renderer.js';
 
 const SR = 44100;
@@ -301,5 +302,61 @@ test('Renderer.ensure resolves with buffers; loading another project clears the 
   assert.equal(fit.cache.size, 0, 'same ids and slice times may be different audio in another project');
   await tick();
   assert.equal(r.plan.length, 0);
+  r.dispose();
+});
+
+const WASM = new URL('../../vendor/rubberband-wasm/rubberband.wasm', import.meta.url);
+
+test('fitCapOf predicts renderFit lastRender.capped (ratio cap, pitch-scaled cap, identity, ordinary stretch)', { skip: !fs.existsSync(WASM) && 'wasm missing' }, async () => {
+  const rb = await loadRubberBand(new Uint8Array(fs.readFileSync(WASM)));
+  const src = Float32Array.from({ length: 2400 }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 180 * i) / SR));
+  const job = (n, leadIn, bodyOut, semitones = 0) => ({ samples: src.slice(0, n), sampleRate: SR, leadIn, bodyOut, semitones, formantPreserve: true, quality: 'preview', sourceKey: `t${n}` });
+  const cases = [
+    ['identity', job(2000, 0, 2000), false],
+    ['3x stretch', job(2000, 300, 1700 * 3), false],
+    ['600x a 200-sample body', job(300, 100, 200 * 600), true],
+    ['400x at +12 st (limit 250x)', job(250, 100, 150 * 400, 12), true],
+    ['40x at +12 st', job(250, 100, 150 * 40, 12), false],
+    ['200x at +12 st: past the output budget (the tail extension counts)', job(250, 100, 150 * 200, 12), true],
+    ['shift only', job(1500, 200, 1300, -5), false],
+  ];
+  for (const [label, j, want] of cases) {
+    const pred = fitCapOf(j);
+    const out = renderFit(rb, j);
+    assert.equal(out.length, j.leadIn + j.bodyOut, label);
+    const actual = rb.lastRender ? rb.lastRender.capped : false;
+    assert.equal(pred.capped, actual, `${label}: predicted ${pred.capped}, engine ${actual}`);
+    assert.equal(pred.capped, want, label);
+    if (rb.lastRender) assert.equal(pred.segOut, rb.lastRender.segOut, `${label}: segOut`);
+    if (pred.capped) {
+      // Past the audible part the render is silence.
+      let tail = 0;
+      for (let i = pred.audibleSamples; i < out.length; i++) tail = Math.max(tail, Math.abs(out[i]));
+      assert.equal(tail, 0, `${label}: silent after ${pred.audibleSamples}`);
+    }
+  }
+  assert.equal(fitCapOf(null), null);
+});
+
+test('Renderer.cappedFor / cappedEntries: ordinary entries are not capped; a slot past the engine cap is', async () => {
+  const state = openState();
+  const fit = new FakeFit();
+  const r = new Renderer(state, fit, { createBuffer: fakeBuffer });
+  state.act('placeNext');
+  state.act('placeNext');
+  await tick();
+  const plan = state.plan;
+  for (const e of plan) {
+    const c = r.cappedFor(e);
+    assert.ok(c && c.capped === false, `${e.key}: ${JSON.stringify(c)}`);
+    assert.ok(Math.abs(c.audibleSec - c.wantSec) < 1e-9);
+  }
+  assert.deepEqual(r.cappedEntries(), []);
+  // The same syllable held for a minute: past MAX_ENGINE_SECONDS of output.
+  const long = { ...plan[0], renderBody: 70, bodyOut: 70 };
+  const c = r.cappedFor(long);
+  assert.equal(c.capped, true);
+  assert.ok(c.audibleSec < c.wantSec && c.audibleSec > 0, JSON.stringify(c));
+  assert.equal(r.cappedFor({ ...plan[0], missing: true, sliceStart: null }), null);
   r.dispose();
 });

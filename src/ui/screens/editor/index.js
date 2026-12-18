@@ -20,6 +20,14 @@
 // section while some earlier section holds events (the view advancing there
 // is the usual way): a bar over the timeline, never a modal, so placing into
 // the section simply means Blank. "Copy section…" opens it for any section.
+// A jump (PageDown / PageUp, a section chip) offers it only once the cursor
+// stays in the section for OFFER_DWELL_MS, so paging past sections pops
+// nothing. Dismissing (×, Esc) holds only while the cursor stays in that
+// section: coming back to it, still empty, offers it again.
+//
+// Fitting status: every placement block shows whether its fitted render is
+// ready (renderer.bufferFor) or it still plays the instant detuned preview,
+// and a chip in the top bar counts them.
 //
 // Keys go through state.act (loop actions, each auditioned through the
 // optional transport) and state.edit (block drags, nudges, deletes, swaps,
@@ -43,6 +51,8 @@ import { Tray } from './tray.js';
 import { Inspector } from './inspector.js';
 import { PropagationBar } from './propagation.js';
 import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE } from './selection.js';
+import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus } from './rules.js';
+import { clipIdOf } from '../../../core/project.js';
 
 loadCss(new URL('./editor.css', import.meta.url));
 
@@ -50,6 +60,10 @@ const ZOOM_MS = 180;
 const SECTION_MS = 220;
 const DEFAULT_SUB = 4;
 const LATENCY_LOG = 512;
+/** A jump into an empty section offers propagation after the cursor stays there this long. */
+const OFFER_DWELL_MS = 900;
+/** Fitting status recount, at most this often. */
+const FIT_COUNT_MS = 120;
 /** Loop actions that start a new placement gesture: the selection is dropped. */
 const PLACING = new Set(['placeNext', 'repeat', 'rest', 'fullStop', 'hold', 'pick', 'skip']);
 
@@ -85,6 +99,7 @@ export default function create(state, app) {
     overlay: false,
     lastSec: -1,
     dismissed: new Set(),
+    resumeOffer: -1,    // a dwell offer cut short by unmount, re-armed on mount
     lanesSig: '',
     laneMap: new Map(),
     colors: null,
@@ -94,6 +109,17 @@ export default function create(state, app) {
     status: '',
     hoverKey: null,
     ensureSig: '',
+    zoomFromVi: null,   // the section pair beat zoom was entered from (Esc returns there)
+    offerTimer: 0,
+    offerPending: -1,
+    offsetAt: null,     // cursor when the offset field last wrote a message
+    fitted: new WeakSet(),   // plan entries whose fitted render is ready
+    fittedKeys: new Set(),   // their keys, for the frame between a plan change and the recount
+    fitPlan: null,
+    fitCounts: { fitted: 0, total: 0, visFitted: 0, visTotal: 0 },
+    fitTimer: 0,
+    fitAt: 0,
+    warmed: false,
   };
   const perf = { keyAt: 0, keyCode: '', handlerMs: [], latency: new Float32Array(LATENCY_LOG), nLat: 0, keys: 0, frames: 0 };
 
@@ -116,6 +142,7 @@ export default function create(state, app) {
   const copyBtn = btn('.small.ed-copy', 'Copy section…', 'Copy another section into the cursor’s section (Blank / Copy rhythm / Copy exactly)', () => openPropagation(cursorSection(), { manual: true }));
   const melodyBtn = btn('.small.ed-melody', 'Melody', 'Show the melody notes over the waveform (read-only)', () => setOverlay(!ui.overlay));
   const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Enter')], 'Play / stop the two visible sections (Enter)', () => playVisible());
+  const fitChip = h('span.ed-fit.num', { 'aria-live': 'polite' });
   const ctxBtn = btn('.small.ed-ctx', ['From bar before ', kbd('P')], 'Play from one bar before the cursor (P)', () => playContext());
 
   const topBar = h('header.ed-bar', null,
@@ -124,7 +151,7 @@ export default function create(state, app) {
     h('div.ed-clip-pick', null, h('span.k', null, 'Clip'), clipsBox, h('span.key', { title: 'Tab / Shift+Tab' }, 'Tab')),
     h('label.ed-voice', null, h('span.k', null, 'Voice'), voiceInput),
     h('span.spacer'),
-    copyBtn, melodyBtn, ctxBtn, playBtn);
+    fitChip, copyBtn, melodyBtn, ctxBtn, playBtn);
 
   // The strip under the bar: hints, or the beat-zoom controls.
   const subText = h('span.zoom-sub.num');
@@ -210,6 +237,9 @@ export default function create(state, app) {
   };
   const snapUnit = () => (ui.mode === 'beat' ? 1 / ui.sub : snapUnitFor(loop()?.step || 1, !!loop()?.triplet));
   const sampleRate = () => state.songBuffer?.sampleRate || state.song?.sample_rate || 44100;
+  const songDuration = () => state.song?.duration_s || state.songBuffer?.duration || 0;
+  /** The last position the cursor may take: the song's end. */
+  const endPos = () => songEndPos(state.grid, songDuration());
 
   function readColors() {
     const cs = getComputedStyle(el.isConnected ? el : document.documentElement);
@@ -288,7 +318,9 @@ export default function create(state, app) {
       plan, events: state.project.events, grid: state.grid, lanes: ui.laneMap,
       colorOf, labelOf, colors: ui.colors,
       selected: ui.sel, dimKey: ui.drag?.moved && ui.drag.kind === 'place' ? ui.drag.key : null,
+      isFitted: state.services.renderer ? isFitted : null,
     });
+    if (plan !== ui.fitPlan) scheduleFitCount();
     // Keep the visible entries fitted; after the frame, so it never delays a paint.
     const sig = `${blocks.visible.length}:${blocks.visible[0]?.key}:${blocks.visible[blocks.visible.length - 1]?.key}`;
     if (plan !== ui.ensurePlan || sig !== ui.ensureSig) {
@@ -300,6 +332,62 @@ export default function create(state, app) {
         if (r && list.length) { try { r.ensure(list, 'now')?.catch?.(() => {}); } catch (e) { console.warn('renderer.ensure failed:', e); } }
       }, 0);
     }
+  }
+
+  // ---- fitting status ------------------------------------------------------------
+
+  function isFitted(e) {
+    if (ui.fitted.has(e)) return true;
+    // Between a plan change and the recount, an entry keeps its last status.
+    return ui.fitPlan !== state.plan && ui.fittedKeys.has(e.key);
+  }
+
+  /** Recount fitted entries off the frame (bufferFor can shape a cached render). */
+  function scheduleFitCount() {
+    if (ui.fitTimer) return;
+    const wait = Math.max(0, FIT_COUNT_MS - (performance.now() - ui.fitAt));
+    ui.fitTimer = setTimeout(() => { ui.fitTimer = 0; countFitted(); }, wait);
+  }
+
+  function countFitted() {
+    ui.fitAt = performance.now();
+    const r = state.services.renderer;
+    if (!r || !state.isOpen) return;
+    const plan = state.plan || [];
+    const fitted = new WeakSet(), keys = new Set();
+    let n = 0, total = 0;
+    for (const e of plan) {
+      if (e.missing) continue;
+      // An entry the renderer cannot render (no clip audio) is not counted.
+      try { if (r.infoFor && !r.infoFor(e)) continue; } catch { continue; }
+      let b = null;
+      try { b = r.bufferFor(e); } catch { b = null; }
+      total++;
+      if (b) { n++; fitted.add(e); keys.add(e.key); }
+    }
+    let vf = 0, vt = 0;
+    for (const e of blocks.visible) { if (e.missing) continue; vt++; if (fitted.has(e)) vf++; }
+    const changed = ui.fitPlan !== plan || ui.fitCounts.fitted !== n || ui.fitCounts.total !== total;
+    ui.fitted = fitted;
+    ui.fittedKeys = keys;
+    ui.fitPlan = plan;
+    ui.fitCounts = { fitted: n, total, visFitted: vf, visTotal: vt };
+    const st = fitStatus({ fitted: n, total }, { fitted: vf, total: vt });
+    if (fitChip.textContent !== st.text) fitChip.textContent = st.text;
+    fitChip.dataset.state = st.state;
+    fitChip.title = st.title;
+    if (changed) view?.invalidateStatic();
+  }
+
+  // ---- AudioContext warm-up -----------------------------------------------------
+
+  /** Build and resume the preview's AudioContext ahead of the first key (a user gesture or sticky activation). */
+  function warmAudio() {
+    if (ui.warmed) return;
+    const p = state.services.preview;
+    if (!p) return;
+    ui.warmed = true;
+    try { if (p.resume) p.resume(); else p.ctx?.resume?.().catch?.(() => {}); } catch (e) { console.warn('audio warm-up failed:', e); ui.warmed = false; }
   }
 
   function drawDynamic(ctx, v) {
@@ -314,13 +402,25 @@ export default function create(state, app) {
         ctx.font = `600 11px ${ui.colors.font}`;
         ctx.textBaseline = 'middle';
         const text = `▸ ${syl.label}`;
-        const w = ctx.measureText(text).width + 10;
+        let w = ctx.measureText(text).width + 10;
         const tx = Math.min(v.width - w - 2, x + 5);
-        const y = lane.y + lane.h / 2;
-        ctx.fillStyle = 'rgba(15, 17, 22, 0.78)';
-        ctx.fillRect(tx, y - 8, w, 16);
-        ctx.fillStyle = ui.colors.cursor;
-        ctx.fillText(text, tx + 5, y + 0.5);
+        // Over a placed block the tag shrinks to the lane's top edge, so the
+        // block's label (centred) stays readable.
+        const covered = blocks.placeOverlaps(L.activeVoice, tx, tx + w);
+        if (covered && lane.h >= 28) {
+          ctx.font = `600 9px ${ui.colors.font}`;
+          w = ctx.measureText(text).width + 8;
+          ctx.fillStyle = 'rgba(15, 17, 22, 0.78)';
+          ctx.fillRect(tx, lane.y + 1, w, 11);
+          ctx.fillStyle = ui.colors.cursor;
+          ctx.fillText(text, tx + 4, lane.y + 7);
+        } else {
+          const y = lane.y + lane.h / 2;
+          ctx.fillStyle = 'rgba(15, 17, 22, 0.78)';
+          ctx.fillRect(tx, y - 8, w, 16);
+          ctx.fillStyle = ui.colors.cursor;
+          ctx.fillText(text, tx + 5, y + 0.5);
+        }
       }
     }
     const g = ui.drag;
@@ -370,7 +470,10 @@ export default function create(state, app) {
   function showPair(animate = true) {
     if (!view || !sections().length) return;
     ui.vi = clamp(ui.vi, 0, maxVi());
-    view.showSections(ui.vi, 2, { animate: animate ? SECTION_MS : 0 });
+    // A cursor past the last beat line (the song's tail) stays in view.
+    const L = loop();
+    const include = L && state.grid && ui.vi >= maxVi() ? state.grid.timeAt(L.cursor) : null;
+    view.showSections(ui.vi, 2, { animate: animate ? SECTION_MS : 0, include });
     // The renderer fits the visible section first.
     if (state.setViewSection) state.setViewSection(ui.vi); else state.view.section = ui.vi;
     touch('readout', 'buttons');
@@ -386,18 +489,25 @@ export default function create(state, app) {
     if (!view || !state.grid) return;
     ui.zoomK = Math.round(k);
     ui.sub = ui.sub || DEFAULT_SUB;
+    if (ui.mode === 'sections') ui.zoomFromVi = ui.vi;
+    else if (ui.mode === 'song') ui.zoomFromVi = null;
     setMode('beat');
     view.setBeatRange(ui.zoomK - 1, ui.zoomK + 1, { animate: animate ? ZOOM_MS : 0 });
     offsetInput.value = '';
-    offsetErr.textContent = '';
+    clearOffsetMessage();
     if (moveCursor) doAct('setCursor', ui.zoomK);
     touch('strip');
   }
 
+  /** Esc: back to the section pair the zoom came from, when it still holds the cursor. */
   function leaveBeatZoom() {
     if (ui.mode !== 'beat') return false;
     setMode('sections');
-    followCursor(true);
+    const k = cursorSection();
+    const from = ui.zoomFromVi;
+    ui.zoomFromVi = null;
+    if (Number.isInteger(from) && k >= from && k <= from + 1) ui.vi = clamp(from, 0, maxVi());
+    else followCursor(true);
     showPair();
     return true;
   }
@@ -461,6 +571,9 @@ export default function create(state, app) {
   function doAct(name, ...args) {
     if (!state.loop) return null;
     if (PLACING.has(name)) select(null, { quiet: true });
+    // The editor's own cursor moves (clicks, Alt+drag, arrows, the offset
+    // field) stay inside the song: never before beat 0 nor past its end.
+    if (name === 'setCursor' && Number.isFinite(args[0])) args[0] = clampCursor(args[0], endPos());
     let change;
     try {
       change = state.act(name, ...args);
@@ -490,10 +603,17 @@ export default function create(state, app) {
       text = `Placed ${labelOf(added.syllable)} at ${formatPosition(added.pos)} on voice ${added.voice}`;
       if (change.removed?.length) text += ' (replaced)';
       if (change.wrapped) text += ' · pointer wrapped to the first syllable';
+      if (pastSongEnd(added.pos)) text += ' · past the end of the song: it will not be heard';
     } else if (name === 'rest' && added) text = `${added.hard ? 'Hard rest' : 'Rest'} at ${formatPosition(added.pos)} on voice ${added.voice}`;
     else if (name === 'hold') text = 'Hold';
     else if (name === 'skip') text = `Skipped to ${loop()?.pointerSyllable()?.label ?? '—'}${change.wrapped ? ' (wrapped)' : ''}`;
     if (text) setStatus(text);
+  }
+
+  /** True when a placement at `pos` lands after the song's audio ends. */
+  function pastSongEnd(pos) {
+    const dur = songDuration();
+    return !!(state.grid && dur > 0 && state.grid.timeAt(pos) >= dur - 1e-6);
   }
 
   function setStatus(text) {
@@ -512,9 +632,15 @@ export default function create(state, app) {
     if (k !== ui.lastSec) {
       const forward = k > ui.lastSec;
       ui.lastSec = k;
+      cancelPendingOffer();
+      // A dismissal holds only while the cursor stays in its section.
+      for (const i of ui.dismissed) if (i !== k) ui.dismissed.delete(i);
       if (prop.visible && prop.toIndex !== k) prop.hide();
-      if (forward && k >= 1) maybeOfferPropagation(k);
+      if (explicit) deferOffer(k);
+      else if (forward && k >= 1) maybeOfferPropagation(k);
     }
+    // An offset-field message is about the move it made: any other move clears it.
+    if (ui.offsetAt != null && Math.abs(L.cursor - ui.offsetAt) > 1e-9) clearOffsetMessage();
     touch('readout', 'tray', 'inspector', 'lanes', 'strip', 'buttons');
   }
 
@@ -653,6 +779,24 @@ export default function create(state, app) {
     return earlier.concat(later);
   }
 
+  /** A jump: offer only if the cursor is still in section k after OFFER_DWELL_MS. */
+  function deferOffer(k) {
+    cancelPendingOffer();
+    if (k < 1) return;
+    ui.offerPending = k;
+    ui.offerTimer = setTimeout(() => {
+      ui.offerTimer = 0;
+      ui.offerPending = -1;
+      if (!live || !state.isOpen || !state.loop || cursorSection() !== k || ui.mode === 'song') return;
+      maybeOfferPropagation(k);
+    }, OFFER_DWELL_MS);
+  }
+  function cancelPendingOffer() {
+    if (ui.offerTimer) clearTimeout(ui.offerTimer);
+    ui.offerTimer = 0;
+    ui.offerPending = -1;
+  }
+
   function maybeOfferPropagation(k) {
     if (ui.dismissed.has(k) || !state.project) return;
     const s = sections()[k];
@@ -668,7 +812,9 @@ export default function create(state, app) {
     if (!candidates.length) { toast('No other section holds anything to copy yet', 'info'); return; }
     const empty = eventsInSection(state.project, s[k]).length === 0;
     const sug = suggestSource(s, k, { project: state.project });
-    prop.show({ toIndex: k, sections: s, candidates, suggestion: sug, activeVoice: state.loop.activeVoice, empty });
+    // The bar covers the half of the view the user is not working in.
+    const side = ui.mode === 'sections' && k === ui.vi + 1 ? 'left' : 'right';
+    prop.show({ toIndex: k, sections: s, candidates, suggestion: sug, activeVoice: state.loop.activeVoice, empty, side });
     prop.manual = manual;
   }
 
@@ -694,7 +840,12 @@ export default function create(state, app) {
     const label = mode === 'exact' ? 'copy exactly' : 'copy rhythm';
     state.edit(label, (project, lp) => {
       applyPropagation(project, state.song, { toIndex, voices, events: r.events });
-      if (mode === 'rhythm') for (const [id, i] of Object.entries(r.pointers)) lp.setPointer(id, i);
+      if (mode === 'rhythm') {
+        for (const [id, i] of Object.entries(r.pointers)) lp.setPointer(id, i);
+        // R repeats the last syllable the copy placed, as if it had been typed.
+        const last = lastPlacedByClip(r.events, clipIdOf);
+        for (const [id, sid] of Object.entries(last)) if (id in lp.lastUsed) lp.lastUsed[id] = sid;
+      }
     });
     for (const w of r.warnings) toast(w, 'warn', 5000);
     dismissPropagation(toIndex);
@@ -711,19 +862,34 @@ export default function create(state, app) {
     return g ? g.periodAt(negative ? k - 1 : k) * 1000 : NaN;
   }
 
+  function clearOffsetMessage() {
+    offsetErr.textContent = '';
+    offsetErr.classList.remove('note');
+    offsetInput.classList.remove('bad');
+    ui.offsetAt = null;
+  }
+
   function applyOffset() {
     const text = offsetInput.value.trim();
-    if (!text) { offsetErr.textContent = ''; return; }
+    if (!text) { clearOffsetMessage(); return; }
     const negative = /^[\s]*[-−–]/.test(text);
     const r = parseOffset(text, { periodMs: periodMsAt(ui.zoomK, negative) });
-    if (r.error) {
-      offsetErr.textContent = r.error;
+    const tgt = r.error ? r : offsetTarget(ui.zoomK, r.beats, endPos());
+    if (tgt.error) {
+      offsetErr.textContent = tgt.error;
+      offsetErr.classList.remove('note');
       offsetInput.classList.add('bad');
+      ui.offsetAt = loop()?.cursor ?? null;
       return;
     }
-    offsetErr.textContent = '';
-    offsetInput.classList.remove('bad');
-    doAct('setCursor', canonicalPos(ui.zoomK + r.beats));
+    clearOffsetMessage();
+    doAct('setCursor', tgt.pos);
+    if (tgt.clamped) {
+      // Kept inside the song: say so until the cursor moves another way.
+      offsetErr.textContent = tgt.clamped === 'start' ? 'kept at the song start (beat 0)' : `kept at the song end (${formatPosition(tgt.pos)})`;
+      offsetErr.classList.add('note');
+      ui.offsetAt = loop()?.cursor ?? null;
+    }
     offsetInput.blur();
   }
 
@@ -869,7 +1035,7 @@ export default function create(state, app) {
     const s = sections();
     cursorText.textContent = formatPosition(L.cursor);
     const bar = g.barAt(L.cursor);
-    cursorBar.textContent = `bar ${bar.number}.${Math.floor(L.cursor - bar.startPos + 1e-9) + 1}`;
+    cursorBar.textContent = `bar ${bar.number}.${Math.max(1, Math.floor(L.cursor - bar.startPos + 1e-9) + 1)}`;
     cursorTime.textContent = fmtTime(g.timeAt(L.cursor));
     if (ui.mode === 'song') secLabel.textContent = 'Whole song';
     else {
@@ -1185,11 +1351,37 @@ export default function create(state, app) {
       live.on(window, 'keydown', (e) => onSelectKey(e), true);
       const tr = state.services.transport;
       if (tr?.addEventListener) live.on(tr, 'state', (e) => onTransportState(e));
+      const rn = state.services.renderer;
+      if (rn?.addEventListener) live.on(rn, 'rendered', () => scheduleFitCount());
+      // Warm the AudioContext on the first gesture in the editor (pointer or
+      // key, capture phase, ahead of the key's own handler), so the first
+      // audition does not pay for building it. A page the user already
+      // interacted with (sticky activation: the Editor tab was clicked) may
+      // start it right away, off the mount's own task.
+      if (!ui.warmed) {
+        const warm = () => warmAudio();
+        live.on(el, 'pointerdown', warm, true);
+        live.on(window, 'keydown', warm, true);
+        if (typeof navigator !== 'undefined' && navigator.userActivation?.hasBeenActive) {
+          const id = setTimeout(warm, 0);
+          live.add(() => clearTimeout(id));
+        }
+      }
       syncAll();
+      scheduleFitCount();
+      // An offer still waiting out its dwell when the editor was left resumes
+      // if the cursor is still in that section (syncAll keeps ui.lastSec, so
+      // afterSession would not offer it again on its own).
+      const resume = ui.resumeOffer;
+      ui.resumeOffer = -1;
+      if (resume >= 1 && cursorSection() === resume && !(prop.visible && prop.toIndex === resume)) deferOffer(resume);
     },
     unmount() {
       live?.dispose();
       live = null;
+      ui.resumeOffer = ui.offerPending;
+      cancelPendingOffer();
+      if (ui.fitTimer) { clearTimeout(ui.fitTimer); ui.fitTimer = 0; }
       hideTip();
       ui.drag = null;
       ui.free = false;
@@ -1198,6 +1390,8 @@ export default function create(state, app) {
     destroy() {
       live?.dispose();
       live = null;
+      cancelPendingOffer();
+      if (ui.fitTimer) { clearTimeout(ui.fitTimer); ui.fitTimer = 0; }
       hostRO?.disconnect();
       view?.dispose();
       view = null;
@@ -1215,7 +1409,13 @@ export default function create(state, app) {
           warnings: b.kind === 'place' ? [...(b.ref.warnings || [])] : [],
         })),
         blockStats: { ...blocks.stats },
-        propagation: prop.visible ? { toIndex: prop.toIndex, mode: prop.mode, from: Number(prop.from.value), activeOnly: prop.activeOnly.checked } : null,
+        propagation: prop.visible ? { toIndex: prop.toIndex, mode: prop.mode, from: Number(prop.from.value), activeOnly: prop.activeOnly.checked, note: prop.note.textContent, side: prop.el.classList.contains('left') ? 'left' : 'right' } : null,
+        pendingOffer: ui.offerPending,
+        dismissed: [...ui.dismissed],
+        fit: { ...ui.fitCounts, text: fitChip.textContent, state: fitChip.dataset.state || 'none', pendingDrawn: blocks.stats.pending },
+        audioWarm: ui.warmed,
+        zoomFromVi: ui.zoomFromVi,
+        offsetMessage: offsetErr.textContent,
         overlay: ui.overlay,
         status: ui.status,
         perf: {

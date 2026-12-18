@@ -159,7 +159,7 @@ try {
     title: document.querySelector('.song-title').value,
     bpm: document.querySelector('.fact-bpm .v').textContent,
     meter: document.querySelector('.fact-meter .v').textContent,
-    key: document.querySelector('.fact-key .v').textContent,
+    key: document.querySelector('.fact-key .v').dataset.key,
     keyNote: document.querySelector('.fact-key .note').textContent,
     sectionRows: document.querySelectorAll('.sections-table tbody tr').length,
     clipCards: document.querySelectorAll('.clip-card').length,
@@ -180,7 +180,9 @@ try {
   c.eq(setup.bpm, song.bpm.toFixed(1), 'setup shows the BPM');
   c.eq(setup.meter, '4/4', 'setup shows the time signature');
   c.eq(setup.key, `${song.key.tonic} ${song.key.scale}`, 'setup shows the key');
-  c.ok(/confidence/.test(setup.keyNote), 'setup shows the key confidence');
+  c.ok(/confidence|tie/.test(setup.keyNote), `setup shows the key confidence (${setup.keyNote})`);
+  // A 0%-confidence key is a major/minor tie: the tile says so and points to the key regions.
+  if ((song.key.confidence ?? 1) < 0.05) c.ok(/a tie with/.test(setup.keyNote) && /key regions/i.test(setup.keyNote), `a 0% key reads as a tie and points to the key regions (${setup.keyNote})`);
   c.eq(setup.sectionRows, song.sections, 'one row per section');
   c.eq(setup.clipCards, 1, 'one clip card');
   c.eq(setup.transcript, `“${TRANSCRIPT}”`, 'clip transcript');
@@ -191,11 +193,12 @@ try {
   // Grid click audition through the real transport: plays the song from the
   // top with the metronome on, toggles off, and stops when setup is left.
   if (setup.hasTransport) {
-    const playing = () => t.app(({ state }) => { const tr = state.services.transport; return { playing: tr.playing, metronome: !!tr._opts?.metronome, from: tr._opts?.from ?? null }; });
+    const playing = () => t.app(({ state }) => { const tr = state.services.transport; return { playing: tr.playing, metronome: !!tr._opts?.metronome, from: tr._opts?.from ?? null, solo: tr._opts?.solo ?? null }; });
     await page.click('.click-btn');
     await page.waitForFunction(() => window.__app.state.services.transport.playing, null, { timeout: 5000 });
     const on = await playing();
     c.ok(on.playing && on.metronome, `click audition plays with the metronome (${JSON.stringify(on)})`);
+    c.eq(on.solo, 'song', 'click audition is soloed to the song (no placed vocals over the click)');
     c.eq(await page.textContent('.click-btn'), '■ Stop', 'click button turns into Stop');
     await page.waitForTimeout(600);
     await page.click('.click-btn');
@@ -208,6 +211,167 @@ try {
     c.eq((await playing()).playing, false, 'leaving setup stops the click');
     await page.click('#topbar .tab[data-screen="setup"]');
     await waitScreen('setup');
+  }
+  // Everything on Setup stays editable: the key, the key regions, section
+  // labels and starts (written through setSongField, with undo), and the
+  // project defaults Manual offset, Fill and Formants.
+  {
+    const songNow = () => t.app(({ state }) => ({ key: state.song.key, regions: state.song.key_regions, sections: state.song.sections.map((x) => [x.label, x.start_beat, x.end_beat]) }));
+    const before = await songNow();
+    const otherScale = before.key.scale === 'minor' ? 'major' : 'minor';
+    await page.selectOption('#song-key-scale', otherScale);
+    let now = await songNow();
+    c.eq([now.key.tonic, now.key.scale, now.key.edited], [before.key.tonic, otherScale, true], 'Setup edits the song key');
+    c.ok(/set by you/.test(await page.textContent('.fact-key .note')), 'an edited key says it was set by you');
+    c.ok(/Undo key/.test(await page.textContent('.setup-undo')), 'the undo button names the key edit');
+    await page.click('.setup-undo');
+    now = await songNow();
+    c.eq(now.key, before.key, 'undo restores the analysed key');
+    if (before.regions?.length) {
+      const r0 = before.regions[0];
+      const flip = r0.scale === 'minor' ? 'major' : 'minor';
+      await page.selectOption('#region-0-scale', flip);
+      now = await songNow();
+      c.eq(now.regions[0].scale, flip, 'Setup edits a key region');
+      c.eq(now.regions.slice(1), before.regions.slice(1), 'other key regions untouched');
+      await page.click('.setup-undo');
+      c.eq((await songNow()).regions, before.regions, 'undo restores the key regions');
+    }
+    const label = page.locator('.sections-table tr[data-section="1"] .section-label');
+    await label.fill('Bridge');
+    await label.press('Enter');
+    await page.click('.setup-head h1');
+    now = await songNow();
+    c.eq(now.sections[1][0], 'Bridge', 'Setup relabels a section');
+    c.eq(await page.inputValue('.sections-table tr[data-section="1"] .section-label'), 'Bridge', 'the table shows the new label');
+    await page.keyboard.press('Control+z');
+    now = await songNow();
+    c.eq(now.sections, before.sections, 'Ctrl+Z undoes the relabel');
+    // An undo snapshot goes stale when the song changes elsewhere while
+    // Setup is not shown (a grid edit remaps sections): undo then refuses.
+    await label.fill('Bridge');
+    await label.press('Enter');
+    await page.click('.setup-head h1');
+    await page.click('#topbar .tab[data-screen="grid"]');
+    await waitScreen('grid');
+    await t.app(({ state }) => state.setSongField('sections', state.song.sections.map((x) => ({ ...x }))));
+    await page.click('#topbar .tab[data-screen="setup"]');
+    await waitScreen('setup');
+    await page.click('.setup-undo', { timeout: 2000 }).catch(() => {});
+    await page.keyboard.press('Control+z');
+    now = await songNow();
+    c.eq(now.sections[1][0], 'Bridge', 'a stale undo (song remapped while Setup was hidden) is refused');
+    await t.app(({ state }, label) => state.setSongField('sections', state.song.sections.map((x, j) => (j === 1 ? { ...x, label } : x))), before.sections[1][0]);
+    c.eq((await songNow()).sections, before.sections, 'label put back for the rest of the run');
+    await label.fill('   ');
+    await label.press('Enter');
+    c.eq((await songNow()).sections, before.sections, 'an empty label is refused');
+    if (before.sections.length > 1) {
+      const bar = page.locator('.sections-table tr[data-section="1"] .section-bar');
+      const was = Number(await bar.inputValue());
+      await bar.fill(String(was + 1));
+      await bar.press('Enter');
+      await page.click('.setup-head h1');
+      now = await songNow();
+      c.ok(now.sections[1][1] > before.sections[1][1] && now.sections[0][2] === now.sections[1][1], `moving section 2 to bar ${was + 1} moves its start and section 1's end (${JSON.stringify(now.sections.slice(0, 2))})`);
+      await page.click('.setup-undo');
+      c.eq((await songNow()).sections, before.sections, 'undo restores the section start');
+    }
+    // A grid undo must never silently revert a Setup edit made after that
+    // grid edit: the grid's undo restores its snapshot of sections and key
+    // regions, so Setup's edit makes the grid history stale (cleared with a
+    // warning) instead.
+    {
+      const keys = ['beats', 'sections', 'chords', 'melody', 'key_regions', 'grid_pins', 'bpm', 'grid_verified'];
+      const snapSong = await t.app(({ state }, ks) => ({ song: Object.fromEntries(ks.map((k) => [k, state.song[k] === undefined ? null : JSON.parse(JSON.stringify(state.song[k]))])), events: JSON.parse(JSON.stringify(state.project.events)), cursor: state.project.session?.cursor ?? 0 }), keys);
+      await page.click('#topbar .tab[data-screen="grid"]');
+      await waitScreen('grid');
+      await t.app(({ app }) => app.current.debug.selectBeat(20));
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press(']');
+      await page.waitForFunction(() => window.__app.app.current.debug.undo.length > 0, null, { timeout: 5000 });
+      await page.click('#topbar .tab[data-screen="setup"]');
+      await waitScreen('setup');
+      const lab = page.locator('.sections-table tr[data-section="1"] .section-label');
+      await lab.fill('MyVerse');
+      await lab.press('Tab');
+      c.eq(await t.app(({ state }) => state.song.sections[1].label), 'MyVerse', 'relabelled after a grid edit');
+      let regionTonic = null;
+      if (before.regions?.length) {
+        const r0 = before.regions[0].tonic === 'G' ? 'A' : 'G';
+        await page.selectOption('#region-0-tonic', r0);
+        regionTonic = r0;
+      }
+      await page.click('#topbar .tab[data-screen="grid"]');
+      await waitScreen('grid');
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press('Control+z');
+      await page.waitForTimeout(400);
+      const after = await t.app(({ state, app }) => ({ label: state.song.sections[1].label, tonic: state.song.key_regions?.[0]?.tonic ?? null, gridUndo: app.current.debug.undo }));
+      c.eq(after.label, 'MyVerse', 'a grid undo of an older grid edit keeps the later Setup relabel');
+      if (regionTonic) c.eq(after.tonic, regionTonic, 'and keeps the later Setup key-region edit');
+      c.eq(after.gridUndo, [], 'the stale grid history is cleared instead');
+      // Put the song back exactly for the rest of the run.
+      await t.app(({ state }, sn) => {
+        for (const [k, v] of Object.entries(sn.song)) { if (v === null) delete state.song[k]; else state.song[k] = v; }
+        state.project.events = sn.events;
+        if (state.project.session) state.project.session.cursor = sn.cursor;
+        state.applyGridEdit({ beats: sn.song.beats }, 'test:restore');
+      }, snapSong);
+      await page.click('#topbar .tab[data-screen="setup"]');
+      await waitScreen('setup');
+      c.eq((await songNow()).sections, before.sections, 'song restored after the grid-undo check');
+    }
+    // Project defaults.
+    const defs = () => t.app(({ state }) => ({ ...state.project.defaults }));
+    c.eq(await page.locator('#default-semis').count(), 0, 'no Manual offset field unless Manual is chosen');
+    await page.selectOption('#default-pitch', 'manual');
+    // The default offset fields appear only when renders read them
+    // (core effectiveSettings honours defaults.semitones/cents); otherwise
+    // Setup says where the offset is set instead of offering a dead field.
+    const honoured = await t.app(async () => {
+      const { effectiveSettings } = await import('/src/core/project.js');
+      const s = effectiveSettings({ defaults: { pitch_mode: 'manual', semitones: 1, cents: 1 } }, { type: 'place', voice: 1, pos: 0, syllable: 'c1s1' });
+      return s.semitones === 1 && s.cents === 1;
+    });
+    let dv;
+    if (honoured) {
+      await page.waitForSelector('#default-semis');
+      await page.fill('#default-semis', '5');
+      await page.press('#default-semis', 'Enter');
+      await page.fill('#default-cents', '-20');
+      await page.press('#default-cents', 'Enter');
+      dv = await defs();
+      c.eq([dv.pitch_mode, dv.semitones, dv.cents], ['manual', 5, -20], 'Manual default offset is set in Setup');
+      const eff = await t.app(async ({ state }) => {
+        const { effectiveSettings } = await import('/src/core/project.js');
+        const s = effectiveSettings(state.project, { type: 'place', voice: 1, pos: 0, syllable: 'c1s1' });
+        return [s.semitones, s.cents];
+      });
+      c.eq(eff, [5, -20], 'the Manual default offset reaches the render settings');
+    } else {
+      await page.waitForSelector('#default-offset-note');
+      c.eq(await page.locator('#default-semis, #default-cents').count(), 0, 'no default offset field while renders ignore defaults.semitones/cents');
+      c.ok(/per placement in the Editor/.test(await page.textContent('#default-offset-note')), 'Manual says the offset is set per placement in the Editor');
+      dv = await defs();
+      c.eq(dv.pitch_mode, 'manual', 'Manual chosen as the default');
+    }
+    await page.fill('#default-fill', '50');
+    await page.press('#default-fill', 'Enter');
+    await page.selectOption('#default-formant', 'off');
+    dv = await defs();
+    c.eq([dv.fill, dv.formant_preserve], [0.5, false], 'Fill and Formants defaults are set in Setup');
+    await page.setViewportSize(SMALL);
+    await snap('shell-setup-edits-1366');
+    await page.setViewportSize(BIG);
+    // Back to the defaults the rest of the run expects.
+    await page.selectOption('#default-pitch', 'chord');
+    await page.fill('#default-fill', '100');
+    await page.press('#default-fill', 'Enter');
+    await page.selectOption('#default-formant', 'on');
+    await t.app(({ state }) => state.setDefaults({ semitones: 0, cents: 0 }));
+    dv = await defs();
+    c.eq([dv.pitch_mode, dv.fill, dv.formant_preserve], ['chord', 1, true], 'defaults restored');
   }
   await snap('shell-setup-1920');
   await page.setViewportSize(SMALL);

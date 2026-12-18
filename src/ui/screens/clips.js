@@ -285,6 +285,186 @@ export function tapsToCuts(taps, from, to, { expect = 0 } = {}) {
   return { cuts, dropped };
 }
 
+/**
+ * Tap placement, per tap. A tapper hits each syllable a reaction time after
+ * they hear it, and they hear it at its vowel; the cut sits before the
+ * consonant, so one global lag (estimateTapLag) comes out as reaction plus a
+ * typical consonant. That is right for taps that find a dip near the shifted
+ * point (the snap absorbs the rest), but a vowel-initial syllable ("of a")
+ * has no consonant and no dip, and the global lag puts its cut 50-70 ms
+ * early. Such a tap gets its own lag instead: the tapper's reaction R,
+ * measured as the median time from each tap back to the vowel onset (the
+ * steepest rise in the envelope) it follows, and its cut goes just before the
+ * onset it follows. A dip that sits inside frication ("s" before its vowel)
+ * is the fricative's own edge: the cut goes back to where the frication
+ * starts.
+ */
+export const TAP_PLACE = {
+  onsetRiseS: 0.015, // a vowel onset: the envelope rises this much within this long
+  onsetRiseDb: 5,
+  onsetMaxLagS: 0.35, // how far back from a tap its onset may be
+  onsetJitterS: 0.035, // a tap's own lag within this of R: it follows that onset
+  onsetLeadS: 0.01, // cut this far before the onset when it has no dip of its own
+  fricHopS: 0.005,
+  fricAboveDb: 6, // frication: high-frequency share this far over the clip's median
+  fricMaxS: 0.12, // the longest fricative walked back over
+};
+
+/** Vowel onsets (seconds): starts of envelope rises of onsetRiseDb within
+ *  onsetRiseS, one per rise (the steepest point's start). */
+export function envelopeOnsets(db, hop, P = TAP_PLACE) {
+  const w = Math.max(1, Math.round(P.onsetRiseS / hop));
+  const out = [];
+  let k = 0;
+  while (k + w < db.length) {
+    if (db[k + w] - db[k] < P.onsetRiseDb) { k++; continue; }
+    // The run of strong rises: its steepest start is the onset.
+    let best = k, bestRise = db[k + w] - db[k];
+    let j = k + 1;
+    for (; j + w < db.length && db[j + w] - db[j] >= P.onsetRiseDb; j++) if (db[j + w] - db[j] > bestRise) { bestRise = db[j + w] - db[j]; best = j; }
+    out.push(best * hop);
+    k = j + w;
+  }
+  return out;
+}
+
+/**
+ * High-frequency share of each frame (dB, second difference over the signal),
+ * relative to the clip's median: frication ("s", "f", "ch") reads high.
+ * @returns {{rel: Float32Array, hop: number}}
+ */
+export function fricationTrack(mono, sampleRate, hop = TAP_PLACE.fricHopS) {
+  const step = Math.max(1, Math.round(hop * sampleRate));
+  const n = Math.floor(mono.length / step);
+  const raw = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    let e = 0, h = 0;
+    const a = f * step, b = a + step;
+    for (let i = Math.max(2, a); i < b; i++) {
+      const x = mono[i], d = x - 2 * mono[i - 1] + mono[i - 2];
+      e += x * x; h += d * d;
+    }
+    raw[f] = 10 * Math.log10((h + 1e-12) / (e + 1e-12));
+  }
+  const sorted = Float32Array.from(raw).sort();
+  const med = n ? sorted[n >> 1] : 0;
+  for (let f = 0; f < n; f++) raw[f] -= med;
+  return { rel: raw, hop: step / sampleRate };
+}
+
+/** t moved back to the start of the frication it sits in (at most fricMaxS),
+ *  or t when it is not in frication. */
+export function fricationStart(t, fric, P = TAP_PLACE) {
+  if (!fric?.rel?.length) return t;
+  const { rel, hop } = fric;
+  let f = Math.min(rel.length - 1, Math.round(t / hop));
+  if (f < 0 || rel[f] < P.fricAboveDb) return t;
+  const stop = Math.max(0, Math.round((t - P.fricMaxS) / hop));
+  while (f - 1 >= stop && rel[f - 1] >= P.fricAboveDb) f--;
+  return Math.min(t, f * hop);
+}
+
+/**
+ * Taps -> cuts (see TAP_PLACE). `env` is the 1 ms activity envelope
+ * ({ db, hop }); `fric` an optional fricationTrack. Returns tapsToCuts'
+ * result plus `lag` (the global lag) and `lags` (each sorted tap's own).
+ * @returns {{cuts: number[], dropped: number, lag: number, lags: number[], reaction: number}}
+ */
+export function placeTapCuts(taps, env, { from, to, expect = 0, fric = null, params = null } = {}) {
+  const P = params ? { ...TAP_PLACE, ...params } : TAP_PLACE;
+  const sorted = taps.filter(Number.isFinite).sort((a, b) => a - b);
+  const { db, hop } = env;
+  // Not the first tap: it often marks the first syllable, which a tapper
+  // hits later than a cut (there is no rhythm to anticipate yet), and inside
+  // that syllable it finds its own dips that pull the estimate.
+  const est = sorted.length > TAP_LAG_MIN_TAPS ? sorted.slice(1) : sorted;
+  const lag = estimateTapLag(est, db, hop);
+  if (!(lag > 0)) {
+    const placed = sorted.map((x) => snapToEnvelope(x, db, hop, SNAP_BACK_S, SNAP_FWD_S));
+    return { ...tapsToCuts(placed, from, to, { expect }), lag: 0, lags: sorted.map((x, i) => x - placed[i]), reaction: 0 };
+  }
+  // The reaction: the lag from tap back to vowel onset that most taps share
+  // (each tap may follow any onset up to onsetMaxLagS back; a consonant lead
+  // does not enter it, so it is the tapper's own time).
+  const onsets = envelopeOnsets(db, hop, P);
+  const pairs = est.map((x) => onsets.filter((o) => o <= x && x - o <= P.onsetMaxLagS).map((o) => x - o));
+  let reaction = lag, votes = 0;
+  for (const cand of pairs.flat()) {
+    const hits = [];
+    for (const ls of pairs) {
+      let b = null;
+      for (const v of ls) if (Math.abs(v - cand) <= P.onsetJitterS && (b == null || Math.abs(v - cand) < Math.abs(b - cand))) b = v;
+      if (b != null) hits.push(b);
+    }
+    hits.sort((a, b) => a - b);
+    const r = hits.length ? hits[hits.length >> 1] : lag;
+    if (hits.length > votes || (hits.length === votes && r < reaction)) { votes = hits.length; reaction = r; }
+  }
+  if (votes < TAP_LAG_MIN_TAPS - 1 || reaction > lag) reaction = lag;
+  const followed = (x) => {
+    let best = null;
+    for (const o of onsets) if (o <= x && Math.abs(x - o - reaction) <= P.onsetJitterS && (best == null || Math.abs(x - o - reaction) < Math.abs(x - best - reaction))) best = o;
+    return best;
+  };
+  // The global lag is over the reaction by more than the jitter: it carries a
+  // consonant lead, which a tap with neither a dip nor an onset (a vowel after
+  // a vowel) does not have. Otherwise (a tapper aiming at the cuts) the global
+  // lag stands.
+  const leadIn = lag - reaction > P.onsetJitterS;
+  // A cut never moves forward over a vowel onset: past it is the next
+  // syllable's vowel, so its consonant would land in this slice.
+  const nextOnset = (t) => { for (const o of onsets) if (o > t) return o; return Infinity; };
+  const beforeOnset = (o) => fricationStart(snapToEnvelope(o - P.onsetLeadS, db, hop, SNAP_LAGGED_S, 0), fric, P);
+  const placed = sorted.map((x) => {
+    const shifted = x - lag;
+    const next = nextOnset(shifted);
+    // With a lead in the global lag, a syllable without one has its dip up
+    // to (lag - reaction) later than the shifted tap; not past the next onset.
+    const extra = leadIn ? Math.max(0, Math.min(lag - reaction, next - P.onsetLeadS - shifted - SNAP_LAGGED_S)) : 0;
+    const snapped = snapToEnvelope(shifted, db, hop, SNAP_LAGGED_S, SNAP_LAGGED_S + extra);
+    if (snapped !== shifted) return fricationStart(snapped, fric, P);
+    if (reaction === lag) return shifted;
+    // No dip near the global guess: this tap's own lag. After the onset it
+    // follows, the cut goes just before that onset (to a dip there if any);
+    // with no onset (a vowel after a vowel), one reaction before the tap,
+    // unless that crosses an onset, which it then goes just before.
+    const o = followed(x);
+    if (o == null) {
+      if (!leadIn) return shifted;
+      return x - reaction > next ? beforeOnset(next) : x - reaction;
+    }
+    return beforeOnset(o);
+  });
+  return { ...tapsToCuts(placed, from, to, { expect }), lag, lags: sorted.map((x, i) => x - placed[i]), reaction };
+}
+
+/** Key of a slice for the review set: its edges to 0.1 ms. A slice whose
+ *  edges move is a different slice and has to be heard again. */
+export const sliceKey = (s) => `${s.start.toFixed(4)}|${s.end.toFixed(4)}`;
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * The count chip. It compares the transcript's syllables with the word
+ * slices; matching counts alone say nothing about where the cuts are, so
+ * they read neutral. The check mark appears only when the user has also
+ * heard or edited every slice (reviewed = how many of the current slices).
+ * @returns {{text: string, cls: ''|'good'|'warn', title: string}}
+ */
+export function countChipState(labels, slices, reviewed = 0) {
+  const L = plural(labels, 'label'), S = plural(slices, 'slice');
+  if (!labels) return { text: `${S} · no transcript`, cls: 'warn', title: 'Type the transcript to label the slices' };
+  const diff = slices - labels;
+  if (diff > 0) return { text: `${L} · ${S}: ${diff} unlabeled`, cls: 'warn', title: 'More slices than transcript syllables: merge a cut or extend the transcript' };
+  if (diff < 0) return { text: `${L} · ${S}: ${plural(-diff, 'label')} left over`, cls: 'warn', title: 'Fewer slices than transcript syllables: add a cut where one is missing' };
+  const done = Math.min(reviewed, slices);
+  if (slices && done >= slices) return { text: `${L} · ${S} ✓`, cls: 'good', title: 'Counts match and every slice has been heard or edited' };
+  return {
+    text: `${L} · ${S}`, cls: '',
+    title: `Counts match, which does not mean the cuts are right. ${done} of ${slices} slices heard or edited: click each slice to hear it (the chip gets a ✓ when all are)`,
+  };
+}
+
 // ---- screen -----------------------------------------------------------------
 
 export default function create(state, app) {
@@ -316,7 +496,7 @@ export default function create(state, app) {
     h('thead', null, h('tr', null,
       h('th.num', null, '#'), h('th', null, 'Label'), h('th.num', null, 'Start'), h('th.num', null, 'End'),
       h('th.num', null, 'Length'), h('th.num', null, 'Anchor'), h('th', null, 'Note'), h('th.num', null, 'Hz'),
-      h('th.num', null, 'Voiced'), h('th.num', null, 'Phrase'), h('th', null, ''))),
+      h('th.num', null, 'Voiced'), h('th.num', { title: 'Loudness: RMS level of the slice in dBFS' }, 'Level'), h('th.num', null, 'Phrase'), h('th', null, ''))),
     tbody);
   const tableWrap = h('div.slices-table-wrap', null, table);
   const empty = h('div.clips-empty.hidden', null, h('p.muted', null, 'This project has no speech clip yet.'));
@@ -360,12 +540,20 @@ export default function create(state, app) {
     h('div.clips-hints.small.muted', null,
       h('div.hint-list', null,
         hint('Click wave', 'add cut'), hint('Drag line', 'move'), hint('× / Del', 'merge'),
-        hint('Drag green knob', 'anchor'), hint('Drag empty wave', 'select'), hint('A', 'region'),
-        hint('Click label strip', 'play slice'), hint('Space', 'play'), hint('T', 'tap to split'),
-        hint('Ctrl+Z / Ctrl+Y', 'undo / redo'), hint('Tab', 'next clip')),
+        hint('Drag green knob', 'anchor', 'Drag knob'), hint('Drag empty wave', 'select', 'Drag wave'), hint('A', 'region'),
+        hint('Click label strip', 'play slice', 'Click label'), hint('Space', 'play'), hint('T', 'tap to split'),
+        hint('Ctrl+Z / Ctrl+Y', 'undo / redo', 'Ctrl+Z / Y'), hint('Tab', 'next clip')),
       readout));
 
-  function hint(k, what) { return h('span.hint', null, h('kbd', null, k), ` ${what}`); }
+  // `short`: the key as shown on narrow screens (clips.css swaps it in under
+  // 1500 px so the hints stay on one line at 1366x768); the full one stays the
+  // tooltip.
+  function hint(k, what, short = null) {
+    const key = short
+      ? h('kbd', { title: k }, h('span.hint-long', null, k), h('span.hint-short', null, short))
+      : h('kbd', null, k);
+    return h('span.hint', null, key, ` ${what}`);
+  }
 
   // State ------------------------------------------------------------------
   let view = null;
@@ -381,6 +569,14 @@ export default function create(state, app) {
   let lastTapLag = null; // seconds taken off the last tap pass
   let ownJson = null; // the json this screen installed last (its own 'clips' events)
   const histories = new Map(); // clipId -> { undo: [], redo: [] }
+  // clipId -> Set of sliceKey: word slices the user has heard (audition) or
+  // made by hand (a cut added, moved or merged). Feeds the count chip's ✓.
+  const reviewedSlices = new Map();
+  const reviewedOf = (id = clipId) => {
+    let x = reviewedSlices.get(id);
+    if (!x) { x = new Set(); reviewedSlices.set(id, x); }
+    return x;
+  };
   const peaksCache = new WeakMap();
   let colors = null;
   let geo = { json: null, words: [], wordIdx: [], regionIdx: [], handles: [], labels: [] };
@@ -421,7 +617,7 @@ export default function create(state, app) {
    * One undoable slice edit. fn(items, ctx) mutates the buildClip inputs
    * (clip order) and may return { transcript } or false (no change).
    */
-  function commit(label, fn, { coalesce = null } = {}) {
+  function commit(label, fn, { coalesce = null, review = true } = {}) {
     const c = current();
     if (!c) return null;
     const before = c.json;
@@ -439,6 +635,13 @@ export default function create(state, app) {
     const after = { ...before, ...built };
     if (sameClip(before, after)) return null;
     for (const w of warnings) toast(w, 'warn', 5000);
+    // Word slices this hand edit made (new edges) count as looked at. Proposals
+    // (Re-propose, a tap pass) make slices nobody has checked yet.
+    if (review) {
+      const old = new Set((before.syllables || []).filter((x) => (x.kind ?? 'word') === 'word').map(sliceKey));
+      const seen = reviewedOf(before.id);
+      for (const x of after.syllables) if ((x.kind ?? 'word') === 'word' && !old.has(sliceKey(x))) seen.add(sliceKey(x));
+    }
     const hx = hist(before.id);
     const last = hx.undo[hx.undo.length - 1];
     const now = performance.now();
@@ -588,13 +791,20 @@ export default function create(state, app) {
     if (handle.kind === 'cut') selection = { type: 'cut', t };
   }
 
+  /** A slice the user set something on by hand counts as looked at. */
+  function markReviewed(json, index) {
+    const s = json?.syllables[index];
+    if (s && (s.kind ?? 'word') === 'word') reviewedOf(json.id).add(sliceKey(s));
+  }
+
   function setAnchor(index, t) {
     const syl = current()?.json.syllables[index];
     if (!syl) return;
-    commit('Move anchor', (items) => { items[index].anchor = t; items[index].anchor_manual = true; });
+    markReviewed(commit('Move anchor', (items) => { items[index].anchor = t; items[index].anchor_manual = true; }), index);
   }
 
   function resetAnchor(index) {
+    markReviewed(current()?.json, index);
     commit('Reset anchor', (items) => {
       if (!items[index]?.anchor_manual) return false;
       delete items[index].anchor_manual;
@@ -617,7 +827,7 @@ export default function create(state, app) {
     }
     // Warn, never block: a typed pitch outside the speaking range still applies.
     if (r.hz < F0_MIN_HZ || r.hz > F0_MAX_HZ) toast(`${r.hz.toFixed(1)} Hz is outside the speaking range (${F0_MIN_HZ}–${F0_MAX_HZ} Hz); applied anyway`, 'warn', 4000);
-    commit('Set note', (items) => { items[index].f0_manual = true; items[index].f0_hz = Math.round(r.hz * 100) / 100; });
+    markReviewed(commit('Set note', (items) => { items[index].f0_manual = true; items[index].f0_hz = Math.round(r.hz * 100) / 100; }), index);
   }
 
   function addRegion(r = range) {
@@ -679,7 +889,7 @@ export default function create(state, app) {
       const regions = items.filter((s) => s.kind === 'region');
       items.length = 0;
       items.push(...fresh, ...regions);
-    });
+    }, { review: false });
     if (!prop) return;
     const n = prop.slices.length;
     if (!after) toast('The proposal matches the current cuts');
@@ -757,29 +967,24 @@ export default function create(state, app) {
    * that sit just after clear dips), then snap each tap to a nearby dip.
    * Without enough taps for an estimate the snap window leans back instead.
    */
+  const fricCache = new WeakMap(); // clip mono -> fricationTrack
+
+  /** Taps -> cuts (placeTapCuts): a lag per tap, snapped to the dips. */
   function placeTaps(t, mode) {
     const c = current();
-    let taps = t.taps.slice(), lag = 0;
-    if (snapTaps) {
-      const { fine } = activityEnvelope(c.mono, c.buffer.sampleRate);
-      // Not the first tap: it often marks the first syllable, which a tapper
-      // hits later than a cut (there is no rhythm to anticipate yet), and
-      // inside that syllable it finds its own dips that pull the estimate.
-      const sorted = taps.slice().sort((a, b) => a - b);
-      lag = estimateTapLag(sorted.length > TAP_LAG_MIN_TAPS ? sorted.slice(1) : sorted, fine.db, fine.hop);
-      taps = lag > 0
-        ? taps.map((x) => snapToEnvelope(x - lag, fine.db, fine.hop, SNAP_LAGGED_S, SNAP_LAGGED_S))
-        : taps.map((x) => snapToEnvelope(x, fine.db, fine.hop, SNAP_BACK_S, SNAP_FWD_S));
-    }
     // A Replace over every word slice expects one tap per transcript syllable.
     const g = geometry();
     const whole = g.words.length && t.from <= g.words[0].start + 1e-6 && t.to >= g.words[g.words.length - 1].end - 1e-6;
     const expect = mode === 'replace' && whole ? g.labels.length : 0;
-    return { ...tapsToCuts(taps, t.from, t.to, { expect }), lag };
+    if (!snapTaps) return { ...tapsToCuts(t.taps, t.from, t.to, { expect }), lag: 0 };
+    const { fine } = activityEnvelope(c.mono, c.buffer.sampleRate);
+    let fric = fricCache.get(c.mono);
+    if (!fric) { fric = fricationTrack(c.mono, c.buffer.sampleRate); fricCache.set(c.mono, fric); }
+    return placeTapCuts(t.taps, fine, { from: t.from, to: t.to, expect, fric });
   }
 
   function applyTaps(t, mode) {
-    const { cuts, dropped, lag } = placeTaps(t, mode);
+    const { cuts, dropped, lag, reaction } = placeTaps(t, mode);
     lastTapLag = lag;
     let added = 0, kept = 0;
     commit(mode === 'replace' ? 'Tap to split' : 'Tap to split (merge)', (items) => {
@@ -810,9 +1015,9 @@ export default function create(state, app) {
           added++;
         }
       }
-    });
+    }, { review: false });
     const n = geometry().words.length;
-    toast(`${t.taps.length} taps → ${added} new cut${added === 1 ? '' : 's'}${mode === 'replace' && kept ? ` (+${kept} kept outside the range)` : ''}${dropped ? `, ${dropped} too close` : ''}${lag >= 0.005 ? `, ${Math.round(lag * 1000)} ms tap lag taken out` : ''}: ${n} slices`);
+    toast(`${t.taps.length} taps → ${added} new cut${added === 1 ? '' : 's'}${mode === 'replace' && kept ? ` (+${kept} kept outside the range)` : ''}${dropped ? `, ${dropped} too close` : ''}${lag >= 0.005 ? `, tap lag ${Math.round((reaction ?? lag) * 1000)} ms (+ each syllable's consonant) taken out` : ''}: ${n} slices`);
   }
 
   // ---- audio ------------------------------------------------------------------
@@ -936,6 +1141,10 @@ export default function create(state, app) {
     buffer.copyToChannel(samples, 0);
     startPlayback(s.start, s.end, { kind: 'slice', buffer });
     lastAudition = { id: s.id, start: s.start, end: s.end, via: 'local', duration: buffer.duration, at: performance.now() };
+    if ((s.kind ?? 'word') === 'word') {
+      const seen = reviewedOf(c.json.id), k = sliceKey(s);
+      if (!seen.has(k)) { seen.add(k); updateCount(); }
+    }
   }
 
   function togglePlayAll() {
@@ -1078,14 +1287,17 @@ export default function create(state, app) {
     const c = current();
     if (!c) { countChip.textContent = ''; countChip.className = 'chip count-chip hidden'; return; }
     const labels = labelsOf(c.json).length;
-    const words = geometry().words.length;
-    const diff = words - labels;
-    let text, cls;
-    if (!labels) { text = `${words} slice${words === 1 ? '' : 's'} · no transcript`; cls = 'warn'; } else if (!diff) { text = `${labels} labels · ${words} slices ✓`; cls = 'good'; } else if (diff > 0) { text = `${labels} labels · ${words} slices: ${diff} unlabeled`; cls = 'warn'; } else { text = `${labels} labels · ${words} slices: ${-diff} label${diff === -1 ? '' : 's'} left over`; cls = 'warn'; }
+    const ws = geometry().words;
+    const seen = reviewedOf(c.json.id);
+    let reviewed = 0;
+    for (const s of ws) if (seen.has(sliceKey(s))) reviewed++;
+    const { text, cls, title } = countChipState(labels, ws.length, reviewed);
     countChip.textContent = text;
-    countChip.className = `chip count-chip ${cls}`;
+    countChip.className = `chip count-chip${cls ? ` ${cls}` : ''}`;
+    countChip.title = title;
     countChip.dataset.labels = String(labels);
-    countChip.dataset.slices = String(words);
+    countChip.dataset.slices = String(ws.length);
+    countChip.dataset.reviewed = String(reviewed);
   }
 
   function updatePlaced() {
@@ -1164,6 +1376,7 @@ export default function create(state, app) {
       h('td.note-cell', null, noteInput),
       h('td.num', null, s.f0_hz > 0 ? s.f0_hz.toFixed(1) : '–'),
       h('td.num', { class: `num${s.voiced < 0.2 ? ' warn-text' : ''}`, title: s.voiced < 0.2 ? 'Under 20% voiced: placed without a pitch shift' : '' }, `${Math.round((s.voiced || 0) * 100)}%`),
+      h('td.num.level-cell', { title: 'RMS level of the slice (dBFS)' }, Number.isFinite(s.loudness_db) ? `${s.loudness_db.toFixed(1)} dB` : '–'),
       h('td.num', null, String((s.phrase ?? 0) + 1)),
       h('td.row-actions', null,
         h('button.btn.small.ghost.play-row', { title: 'Audition', onclick: () => { select({ type: 'syl', id: s.id }); audition(i); } }, '▶'),
@@ -1759,7 +1972,7 @@ export default function create(state, app) {
       md = new Disposer();
       ensureView();
       md.add(state.subscribe('clips', onClips));
-      md.add(state.subscribe('loaded', () => { histories.clear(); ownJson = null; selectClip(state.clips[0]?.json.id ?? null); }));
+      md.add(state.subscribe('loaded', () => { histories.clear(); reviewedSlices.clear(); ownJson = null; selectClip(state.clips[0]?.json.id ?? null); }));
       md.add(state.subscribe('events', () => updatePlaced()));
       // Escape in one of the screen's fields reverts it. Window capture runs
       // before the shell's document listener, which blurs (and so commits) it.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exportSongJson, beatsFromResult, exportSections, sectionLabel, baseLabel } from '../../src/analysis/songJson.js';
+import { exportSongJson, beatsFromResult, exportSections, sectionLabel, baseLabel, tempoCurve } from '../../src/analysis/songJson.js';
 import { BeatGrid } from '../../src/core/grid.js';
 
 /** A midio-like result: bars of 4 beats every `barMs` from `firstBarMs`,
@@ -292,4 +292,63 @@ test('regression: key regions end with the chords, not at a bar that fell past t
   // Unshifted, the region ends at the last chord's end too.
   const song = exportSongJson(r, { ...META, durationS: 21.29 });
   assert.equal(song.key_regions.at(-1).end_beat, song.chords.at(-1).end_beat);
+});
+
+test('regression (acceptance verify-M1 chordgap): a chord that spans two bars fills both bars', () => {
+  // Harmony holds the chord of bar 1 for two bars (tMs bar 1 .. endMs bar 3): no chord starts at bar 2.
+  const r = fakeResult();
+  const chords = r.harmony.chords;
+  const i1 = chords.findIndex((c) => c.tMs === 3300);
+  chords[i1].endMs = 7300;
+  chords.splice(i1 + 1, 1); // the chord that started at 5300
+  const song = exportSongJson(r, { ...META, durationS: 21.29 });
+  const at = (b) => song.chords.find((c) => c.start_beat <= b && b < c.end_beat);
+  assert.equal(at(6)?.root, 'C', 'bar 1 (beats 6-10)');
+  assert.equal(at(10)?.root, 'C', 'bar 2 (beats 10-14) is still the held chord');
+  assert.equal(at(10)?.quality, 'maj');
+  assert.equal(at(14)?.root, 'F', 'bar 3 has its own chord');
+  // Chords tile every bar with no gap.
+  for (let k = 1; k < song.chords.length; k++) assert.equal(song.chords[k].start_beat, song.chords[k - 1].end_beat);
+  // A chord ending at its own bar's end is not carried: a missing chord still leaves a gap.
+  const g = exportSongJson(fakeResult({ chords: [5, null, 0, 0, 0, 0, 0, 0, 0, 0, 0] }), { ...META, durationS: 21.29 });
+  assert.ok(!g.chords.some((c) => c.start_beat === 2));
+});
+
+test('tempo_curve: one { beat, bpm } per bar, following a drifting grid (spec: tempo drift curve)', () => {
+  const song = exportSongJson(fakeResult(), { ...META, durationS: 21.29 });
+  assert.ok(Array.isArray(song.tempo_curve));
+  assert.equal(song.version, 1, 'no version bump');
+  const downs = song.beats.map((b, i) => (b.downbeat ? i : -1)).filter((i) => i >= 0);
+  const starts = downs[0] > 0 ? [0, ...downs] : downs;
+  assert.deepEqual(song.tempo_curve.map((c) => c.beat), starts);
+  for (const c of song.tempo_curve) assert.ok(Math.abs(c.bpm - 120) < 0.01, `${c.beat}: ${c.bpm}`);
+  // Drift: bars that speed up read faster.
+  const beats = [];
+  let t = 0;
+  for (let i = 0; i < 17; i++) { beats.push({ t, downbeat: i % 4 === 0 }); t += 0.5 - i * 0.01; }
+  const curve = tempoCurve(beats);
+  assert.deepEqual(curve.map((c) => c.beat), [0, 4, 8, 12, 16]);
+  for (let k = 1; k < 4; k++) assert.ok(curve[k].bpm > curve[k - 1].bpm, 'accelerating');
+  assert.equal(curve[0].bpm, Math.round((60 * 4 / (beats[4].t - beats[0].t)) * 100) / 100);
+  // A lone last downbeat carries the previous bar's tempo; too few beats gives none.
+  assert.equal(curve[4].bpm, curve[3].bpm);
+  assert.deepEqual(tempoCurve([{ t: 0, downbeat: true }]), []);
+});
+
+test('regression (acceptance verify-M1 chordgap): a no-chord bar between two bars of one chord is that chord, held', () => {
+  // Hyrule Castle: Dm, (no chord: the held Dm decays below Harmony's threshold), Dm.
+  const song = exportSongJson(fakeResult({ chords: [5, 10, 0, 2, 2, null, 2, null, null, null, 9] }), { ...META, durationS: 21.29 });
+  const at = (b) => song.chords.find((c) => c.start_beat <= b && b < c.end_beat);
+  // Windows: pickup 0-2, then a bar every 4 beats from beat 2. D maj at 14-18 and 22-26; 18-22 is bridged.
+  assert.equal(at(14)?.root, 'D');
+  assert.equal(at(18)?.root, 'D');
+  assert.equal(at(18)?.quality, 'maj');
+  assert.equal(at(18).confidence, 0.4, 'half the weaker neighbour');
+  assert.equal(at(22)?.root, 'D');
+  // A gap longer than MAX_BRIDGE_BARS (26-38) stays a gap.
+  assert.equal(at(26), undefined);
+  assert.equal(at(34), undefined);
+  // A gap between different chords stays a gap.
+  const diff = exportSongJson(fakeResult({ chords: [5, 10, 0, 2, 2, null, 7, 0, 0, 0, 0] }), { ...META, durationS: 21.29 });
+  assert.ok(!diff.chords.some((c) => c.start_beat === 18));
 });

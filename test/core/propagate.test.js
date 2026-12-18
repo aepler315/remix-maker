@@ -200,8 +200,11 @@ test('longer target: the pattern loops by whole source lengths, the rhythm point
   assert.equal(q.info.dropped, 0, 'a partial last pass is not a loss');
 });
 
-test('bar alignment: a first section opening on pickup beats lands bar-for-bar on a later section', () => {
+test('pickups: events before the first downbeat keep their place relative to the section start', () => {
   // Beats 0-1 are a pickup; the first downbeat is beat 2. A = [0, 34), A′ = [66, 98).
+  // Changed with the acceptance journey defect: the pickup used to be dropped
+  // (bar-for-bar from the downbeat). The contract's pattern is relative to the
+  // section start, so with pickups of different lengths it is copied beat for beat.
   const beats = makeBeats(120, { pickup: 2 });
   const sections = [
     { label: 'A', start_beat: 0, end_beat: 34, repeat_of: null },
@@ -214,14 +217,35 @@ test('bar alignment: a first section opening on pickup beats lands bar-for-bar o
   assert.equal(barAnchor(ctx.grid, 66, 98), 66);
   put(ctx, [place(1, 1, 'c1s1'), place(1, 2, 'c1s2'), place(1, 3.5, 'c1s3'), place(1, 6, 'c1s4')]);
   const r = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 2, mode: 'exact' });
-  assert.deepEqual(summary(r.events), ['1@66:c1s2', '1@67.5:c1s3', '1@70:c1s4'], 'downbeat → downbeat; the pickup has no room');
-  assert.ok(ctx.grid.beats[66].downbeat && ctx.grid.beats[2].downbeat);
-  assert.equal(r.info.dropped, 1);
-  // Copying A′ back into a section that has room for a pickup keeps it before the downbeat.
-  put(ctx, [place(1, 65, 'c1s8')]); // in B, not A′
-  const back = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 3, mode: 'exact' });
-  assert.equal(barAnchor(ctx.grid, 98, 119), 98);
-  assert.deepEqual(summary(back.events).slice(0, 2), ['1@98:c1s2', '1@99.5:c1s3']);
+  assert.deepEqual(summary(r.events), ['1@67:c1s1', '1@68:c1s2', '1@69.5:c1s3', '1@72:c1s4'], 'same positions from the section start; nothing lost');
+  assert.equal(r.info.dropped, 0);
+  assert.equal(r.info.barAligned, false);
+  assert.match(r.warnings.join('\n'), /A opens with 2 beats before its first downbeat and A′ with 0 beats: copied beat for beat/);
+  // A source without pickup events still aligns bar for bar.
+  const ctx2 = setup({ beats, sections });
+  put(ctx2, [place(1, 2, 'c1s2'), place(1, 3.5, 'c1s3')]);
+  const r2 = propagate({ ...ctx2, clips: CLIPS, fromIndex: 0, toIndex: 2, mode: 'exact' });
+  assert.deepEqual(summary(r2.events), ['1@66:c1s2', '1@67.5:c1s3']);
+  assert.equal(r2.info.barAligned, true);
+});
+
+test('pickups: the acceptance journey, A with a 3-beat pickup copied exactly into an 8-bar A′', () => {
+  // A = 19 beats (3-beat pickup + 4 bars), A′ = 32 beats starting on a downbeat.
+  const beats = makeBeats(120, { pickup: 3 });
+  const sections = [
+    { label: 'A', start_beat: 0, end_beat: 19, repeat_of: null },
+    { label: 'B', start_beat: 19, end_beat: 63, repeat_of: null },
+    { label: 'A′', start_beat: 63, end_beat: 95, repeat_of: 0 },
+    { label: 'C', start_beat: 95, end_beat: 119, repeat_of: null },
+  ];
+  const ctx = setup({ beats, sections });
+  assert.ok(ctx.grid.beats[63].downbeat && !ctx.grid.beats[0].downbeat);
+  put(ctx, [0, 1, 2, 3, 4, 5, 6, 7].map((b) => place(1, b, `c1s${b + 1}`)));
+  const r = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 2, mode: 'exact' });
+  const first = summary(r.events).slice(0, 8);
+  assert.deepEqual(first, [0, 1, 2, 3, 4, 5, 6, 7].map((b) => `1@${63 + b}:c1s${b + 1}`), 'moth er fuck er son of a bitch, in order');
+  assert.deepEqual(summary(r.events).slice(8), [0, 1, 2, 3, 4, 5, 6, 7].map((b) => `1@${82 + b}:c1s${b + 1}`), 'the loop repeats every 19 beats');
+  assert.equal(r.info.dropped, 0);
 });
 
 // Beats with downbeats exactly where listed (mixed meters).
@@ -388,4 +412,50 @@ test('helpers: inSection is half-open and does not clamp; eventsInSection filter
   put(ctx, [place(1, 32, 'c1s1'), place(2, 40, 'c1s1'), place(1, 64, 'c1s1')]);
   assert.equal(eventsInSection(ctx.project, s).length, 2);
   assert.equal(eventsInSection(ctx.project, s, 2).length, 1);
+});
+
+test('Copy rhythm: an R pressed on another voice is still a repeat (repeats are per clip, like the loop)', () => {
+  // Acceptance verify-M6 v1: in C, v1 c1s1@47, key 2, v2 c1s2@48, key 1, R (v1 c1s2@49), Space (v1 c1s3@50).
+  const beats = makeBeats(200);
+  const sections = [
+    { label: 'C', start_beat: 47, end_beat: 51, repeat_of: null },
+    { label: 'C′', start_beat: 115, end_beat: 119, repeat_of: 0 },
+  ];
+  const ctx = setup({ beats, sections });
+  put(ctx, [place(1, 47, 'c1s1'), place(2, 48, 'c1s2'), place(1, 49, 'c1s2'), place(1, 50, 'c1s3')]);
+  const r = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 1, mode: 'rhythm', pointers: { c1: 3 } });
+  assert.deepEqual(summary(r.events), ['1@115:c1s4', '2@116:c1s5', '1@117:c1s5', '1@118:c1s6']);
+  assert.equal(r.pointers.c1, 6);
+  // Copying one voice still reads the repeat from the whole source.
+  const v1 = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 1, mode: 'rhythm', voices: 1, pointers: { c1: 3 } });
+  assert.deepEqual(summary(v1.events), ['1@115:c1s4', '1@117:c1s4', '1@118:c1s5']);
+});
+
+test('holds copy with their events (Copy exactly and Copy rhythm)', () => {
+  const ctx = setup();
+  put(ctx, [{ ...place(1, 0, 'c1s1'), hold: 3 }, place(1, 4, 'c1s2')]);
+  for (const mode of ['exact', 'rhythm']) {
+    const r = propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 2, mode, pointers: { c1: 0 } });
+    assert.equal(r.events[0].pos, 64);
+    assert.equal(r.events[0].hold, 3, mode);
+    assert.equal(r.events[1].hold, undefined);
+  }
+});
+
+test('pickups: where a voice lands does not depend on which voices are copied (review nit)', () => {
+  // A = [0, 19) with a 3-beat pickup; A′ = [63, 95) opens on a downbeat.
+  // Voice 1 has a pickup event, voice 2 only on-bar events.
+  const beats = makeBeats(120, { pickup: 3 });
+  const sections = [
+    { label: 'A', start_beat: 0, end_beat: 19, repeat_of: null },
+    { label: 'B', start_beat: 19, end_beat: 63, repeat_of: null },
+    { label: 'A′', start_beat: 63, end_beat: 95, repeat_of: 0 },
+  ];
+  const ctx = setup({ beats, sections });
+  put(ctx, [place(1, 0, 'c1s1'), place(1, 3, 'c1s2'), place(2, 3, 'c1s3'), place(2, 4, 'c1s4')]);
+  const run = (voices) => summary(propagate({ ...ctx, clips: CLIPS, fromIndex: 0, toIndex: 2, mode: 'exact', voices }).events).filter((s) => +s.split('@')[1].split(':')[0] < 82);
+  const all = run('all');
+  assert.deepEqual(all.filter((s) => s.startsWith('2@')), ['2@66:c1s3', '2@67:c1s4']);
+  assert.deepEqual(run(2), ['2@66:c1s3', '2@67:c1s4'], 'voice 2 alone lands where it does with every voice');
+  assert.deepEqual(run(1), all.filter((s) => s.startsWith('1@')));
 });

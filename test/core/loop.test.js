@@ -127,7 +127,10 @@ test('spec: Hold advances with nothing placed and leaves the beat unassigned', (
   loop.placeNext();
   assert.deepEqual(summary(project), ['1@0:c1s1', '1@2:c1s2']);
   assert.equal(findEvent(project, 1, 1), null);
-  assert.deepEqual(ch.added, []);
+  // Hold wins (owner decision): no new event, but the held placement records it.
+  assert.deepEqual(ch.added, [{ type: 'place', voice: 1, pos: 0, syllable: 'c1s1', hold: 2 }]);
+  assert.deepEqual(ch.removed, [{ type: 'place', voice: 1, pos: 0, syllable: 'c1s1' }]);
+  assert.equal(ch.audition, null);
   assert.equal(loop.state.pointers.c1, 2);
   // Hold is undoable: the cursor steps back.
   loop.undo(); // the second place
@@ -814,4 +817,140 @@ test('random sessions: undo all returns to empty, redo all returns to the end', 
     assert.deepEqual(loop.state.pointers, endState.pointers);
     assert.deepEqual(loop.state.lastUsed, endState.lastUsed);
   }
+});
+
+// ---- Hold wins (owner decision 2026-12-18; acceptance verify-M5) -----------
+
+test('Hold wins: H records the hold on the previous placement; it survives save and reload; undo/redo', () => {
+  const { loop, project, clips, grid, sections } = setup();
+  loop.setCursor(70);
+  loop.placeNext();
+  loop.hold();
+  loop.hold();
+  assert.equal(loop.state.cursor, 73);
+  assert.deepEqual(project.events, [{ type: 'place', voice: 1, pos: 70, syllable: 'c1s1', hold: 3 }]);
+  // project.json keeps it, and a reload plays the same.
+  const back = parseProject(serializeProject(project));
+  assert.equal(back.events[0].hold, 3);
+  assert.deepEqual(validateProject(JSON.parse(serializeProject(project))).warnings, []);
+  const reloaded = new PlacementLoop({ project: back, clips, grid, sections });
+  assert.equal(reloaded.project.events[0].hold, 3);
+  // Undo one H: the hold shrinks back; undo the other: no hold at all.
+  loop.undo();
+  assert.equal(project.events[0].hold, 2);
+  assert.equal(loop.state.cursor, 72);
+  loop.undo();
+  assert.equal(project.events[0].hold, undefined);
+  assert.equal(loop.state.cursor, 71);
+  loop.redo();
+  assert.equal(project.events[0].hold, 2);
+});
+
+test('Hold wins: H after a rest, or on an empty voice, only advances; the hold is per voice', () => {
+  const { loop, project } = setup();
+  const empty = loop.hold();
+  assert.deepEqual(empty.added, []);
+  loop.placeNext(); // 1@1
+  loop.rest(); // 1@2
+  const afterRest = loop.hold();
+  assert.deepEqual(afterRest.added, []);
+  assert.equal(findEvent(project, 1, 1).hold, undefined);
+  loop.setVoice(2);
+  loop.placeNext(); // 2@4
+  loop.setVoice(3);
+  loop.hold(); // voice 3 has nothing: no hold anywhere
+  assert.equal(findEvent(project, 2, 4).hold, undefined);
+  loop.setVoice(2);
+  loop.hold(); // 6 -> 7, but step 5 of voice 2 was never held: nothing
+  assert.equal(findEvent(project, 2, 4).hold, undefined);
+  loop.setCursor(5);
+  loop.hold(); // 5 -> 6: voice 2's placement at 4 holds to 6
+  assert.equal(findEvent(project, 2, 4).hold, 2);
+  // A later H inside an existing hold never shortens it.
+  loop.setCursor(4);
+  const inside = loop.hold();
+  assert.deepEqual(inside.added, []);
+  assert.equal(findEvent(project, 2, 4).hold, 2);
+  // H right at the end of a hold continues it; H with the cursor moved far
+  // past the placement holds nothing (the steps between were never held).
+  loop.setCursor(6);
+  loop.hold();
+  assert.equal(findEvent(project, 2, 4).hold, 3);
+  loop.setCursor(20);
+  const far = loop.hold();
+  assert.deepEqual(far.added, []);
+  assert.equal(findEvent(project, 2, 4).hold, 3);
+  assert.equal(loop.state.cursor, 21);
+});
+
+test('acceptance M6 nit: a number key that makes two clips share a home voice says so', () => {
+  const { loop } = setup({ clips: [exampleClip('c1'), exampleClip('c2')] });
+  assert.equal(loop.setVoice(3).message, 'Voice 3');
+  const ch = loop.setVoice(2);
+  assert.match(ch.message, /^Voice 2, shared with clip c2: Tab no longer separates them/);
+  assert.equal(loop.state.clipVoices.c1, 2, 'still re-homed (spec)');
+});
+
+test('Hold wins: remapPositions scales a hold so it keeps its musical end', () => {
+  const { loop, project, grid } = setup();
+  loop.setCursor(8);
+  loop.placeNext();
+  loop.hold(); // hold 2: to beat 10
+  const r = doubleTempo(grid.beats);
+  loop.remapPositions('double tempo', r.mapPos);
+  assert.deepEqual(project.events, [{ type: 'place', voice: 1, pos: 16, syllable: 'c1s1', hold: 4 }]);
+  loop.undo();
+  assert.deepEqual(project.events, [{ type: 'place', voice: 1, pos: 8, syllable: 'c1s1', hold: 2 }]);
+});
+
+test('Hold wins: H straight after a placement holds even when the step changed in between (review finding)', () => {
+  // Before the fix contiguity used the current step: after [, T or a smaller
+  // step the H recorded nothing.
+  {
+    const { loop, project } = setup();
+    loop.setCursor(70); loop.placeNext(); // cursor 71
+    loop.halveStep();
+    const ch = loop.hold(); // 71 -> 71.5
+    assert.equal(loop.state.cursor, 71.5);
+    assert.equal(findEvent(project, 1, 70).hold, 1.5);
+    assert.deepEqual(ch.added.map((e) => e.hold), [1.5]);
+    loop.hold();
+    assert.equal(findEvent(project, 1, 70).hold, 2);
+  }
+  {
+    const { loop, project } = setup();
+    loop.setCursor(70); loop.placeNext();
+    loop.toggleTriplet();
+    loop.hold();
+    assert.ok(Math.abs(findEvent(project, 1, 70).hold - (1 + 2 / 3)) < 1e-6);
+  }
+  {
+    const { loop, project } = setup();
+    loop.setStep(2); loop.setCursor(70); loop.placeNext(); // cursor 72
+    loop.setStep(1); loop.hold(); // 72 -> 73
+    assert.equal(findEvent(project, 1, 70).hold, 3);
+    // Undo the H, then H again with a smaller step: still contiguous.
+    loop.undo();
+    assert.equal(findEvent(project, 1, 70).hold, undefined);
+    loop.setStep(0.5); loop.hold(); // 72 -> 72.5
+    assert.equal(findEvent(project, 1, 70).hold, 2.5);
+  }
+  {
+    // A tray pick counts as a placement too; a cursor moved away still holds nothing.
+    const { loop, project } = setup();
+    loop.setStep(2); loop.setCursor(10); loop.pick('c1s3'); // cursor 12
+    loop.setStep(0.5); loop.hold();
+    assert.equal(findEvent(project, 1, 10).hold, 2.5);
+    loop.setCursor(20); loop.hold();
+    assert.equal(findEvent(project, 1, 10).hold, 2.5);
+  }
+});
+
+test('Hold wins: after a tempo remap, H right where the placement left the cursor still holds', () => {
+  const { loop, project, grid } = setup();
+  loop.setCursor(8); loop.placeNext(); // cursor 9
+  loop.remapPositions('double tempo', doubleTempo(grid.beats).mapPos); // event 16, cursor 18
+  assert.equal(loop.state.cursor, 18);
+  loop.hold(); // 18 -> 19: the anchor moved with the remap
+  assert.equal(findEvent(project, 1, 16).hold, 3);
 });

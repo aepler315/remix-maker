@@ -130,3 +130,27 @@ test('midiTracks on the Hyrule Castle transcription', { skip: !fs.existsSync(pat
   assert.ok(t.find((x) => x.index === best).notes > 0);
   for (const x of t) if (x.notes) assert.ok(x.lo <= x.hi);
 });
+
+test('barNudgeBeats: a bar is the full bar the offset moves through, never a pickup (M6)', async () => {
+  const { BeatGrid } = await import('../../src/core/grid.js');
+  const { barNudgeBeats } = await import('../../src/ui/screens/mix.js');
+  // A 3-beat pickup, then 4/4 (Hyrule's shape), then one 2/4 bar, then 4/4 again.
+  const down = new Set([3, 7, 11, 15, 17, 21, 25]);
+  const beats = Array.from({ length: 30 }, (_, i) => ({ t: 0.5 * i, downbeat: down.has(i) }));
+  const g = new BeatGrid(beats);
+  assert.equal(g.barAt(2.25).meter, 3, 'the fixture has a 3-beat pickup');
+  assert.equal(barNudgeBeats(g, 2.25, 1), 4, '+bar at 2.25 (in the pickup) moves a 4/4 bar');
+  assert.equal(barNudgeBeats(g, 2.25, -1), 4);
+  assert.equal(barNudgeBeats(g, 0, 1), 4, 'offset 0 sits in the pickup');
+  assert.equal(barNudgeBeats(g, -5, -1), 4, 'before the song');
+  assert.equal(barNudgeBeats(g, 5.25, 1), 4);
+  assert.equal(barNudgeBeats(g, 15, 1), 2, 'the 2/4 bar under the offset');
+  assert.equal(barNudgeBeats(g, 17, -1), 2, '−bar from the downbeat after the 2/4 bar moves back through it');
+  assert.equal(barNudgeBeats(g, 17, 1), 4);
+  assert.equal(barNudgeBeats(null, 3, 1), 4);
+  // +bar then −bar returns to the start, keeping bar phase.
+  const off = 2.25;
+  const up = off + barNudgeBeats(g, off, 1);
+  assert.equal(up, 6.25);
+  assert.equal(up - barNudgeBeats(g, up, -1), off);
+});
