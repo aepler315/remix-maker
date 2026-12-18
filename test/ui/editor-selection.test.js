@@ -93,8 +93,12 @@ test('melodySource: MIDI only when set and giving notes, detected only when chos
   assert.match(MELODY_BUTTON.detected, /rough/);
 });
 
-test('previewTargetArgs: the next-up preview passes the project, so source None reads the Chord target (M6)', () => {
-  const song = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/hyrule_castle.song.json'), 'utf8'));
+test('previewTargetArgs: the next-up preview passes the project, so source None reads the Chord target (M6)', (t) => {
+  if (!fs.existsSync(path.join(ROOT, 'fixtures/clip_c1.json')) || !fs.existsSync(path.join(ROOT, 'fixtures/hyrule_castle.song.json'))) {
+    t.skip('fixtures/ missing (npm run fixtures)');
+    return;
+  }
+  const song =JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/hyrule_castle.song.json'), 'utf8'));
   const clip = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/clip_c1.json'), 'utf8'));
   const syl = clip.syllables.find((s) => Number.isFinite(s.f0_hz) && s.f0_confident !== false);
   const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });

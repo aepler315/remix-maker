@@ -165,9 +165,11 @@ test('pitchTargetIn: a syllable the modes skip takes its ticks alone (shift = ti
   assert.equal(pitchTargetIn(ctx, { mode: 'chord', syllable: syl(0), pos: 1, transpose: 1 }).ticksOnly, false);
 });
 
-test('the review\'s "bitch" case (clip_c1_auto, voiced 0.193): +3 syllable and +2 placement reach the fit job; untouched it stays skipped', async () => {
+test('the review\'s "bitch" case (clip_c1_auto, voiced 0.193): +3 syllable and +2 placement reach the fit job; untouched it stays skipped', async (t) => {
   const fs = await import('node:fs');
-  const clip = JSON.parse(fs.readFileSync(new URL('../../fixtures/clip_c1_auto.json', import.meta.url), 'utf8'));
+  const fx = new URL('../../fixtures/clip_c1_auto.json', import.meta.url);
+  if (!fs.existsSync(fx)) { t.skip('fixtures/ missing (npm run fixtures)'); return; }
+  const clip =JSON.parse(fs.readFileSync(new URL('../../fixtures/clip_c1_auto.json', import.meta.url), 'utf8'));
   const i = clip.syllables.findIndex((x) => x.label === 'bitch');
   assert.ok(i >= 0 && clip.syllables[i].voiced < 0.2, 'fixture: bitch is voiced < 20%');
   const sid = clip.syllables[i].id;

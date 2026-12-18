@@ -21,7 +21,10 @@ function assertValidGrid(b) {
   for (let i = 1; i < b.length; i++) assert.ok(b[i].t - b[i - 1].t >= MIN_BEAT_GAP_S - 1e-12, `beat ${i} keeps its gap`);
 }
 
-const song = JSON.parse(fs.readFileSync(new URL('../../fixtures/hyrule_castle.song.json', import.meta.url), 'utf8'));
+const FX_PATH = new URL('../../fixtures/hyrule_castle.song.json', import.meta.url);
+// fixtures/ is not published (copyrighted audio); skip what needs it.
+const FX_SKIP = !fs.existsSync(FX_PATH) && 'fixtures/ missing (npm run fixtures)';
+const song = FX_SKIP ? null : JSON.parse(fs.readFileSync(FX_PATH, 'utf8'));
 
 test('dragBeat default is a smooth taper that keeps every neighbour offset', () => {
   const b = driftGrid(30);
@@ -54,7 +57,7 @@ test('taperWeight is 0 at the pin, 1 at the dragged beat, smooth between', () =>
   assert.ok(taperWeight(0.01) < 0.001 && taperWeight(0.99) > 0.999, 'flat at both ends');
 });
 
-test('dragBeat taper keeps the fixture grid refinement (the end-drag case)', () => {
+test('dragBeat taper keeps the fixture grid refinement (the end-drag case)', { skip: FX_SKIP }, () => {
   // M4 p2-fix step D: pins up to 308, drag beat 322 +15 ms. Linear moved
   // beat 313 by -42 ms; the taper moves no beat by more than the drag, and in
   // the same direction.
@@ -69,7 +72,7 @@ test('dragBeat taper keeps the fixture grid refinement (the end-drag case)', () 
   assert.ok(Math.abs(lin.beats[313].t - B[313].t) > 0.03, 'Alt (linear) is still the old straight re-spacing');
 });
 
-test('dragBeat taper with no pins: the grid ends stay, nothing moves more than the drag', () => {
+test('dragBeat taper with no pins: the grid ends stay, nothing moves more than the drag', { skip: FX_SKIP }, () => {
   const B = song.beats;
   const d = -0.0387;
   const r = dragBeat(B, 171, B[171].t + d, new Set());
@@ -89,7 +92,7 @@ test('dragBeat taper falls back to linear (with a warning) when it would reorder
   assertValidGrid(r.beats);
 });
 
-test('nudgeBeat moves only the selected beat (M1: a 1 ms nudge re-timed the song)', () => {
+test('nudgeBeat moves only the selected beat (M1: a 1 ms nudge re-timed the song)', { skip: FX_SKIP }, () => {
   const B = song.beats;
   for (const [i, ms] of [[100, 1], [100, -1], [5, 1], [300, 10], [0, -10], [322, 10]]) {
     const r = nudgeBeat(B, i, ms / 1000, new Set());
@@ -113,7 +116,7 @@ test('nudgeBeat clamps at its neighbours and rejects bad input', () => {
   assert.equal(nudgeBeat(b, 1, NaN).warnings.length, 1);
 });
 
-test('snapSpans puts a re-indexed tap region on whole beats (sections tile)', () => {
+test('snapSpans puts a re-indexed tap region on whole beats (sections tile)', { skip: FX_SKIP }, () => {
   // M4 p3-tap step d: tap beats 228-252 12% fast; sections became
   // [227, 245.0256] and [245.0256, 278].
   const B = song.beats;
@@ -140,7 +143,7 @@ test('snapSpans puts a re-indexed tap region on whole beats (sections tile)', ()
   for (const c of chords) assert.ok(Number.isInteger(c.start_beat) && Number.isInteger(c.end_beat) && c.end_beat > c.start_beat);
 });
 
-test('snapSpans after a phase-1 halve: sections tile from beat 0 again', () => {
+test('snapSpans after a phase-1 halve: sections tile from beat 0 again', { skip: FX_SKIP }, () => {
   const B = song.beats.map((b, i) => ({ t: b.t, downbeat: i % 4 === 1 })); // first downbeat on beat 1
   const h = halveTempo(B);
   assert.equal(h.phase, 1);

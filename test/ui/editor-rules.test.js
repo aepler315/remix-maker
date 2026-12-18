@@ -19,10 +19,13 @@ import { formatPosition } from '../../src/core/positions.js';
 import { MELODY_TITLE, MELODY_LABEL } from '../../src/ui/screens/editor/selection.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const song = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/hyrule_castle.song.json'), 'utf8'));
-const grid = new BeatGrid(song.beats);
+const FX_PATH = path.join(ROOT, 'fixtures/hyrule_castle.song.json');
+// fixtures/ is not published (copyrighted audio); skip what needs it.
+const FX_SKIP = !fs.existsSync(FX_PATH) && 'fixtures/ missing (npm run fixtures)';
+const song = FX_SKIP ? null : JSON.parse(fs.readFileSync(FX_PATH, 'utf8'));
+const grid = song && new BeatGrid(song.beats);
 
-test('songEndPos: the song end on the grid, past the last beat line', () => {
+test('songEndPos: the song end on the grid, past the last beat line', { skip: FX_SKIP }, () => {
   const end = songEndPos(grid, song.duration_s);
   assert.ok(end > grid.lastPos, `end ${end} past last beat ${grid.lastPos}`);
   assert.ok(Math.abs(grid.timeAt(end) - song.duration_s) < 1e-6);
@@ -37,7 +40,7 @@ test('clampCursor: never before beat 0 nor past the end (M3: -0.25 placed; 3.3e1
   assert.ok(Number.isNaN(clampCursor(NaN, 300)));
 });
 
-test('offsetTarget: an offset field result is clamped to the song and says so', () => {
+test('offsetTarget: an offset field result is clamped to the song and says so', { skip: FX_SKIP }, () => {
   const third = offsetTarget(10, 1 / 3, 300);
   assert.ok(Math.abs(third.pos - (10 + 1 / 3)) < 1e-8 && third.clamped === null);
   const huge = offsetTarget(10, 99999999999999999999 / 3, 300);
@@ -128,7 +131,7 @@ test('capRatio / capBadge: the limiting stretch and where it goes silent, as ren
   assert.ok(Number.isNaN(capRatio(null)));
 });
 
-test('holdBar / holdText: a recorded hold draws to where the syllable goes silent, not to holdEnd', () => {
+test('holdBar / holdText: a recorded hold draws to where the syllable goes silent, not to holdEnd', { skip: FX_SKIP }, () => {
   const clip = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/clip_c1.json'), 'utf8'));
   const sid = clip.syllables[0].id;
   const planOf = (events, defaults = {}) => {
@@ -188,7 +191,7 @@ test('initialChoice: the note matches the preselected mode (M6: D empty, Blank s
   assert.match(b.note, /starts it blank/);
 });
 
-test('initialChoice on the fixture: the note never claims Copy exactly while Blank is selected', () => {
+test('initialChoice on the fixture: the note never claims Copy exactly while Blank is selected', { skip: FX_SKIP }, () => {
   const s = song.sections;
   for (let k = 1; k < s.length; k++) {
     const sug = suggestSource(s, k, { project: { events: [] } });
