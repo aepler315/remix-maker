@@ -23,7 +23,9 @@
 //   closed    (null)            the open project was closed (deleted, or home)
 
 import { BeatGrid } from '../core/grid.js';
-import { parseProject, serializeProject, clipIdOf } from '../core/project.js';
+import { parseProject, serializeProject, clipIdOf, remapEvent } from '../core/project.js';
+import { snapSpans } from '../core/gridEdit.js';
+import { tempoCurve } from '../analysis/songJson.js';
 import { PlacementLoop } from '../core/loop.js';
 import { buildRenderPlan } from '../core/renderPlan.js';
 import { detectedMelody } from '../core/melody.js';
@@ -170,9 +172,24 @@ export class AppState extends EventTarget {
   }
 
   _rebuildLoop() {
+    const end = this._songEndPos();
     this.loop = PlacementLoop.fromSession
-      ? PlacementLoop.fromSession({ project: this.project, clips: this.clipJsons, grid: this.grid, sections: this.song.sections, session: this.project.session })
-      : new PlacementLoop({ project: this.project, clips: this.clipJsons, grid: this.grid, sections: this.song.sections });
+      ? PlacementLoop.fromSession({ project: this.project, clips: this.clipJsons, grid: this.grid, sections: this.song.sections, session: this.project.session, end })
+      : new PlacementLoop({ project: this.project, clips: this.clipJsons, grid: this.grid, sections: this.song.sections, end });
+  }
+
+  /** The song's end in beats, the loop cursor's upper bound: grid.posAt of
+   *  song.duration_s (or the decoded song's length), else the last beat (the
+   *  editor's songEndPos rule). */
+  _songEndPos() {
+    const g = this.grid;
+    if (!g) return Infinity;
+    const d = this.song?.duration_s || this.songBuffer?.duration;
+    if (Number.isFinite(d) && d > 0) {
+      const p = g.posAt(d);
+      if (Number.isFinite(p)) return Math.max(0, p);
+    }
+    return Number.isFinite(g.lastPos) ? Math.max(0, g.lastPos) : Infinity;
   }
 
   get clipJsons() { return this.clips.map((c) => c.json); }
@@ -241,7 +258,11 @@ export class AppState extends EventTarget {
    * Apply a grid correction from core/gridEdit.js ({ beats, mapPos }).
    * mapPos re-maps every beat position in the song (sections, chords, key
    * regions, melody) and in the project (events, cursor) so nothing moves
-   * musically. Identity maps skip the work.
+   * musically. Identity maps skip the work. After a real map, sections,
+   * chords and key regions are snapped back onto whole beats (gridEdit
+   * snapSpans; sections re-tile 0..last beat), and event holds keep their
+   * musical end (remapEvent). song.tempo_curve is recomputed from the new
+   * beats on every call.
    *
    * The loop is rebuilt, which drops its undo history, on purpose: history
    * entries hold positions from before the remap, so undoing one afterwards
@@ -257,11 +278,18 @@ export class AppState extends EventTarget {
       this.song.chords = this.song.chords.map(span);
       this.song.melody = (this.song.melody || []).map(span);
       if (this.song.key_regions) this.song.key_regions = this.song.key_regions.map(span);
-      this.project.events = this.project.events.map((e) => ({ ...e, pos: map(e.pos) }));
+      // Back on whole beats for every caller (ARCHITECTURE "Sections"): sections
+      // tile beat 0 to the last beat of the new grid; melody notes keep their moments.
+      this.song.sections = snapSpans(this.song.sections, { tile: true, start: 0, end: beats.length - 1 });
+      this.song.chords = snapSpans(this.song.chords);
+      if (this.song.key_regions) this.song.key_regions = snapSpans(this.song.key_regions);
+      // remapEvent keeps a hold's musical end (halve/double rescale it).
+      this.project.events = this.project.events.map((e) => remapEvent(e, map));
       this.project.events.sort((a, b) => a.pos - b.pos || a.voice - b.voice);
       if (this.project.session) this.project.session.cursor = map(this.project.session.cursor ?? 0);
     }
     this.song.beats = beats;
+    this.song.tempo_curve = tempoCurve(beats);
     this.grid = new BeatGrid(beats);
     this._rebuildLoop();
     this.emit('song', { reason });
@@ -295,8 +323,8 @@ export class AppState extends EventTarget {
    */
   setSongField(key, value) {
     this.song[key] = value;
-    if (key === 'beats') this.grid = new BeatGrid(value);
-    if ((key === 'beats' || key === 'sections') && this.loop) this.loop.setGrid(this.grid, this.song.sections);
+    if (key === 'beats') { this.grid = new BeatGrid(value); this.song.tempo_curve = tempoCurve(value); }
+    if ((key === 'beats' || key === 'sections' || key === 'duration_s') && this.loop) this.loop.setGrid(this.grid, this.song.sections, this._songEndPos());
     this.emit('song', { reason: key });
   }
 
@@ -367,7 +395,8 @@ export class AppState extends EventTarget {
 
   setMix(patch) {
     const bedBefore = this.bedOrSong;
-    Object.assign(this.project.mix, patch);
+    // A new object, so a reader holding the old one keeps a consistent snapshot.
+    this.project.mix = { ...this.project.mix, ...patch };
     // Switching mix.bed between 'song' and 'file' swaps the backing audio.
     if (this.bedOrSong !== bedBefore) this.emit('bed');
     this.emit('mix', this.project.mix);

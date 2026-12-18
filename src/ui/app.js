@@ -323,7 +323,7 @@ export async function assembleFolder(folder, onStep = () => {}) {
     if (typeof v !== 'string') throw new Error(`${name} is missing`);
     return v;
   };
-  const project = parseProject(text('project.json'));
+  const project = parseProject(text('project.json'), { warnings });
   let song;
   try { song = JSON.parse(text(project.song || 'song.json')); } catch (e) { throw new Error(`song.json: ${e.message}`); }
   const audio = {};

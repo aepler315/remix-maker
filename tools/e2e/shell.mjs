@@ -594,6 +594,85 @@ try {
   c.eq(imp.events, events2, 'imported project has the same events');
   c.eq([imp.title, imp.clips, imp.beats], [after.title, 1, after.beats], 'imported project has the same song and clip');
 
+  // ---- core-state integration (on the imported copy, deleted below) -------------------
+  // Grid undo/redo: a clean halve → undo → redo → undo keeps the history; a
+  // sections array replaced elsewhere (Setup) makes the next undo stale.
+  {
+    await page.click('#topbar .tab[data-screen="grid"]');
+    await waitScreen('grid');
+    await page.waitForSelector('.halve-btn');
+    const dbg = () => t.app(({ app }) => ({ undo: app.current.debug.undo, redo: app.current.debug.redo }));
+    const staleToasts = () => page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].filter((n) => /changed elsewhere/.test(n.textContent)).length);
+    const beats0 = await t.app(({ state }) => state.song.beats.length);
+    await page.click('.halve-btn');
+    const halved = await t.app(({ state }) => ({
+      n: state.song.beats.length,
+      whole: ['sections', 'chords', 'key_regions'].every((k) => (state.song[k] || []).every((o) => Number.isInteger(o.start_beat) && Number.isInteger(o.end_beat))),
+      curve: state.song.tempo_curve?.length ?? 0,
+    }));
+    c.ok(halved.n < beats0 && halved.whole, `halve leaves every span on whole beats (${JSON.stringify(halved)})`);
+    c.ok(halved.curve > 0, `halve recomputes the tempo curve (${halved.curve} bars)`);
+    await page.click('.undo-btn');
+    await page.click('.redo-btn');
+    await page.click('.undo-btn');
+    const clean = await dbg();
+    c.eq([clean.undo.length, clean.redo.length, await staleToasts()], [0, 1, 0], 'grid halve → undo → redo → undo keeps the history');
+    c.eq(await t.app(({ state }) => state.song.beats.length), beats0, 'the undo restored the beats');
+    await page.click('.redo-btn');
+    await t.app(({ state }) => state.setSongField('sections', state.song.sections.map((o) => ({ ...o }))));
+    await page.click('.undo-btn');
+    const stale = await dbg();
+    c.eq([stale.undo.length, stale.redo.length], [0, 0], 'sections replaced elsewhere: the grid history is cleared, not replayed');
+    c.ok(await staleToasts() >= 1, 'and the grid says its undo history was cleared');
+  }
+
+  // Toasts at 1366x768: at most two in full, top right under the top bar.
+  {
+    await page.setViewportSize(SMALL);
+    await page.click('#topbar .tab[data-screen="editor"]');
+    await waitScreen('editor');
+    const box = await page.evaluate(async () => {
+      const { toast } = await import('/src/ui/dom.js');
+      for (let i = 1; i <= 5; i++) toast(`stack test ${i}`, 'info', 8000);
+      await new Promise((r) => setTimeout(r, 50));
+      const all = [...document.querySelectorAll('#toasts .toast')];
+      const full = all.filter((n) => n.getBoundingClientRect().height > 12);
+      const rects = all.map((n) => n.getBoundingClientRect()).filter((r) => r.height > 0);
+      return {
+        full: full.map((n) => n.textContent),
+        top: Math.min(...rects.map((r) => r.top)),
+        bottom: Math.max(...rects.map((r) => r.bottom)),
+        right: Math.max(...rects.map((r) => r.right)),
+      };
+    });
+    await snap('shell-toasts-1366');
+    c.ok(box.full.length <= 2 && box.full.at(-1) === 'stack test 5', `at most two toasts shown in full, the newest last (${JSON.stringify(box.full)})`);
+    c.ok(box.top >= 44 && box.bottom < 768 / 2 && box.right > 1366 - 40, `the toast stack sits top right under the top bar (${JSON.stringify(box)})`);
+    await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((n) => n.remove()));
+    await page.setViewportSize(BIG);
+  }
+
+  // A hand-edited mix level is repaired on open and the user is told.
+  {
+    const id = imp.id;
+    // Closed first: home alone keeps the project open (and autosaving).
+    await t.app(({ app }) => app.closeProject());
+    await waitScreen('home');
+    await t.app(async ({ state }, pid) => {
+      const store = state.services.store;
+      const f = await store.load(pid);
+      const pj = JSON.parse(f.files['project.json']);
+      pj.mix.song_gain_db = null;
+      await store.save({ id: pid, name: f.name, files: { ...f.files, 'project.json': JSON.stringify(pj) } }, { touch: false });
+    }, id);
+    await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((n) => n.remove()));
+    await openFromHome('Hyrule remix (2)');
+    await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((n) => /mix\.song_gain_db/.test(n.textContent)), null, { timeout: 5000 }).catch(() => {});
+    const seen = await page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].map((n) => n.textContent));
+    c.ok(seen.some((x) => /mix\.song_gain_db null is not a number of dB/.test(x)), `opening warns about the repaired mix level (${JSON.stringify(seen)})`);
+    c.eq(await t.app(({ state }) => state.project.mix.song_gain_db), 0, 'the repaired level is the default');
+  }
+
   // ---- delete through the confirm dialog ------------------------------------------------
   async function deleteProject(name) {
     await page.click('#topbar .home-btn');

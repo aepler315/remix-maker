@@ -520,8 +520,11 @@ export default function create(state, app) {
     },
   }).dispose);
 
+  // The next step of the journey (UI.md tabs: Song · Clips · Setup · Editor), as the Song screen's 'Next: Clips →'.
+  const nextBtn = h('button.btn.primary.small.next-btn', { onclick: () => app.show('setup'), title: 'Choose the pitch and length defaults next (the Setup tab)' }, 'Next: Setup →');
+
   const el = h('section.screen.clips-screen', null,
-    h('div.clips-bar', null, picker, addBtn, h('span.spacer'), placedChip),
+    h('div.clips-bar', null, picker, addBtn, h('span.spacer'), placedChip, nextBtn),
     addPanel,
     empty,
     h('div.clips-tools', null,

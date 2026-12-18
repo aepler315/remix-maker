@@ -672,3 +672,14 @@ test('Hold wins: a hold never shortens a Stretch syllable below its natural leng
     assert.equal(filled.endReason, 'hold');
   }
 });
+
+test('plan entries carry the clip\'s sample rate (the stretch cap counts in it)', () => {
+  const ctx = setup();
+  const [e44] = plan(ctx, [place(1, 4, 'c1s1')]);
+  assert.equal(e44.sampleRate, 44100);
+  const [e48] = buildRenderPlan({ project: ctx.project, song: ctx.song, clips: [{ ...CLIP1, sample_rate: 48000 }], grid: ctx.grid });
+  assert.equal(e48.sampleRate, 48000);
+  const { sample_rate: _drop, ...noRate } = CLIP1;
+  const [eNone] = buildRenderPlan({ project: ctx.project, song: ctx.song, clips: [noRate], grid: ctx.grid });
+  assert.equal(eNone.sampleRate, 44100, 'no sample_rate: 44.1 kHz, as assembleFolder decodes it');
+});

@@ -32,7 +32,7 @@ test('createProject: spec defaults and a home voice per clip', () => {
   assert.equal(p.version, PROJECT_VERSION);
   assert.equal(p.song, 'song.json');
   assert.deepEqual(p.clips, ['clip_c1.json', 'clip_c2.json']);
-  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'stretch', fill: 1, formant_preserve: true, step: 1 });
+  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'stretch', fill: 1, formant_preserve: true, step: 1, semitones: 0, cents: 0 });
   assert.deepEqual(p.events, []);
   assert.deepEqual(p.mix, { bed: 'song', bed_file: null, song_gain_db: 0, vocal_gain_db: 0, duck_db: 3 });
   assert.equal(p.melody.confidence_threshold, 0.35);
@@ -315,4 +315,26 @@ test('hold: normalizeEvent keeps a positive hold on a place event and drops a ba
   assert.equal(holdEnd({ pos: 4, hold: 2 }), 6);
   assert.equal(holdEnd({ pos: 4 }), null);
   assert.deepEqual(remapEvent({ type: 'place', voice: 1, pos: 4, syllable: 'c1s1', hold: 2 }, (x) => x * 2), { type: 'place', voice: 1, pos: 8, syllable: 'c1s1', hold: 4 });
+});
+
+// ---- Manual default offset (defaults.semitones / cents) ---------------------
+
+test('effectiveSettings: a Manual default offset reaches the render settings; an override wins', () => {
+  const p = parseProject({ defaults: { pitch_mode: 'manual', semitones: 5, cents: -20 }, events: [] });
+  const ev = { type: 'place', voice: 1, pos: 0, syllable: 'c1s1' };
+  assert.deepEqual([effectiveSettings(p, ev).semitones, effectiveSettings(p, ev).cents], [5, -20]);
+  const o = effectiveSettings(p, { ...ev, override: { semitones: 2 } });
+  assert.deepEqual([o.semitones, o.cents], [2, -20], 'override semitones wins, default cents stays');
+  assert.equal(effectiveSettings(p, { ...ev, override: { semitones: 0 } }).semitones, 0, 'an explicit 0 override wins over the default');
+  assert.equal(effectiveSettings({}, ev).semitones, 0, 'no defaults: 0');
+});
+
+test('parseProject/validateProject: a non-numeric default offset falls back to 0 with a warning', () => {
+  const warnings = [];
+  const p = parseProject({ defaults: { semitones: 'x', cents: null }, events: [] }, { warnings });
+  assert.deepEqual([p.defaults.semitones, p.defaults.cents], [0, 0]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /defaults\.semitones "x" is not a number/);
+  assert.match(validateProject({ version: PROJECT_VERSION, events: [], defaults: { cents: 'a' } }).warnings.join('\n'), /defaults\.cents/);
+  assert.deepEqual(parseProject({ events: [] }).defaults.semitones, 0);
 });

@@ -4,7 +4,8 @@
 //   bed source ─► session bed gain (solo) ─► duck gain (automation) ─► song gain ─┐
 //   vocal sources ─► per-source gain (cuts) ─► session vocal gain (solo) ─┐       │
 //   auditions ─────────────────────────────────────────────────────────────┴► vocal gain ─► limiter ─► trim ─┤
-//   metronome clicks ─► click gain ──────────────────────────────────────────────────────────────────────────┴► master
+//   metronome and scheduleClicks clicks ─► session click gain ─► click gain ─────────────────────────────────┴► master
+//   auditionChord oscillators ─► chord gain ─────────────────────────────────────────────────────────────────────► master
 //   master ─► master limiter ─► master trim ─► destination
 //
 // Scheduling is a lookahead scheduler: a 25 ms timer schedules every source
@@ -347,6 +348,19 @@ function clickBuffer(ctx, freq, amp) {
   return buf;
 }
 
+/** Fade a gain to 0 over CUT_FADE_S from now and stop its sources just after (ended ones are ignored). */
+function fadeStop(ctx, gain, nodes) {
+  const now = ctx.currentTime;
+  try {
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setValueAtTime(gain.gain.value, now);
+    gain.gain.linearRampToValueAtTime(0, now + CUT_FADE_S);
+  } catch { /* disconnected */ }
+  for (const n of nodes) {
+    try { n.stop(now + CUT_FADE_S + 0.001); } catch { /* ended */ }
+  }
+}
+
 function compressor(ctx) {
   const c = ctx.createDynamicsCompressor();
   c.threshold.value = -1;
@@ -391,6 +405,7 @@ export class PreviewEngine extends EventTarget {
     this.tracing = false;
     this.trace = [];
     this.lastAudition = null;
+    this.lastChordAudition = null;
   }
 
   /** The AudioContext, created on first use (so no autoplay warning before the user acts). */
@@ -744,8 +759,105 @@ export class PreviewEngine extends EventTarget {
       old.gain.gain.linearRampToValueAtTime(0, calledAt + CUT_FADE_S);
       try { old.node.stop(calledAt + CUT_FADE_S + 0.001); } catch { /* ended */ }
     }
-    const info = { calledAt, when: calledAt, duration: buffer.duration / 2 ** (detune / 1200), detuneCents: detune, sampleRate: buffer.sampleRate, length: buffer.length };
+    const info = {
+      calledAt, when: calledAt, duration: buffer.duration / 2 ** (detune / 1200), detuneCents: detune, sampleRate: buffer.sampleRate, length: buffer.length,
+      /** Fade this audition out now (CUT_FADE_S); harmless once it has ended. */
+      stop: () => {
+        const i = this._auditions.indexOf(rec);
+        if (i >= 0) this._auditions.splice(i, 1);
+        fadeStop(ctx, g, [node]);
+      },
+    };
     this.lastAudition = info;
+    return info;
+  }
+
+  /**
+   * Metronome clicks at song times on the current play session's click bus
+   * (click gain, then the master limiter, like the metronome), e.g. a
+   * count-in before the song starts. Times map through the session's first
+   * pass, so they line up with the bed at the start play really used; times
+   * already past are skipped. Stopping playback stops them too.
+   * @param {Array<number|{t: number, downbeat?: boolean}>} songTimes
+   * @returns {{ times: number[], when: number[], downbeats: boolean[], stop: () => void }|null} null when
+   *   nothing is playing; downbeats[i] says whether click i got the downbeat sound
+   */
+  scheduleClicks(songTimes) {
+    const s = this._session;
+    if (!s) return null;
+    const ctx = this._ctx;
+    if (!this._clicks) this._clicks = { down: clickBuffer(ctx, 1760, 0.9), beat: clickBuffer(ctx, 1175, 0.6) };
+    const pass = s.clock.pass(0);
+    const now = ctx.currentTime;
+    const times = [], when = [], downbeats = [], nodes = [];
+    for (const x of songTimes || []) {
+      const t = typeof x === 'number' ? x : +x?.t;
+      if (!Number.isFinite(t)) continue;
+      const at = s.clock.ctxAt(pass, t);
+      if (at < now) continue;
+      const src = ctx.createBufferSource();
+      const down = typeof x === 'object' && !!x?.downbeat;
+      src.buffer = down ? this._clicks.down : this._clicks.beat;
+      src.connect(s.clickOut);
+      src.start(at);
+      s.clicks.add(src);
+      src.onended = () => { s.clicks.delete(src); src.disconnect(); };
+      nodes.push(src);
+      times.push(t);
+      when.push(at);
+      downbeats.push(down);
+    }
+    return {
+      times, when, downbeats,
+      stop: () => {
+        for (const n of nodes) {
+          try { n.stop(); } catch { /* ended */ }
+          s.clicks.delete(n);
+        }
+      },
+    };
+  }
+
+  /**
+   * A short chord now on the master bus (master limiter and trim, not the
+   * vocal bus, so it neither ducks nor is ducked): triangle oscillators at
+   * the MIDI notes, `cents` tuning applied, a 20 ms attack, held to `holdS`,
+   * released by `durationS`. Never waits on anything.
+   * @param {number[]} midi
+   * @param {{ cents?: number, level?: number, holdS?: number, durationS?: number }} [opts]
+   * @returns {{ calledAt: number, when: number, duration: number, midi: number[], stop: () => void }|null}
+   */
+  auditionChord(midi, { cents = 0, level = 0.22, holdS = 0.6, durationS = 1.1 } = {}) {
+    const notes = (midi || []).filter((m) => Number.isFinite(m));
+    if (!notes.length) return null;
+    const ctx = this.resume();
+    const calledAt = ctx.currentTime;
+    const at = calledAt + 0.02;
+    const c = Number.isFinite(cents) ? cents : 0;
+    // exponentialRampToValueAtTime throws for a target <= 0, so a level of 0
+    // (or a bad one) becomes the ramp floor (silent) instead of a RangeError
+    // after the gain is already on the master bus.
+    level = Number.isFinite(level) ? Math.max(1e-4, level) : 0.22;
+    const out = ctx.createGain();
+    out.gain.setValueAtTime(0.0001, at);
+    out.gain.exponentialRampToValueAtTime(level, at + 0.02);
+    out.gain.setValueAtTime(level, at + holdS);
+    out.gain.exponentialRampToValueAtTime(0.0001, at + durationS);
+    out.connect(this._master);
+    const oscs = [];
+    for (const m of notes) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = 440 * 2 ** ((m + c / 100 - 69) / 12);
+      osc.connect(out);
+      osc.start(at);
+      osc.stop(at + durationS + 0.05);
+      oscs.push(osc);
+    }
+    let left = oscs.length;
+    for (const osc of oscs) osc.onended = () => { osc.disconnect(); if (--left === 0) out.disconnect(); };
+    const info = { calledAt, when: at, duration: durationS, midi: notes, cents: c, stop: () => fadeStop(ctx, out, oscs) };
+    this.lastChordAudition = info;
     return info;
   }
 

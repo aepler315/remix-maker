@@ -44,14 +44,14 @@ import {
 } from '../../../core/positions.js';
 import { findEvent, putEvent, removeEvent, voicesInUse } from '../../../core/project.js';
 import { suggestSource, propagate, applyPropagation, eventsInSection } from '../../../core/propagate.js';
-import { detectedMelody } from '../../../core/melody.js';
+import { resolveMelodyNotes } from '../../../core/melody.js';
 import { BlockLayer, drawGhost } from './blocks.js';
 import { laneVoices, laneHeights } from './lanes.js';
 import { Tray } from './tray.js';
 import { Inspector } from './inspector.js';
 import { PropagationBar } from './propagation.js';
-import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE } from './selection.js';
-import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus } from './rules.js';
+import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE, MELODY_BUTTON } from './selection.js';
+import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus, capBadge, warningList } from './rules.js';
 import { clipIdOf } from '../../../core/project.js';
 
 loadCss(new URL('./editor.css', import.meta.url));
@@ -116,7 +116,7 @@ export default function create(state, app) {
     fitted: new WeakSet(),   // plan entries whose fitted render is ready
     fittedKeys: new Set(),   // their keys, for the frame between a plan change and the recount
     fitPlan: null,
-    fitCounts: { fitted: 0, total: 0, visFitted: 0, visTotal: 0 },
+    fitCounts: { fitted: 0, total: 0, visFitted: 0, visTotal: 0, capped: 0 },
     fitTimer: 0,
     fitAt: 0,
     warmed: false,
@@ -319,6 +319,7 @@ export default function create(state, app) {
       colorOf, labelOf, colors: ui.colors,
       selected: ui.sel, dimKey: ui.drag?.moved && ui.drag.kind === 'place' ? ui.drag.key : null,
       isFitted: state.services.renderer ? isFitted : null,
+      cappedOf: state.services.renderer?.cappedFor ? cappedOf : null,
     });
     if (plan !== ui.fitPlan) scheduleFitCount();
     // Keep the visible entries fitted; after the frame, so it never delays a paint.
@@ -342,6 +343,11 @@ export default function create(state, app) {
     return ui.fitPlan !== state.plan && ui.fittedKeys.has(e.key);
   }
 
+  /** The engine's stretch cap for an entry (renderer.cappedFor, memoised there), or null. */
+  function cappedOf(e) {
+    try { return state.services.renderer?.cappedFor?.(e) ?? null; } catch { return null; }
+  }
+
   /** Recount fitted entries off the frame (bufferFor can shape a cached render). */
   function scheduleFitCount() {
     if (ui.fitTimer) return;
@@ -355,7 +361,7 @@ export default function create(state, app) {
     if (!r || !state.isOpen) return;
     const plan = state.plan || [];
     const fitted = new WeakSet(), keys = new Set();
-    let n = 0, total = 0;
+    let n = 0, total = 0, capped = 0;
     for (const e of plan) {
       if (e.missing) continue;
       // An entry the renderer cannot render (no clip audio) is not counted.
@@ -364,17 +370,19 @@ export default function create(state, app) {
       try { b = r.bufferFor(e); } catch { b = null; }
       total++;
       if (b) { n++; fitted.add(e); keys.add(e.key); }
+      if (cappedOf(e)?.capped) capped++;
     }
     let vf = 0, vt = 0;
     for (const e of blocks.visible) { if (e.missing) continue; vt++; if (fitted.has(e)) vf++; }
-    const changed = ui.fitPlan !== plan || ui.fitCounts.fitted !== n || ui.fitCounts.total !== total;
+    const changed = ui.fitPlan !== plan || ui.fitCounts.fitted !== n || ui.fitCounts.total !== total || ui.fitCounts.capped !== capped;
     ui.fitted = fitted;
     ui.fittedKeys = keys;
     ui.fitPlan = plan;
-    ui.fitCounts = { fitted: n, total, visFitted: vf, visTotal: vt };
-    const st = fitStatus({ fitted: n, total }, { fitted: vf, total: vt });
+    ui.fitCounts = { fitted: n, total, visFitted: vf, visTotal: vt, capped };
+    const st = fitStatus({ fitted: n, total, capped }, { fitted: vf, total: vt });
     if (fitChip.textContent !== st.text) fitChip.textContent = st.text;
     fitChip.dataset.state = st.state;
+    fitChip.dataset.capped = String(capped);
     fitChip.title = st.title;
     if (changed) view?.invalidateStatic();
   }
@@ -844,7 +852,10 @@ export default function create(state, app) {
         for (const [id, i] of Object.entries(r.pointers)) lp.setPointer(id, i);
         // R repeats the last syllable the copy placed, as if it had been typed.
         const last = lastPlacedByClip(r.events, clipIdOf);
-        for (const [id, sid] of Object.entries(last)) if (id in lp.lastUsed) lp.lastUsed[id] = sid;
+        for (const [id, sid] of Object.entries(last)) {
+          if (typeof lp.setLastUsed === 'function') lp.setLastUsed(id, sid);
+          else if (id in lp.lastUsed) lp.lastUsed[id] = sid;
+        }
       }
     });
     for (const w of r.warnings) toast(w, 'warn', 5000);
@@ -1003,11 +1014,12 @@ export default function create(state, app) {
     if (key !== ui.hoverKey) {
       ui.hoverKey = key;
       if (hit.kind === 'place') {
-        const ws = ref.warnings || [];
+        const badge = capBadge(cappedOf(ref));
+        const ws = warningList(badge, ref.warnings);
         const pitch = ref.pitch && !ref.pitch.skipped ? ` · ${ref.pitch.shift >= 0 ? '+' : '−'}${Math.abs(ref.pitch.shift).toFixed(1)} st` : '';
         fill(tip,
           h('div.tip-head', null, h('strong', null, labelOf(ref.syllableId)), h('span.muted', null, ` ${ref.syllableId} · voice ${ref.voice}`)),
-          h('div.num', null, `${formatPosition(ref.pos)}${pitch}${ref.missing ? '' : ` · ${ref.lengthMode} ${ref.stretch.toFixed(2)}×`}`),
+          h('div.num', null, `${formatPosition(ref.pos)}${pitch}${ref.missing ? '' : ` · ${ref.lengthMode} ${ref.stretch.toFixed(2)}×`}${ref.holdEnd != null && !ref.missing ? ' · held (H)' : ''}`),
           ws.length ? h('ul.tip-warn', null, ws.map((w) => h('li', null, w))) : null);
         tip.classList.toggle('has-warn', ws.length > 0);
       } else {
@@ -1106,7 +1118,7 @@ export default function create(state, app) {
     melodyBtn.classList.toggle('active', ui.overlay);
     // Spec "Pitch": detected notes are the rough source and must read that way.
     const msrc = melodySource(state);
-    const mtext = msrc === 'midi' ? 'Melody (MIDI)' : 'Melody (rough)';
+    const mtext = MELODY_BUTTON[msrc];
     if (melodyBtn.textContent !== mtext) melodyBtn.textContent = mtext;
     melodyBtn.dataset.source = msrc;
     melodyBtn.title = `Show the melody notes over the waveform (read-only). ${MELODY_TITLE[msrc]}`;
@@ -1131,7 +1143,8 @@ export default function create(state, app) {
   function refreshNotes() {
     if (!view) return;
     if (!ui.overlay) { view.setNotes(null); return; }
-    const notes = state.melodyNotes?.length ? state.melodyNotes : detectedMelody(state.song);
+    // As the plan reads them: no notes unless the source is "detected" or a loaded MIDI.
+    const notes = resolveMelodyNotes({ project: state.project, song: state.song, midiNotes: state.melodyNotes });
     view.setNotes(notes);
   }
 
@@ -1407,12 +1420,14 @@ export default function create(state, app) {
           kind: b.kind, voice: b.ref.voice, pos: b.ref.pos, key: b.kind === 'place' ? b.ref.key : null,
           syllable: b.kind === 'place' ? b.ref.syllableId : null, x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, warn: b.warn,
           warnings: b.kind === 'place' ? [...(b.ref.warnings || [])] : [],
+          holdEnd: b.kind === 'place' ? (b.ref.holdEnd ?? null) : null,
+          cap: b.kind === 'place' ? (capBadge(cappedOf(b.ref)) || null) : null,
         })),
         blockStats: { ...blocks.stats },
         propagation: prop.visible ? { toIndex: prop.toIndex, mode: prop.mode, from: Number(prop.from.value), activeOnly: prop.activeOnly.checked, note: prop.note.textContent, side: prop.el.classList.contains('left') ? 'left' : 'right' } : null,
         pendingOffer: ui.offerPending,
         dismissed: [...ui.dismissed],
-        fit: { ...ui.fitCounts, text: fitChip.textContent, state: fitChip.dataset.state || 'none', pendingDrawn: blocks.stats.pending },
+        fit: { ...ui.fitCounts, text: fitChip.textContent, state: fitChip.dataset.state || 'none', pendingDrawn: blocks.stats.pending, cappedDrawn: blocks.stats.capped, holdsDrawn: blocks.stats.holds },
         audioWarm: ui.warmed,
         zoomFromVi: ui.zoomFromVi,
         offsetMessage: offsetErr.textContent,

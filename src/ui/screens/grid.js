@@ -26,11 +26,11 @@ import { TimelineView } from '../canvas/timeline.js';
 import { peaksOf } from '../canvas/peaks.js';
 import { BeatGrid, canonicalPos } from '../../core/grid.js';
 import { clipIdOf } from '../../core/project.js';
+import { countInClicks } from '../../audio/countIn.js';
 import {
   shiftGrid, halveTempo, doubleTempo, setDownbeat, dragBeat, nudgeBeat as nudgeOne, replaceRegion, inferMeter, snapSpans,
   LONG_PAUSE_BEATS,
 } from '../../core/gridEdit.js';
-import { START_DELAY_S } from '../../audio/preview.js';
 
 loadCss(new URL('./grid.css', import.meta.url));
 
@@ -529,9 +529,12 @@ export default function create(state, app) {
   function undo() {
     const e = undoStack[undoStack.length - 1];
     if (!e) { flash('Nothing to undo on the grid'); return; }
-    if (state.song.beats !== e.afterBeats) { staleHistory(); return; }
+    if (state.song.beats !== e.afterBeats || spansMoved(e.spansAfter)) { staleHistory(); return; }
     undoStack.pop();
     applyState({ beats: e.beforeBeats, map: e.inverse, linear: e.linear && { a: 1 / e.linear.a, b: -e.linear.b / e.linear.a }, pins: e.pinsBefore, bpm: e.bpmBefore, verified: e.verifiedBefore, reason: 'grid:undo', spans: e.spansBefore });
+    // The arrays the undo left (equal in content to spansBefore), so redo's
+    // identity check sees exactly what this step installed.
+    if (e.spansBefore) e.spansBefore = readSpans();
     redoStack.push(e);
     flash(`Undid ${e.label}`);
     renderUi();
@@ -540,11 +543,12 @@ export default function create(state, app) {
   function redo() {
     const e = redoStack[redoStack.length - 1];
     if (!e) { flash('Nothing to redo on the grid'); return; }
-    if (state.song.beats !== e.beforeBeats) { staleHistory(); return; }
+    if (state.song.beats !== e.beforeBeats || spansMoved(e.spansBefore)) { staleHistory(); return; }
     redoStack.pop();
     // The forward map again: the inverse put every position back exactly, so
     // this lands on the same values the edit produced the first time.
     applyState({ beats: e.afterBeats, map: e.map, linear: e.linear, pins: e.pinsAfter, bpm: e.bpmAfter, verified: e.verifiedAfter, reason: 'grid:redo', spans: e.spansAfter });
+    if (e.spansAfter) e.spansAfter = readSpans();
     undoStack.push(e);
     flash(`Redid ${e.label}`);
     renderUi();
@@ -561,6 +565,18 @@ export default function create(state, app) {
       readoutEl.classList.remove('flash');
       if (readoutEl.textContent === text) readoutEl.textContent = '';
     }, 1800);
+  }
+
+  /**
+   * True when the song's sections, chords or key regions are no longer the
+   * arrays a history entry left (another screen, e.g. Setup, replaced them),
+   * so undoing or redoing it would overwrite that edit. Entries without a
+   * map record no spans (null) and skip the check.
+   */
+  function spansMoved(sp) {
+    if (!sp) return false;
+    const s = state.song;
+    return s.sections !== sp.sections || s.chords !== sp.chords || (s.key_regions ?? null) !== (sp.key_regions ?? null);
   }
 
   function staleHistory() {
@@ -679,50 +695,30 @@ export default function create(state, app) {
     renderUi();
   }
 
-  // ---- count-in clicks and chord audition (own nodes on the preview's context) ----
+  // ---- count-in clicks and chord audition (through the preview's buses) ----
 
-  let countIn = { nodes: [], times: [] };
-  function audioCtx(tr) {
-    try { return tr?.preview?.ctx || null; } catch { return null; }
+  let countIn = { handle: null, times: [] };
+  function previewOf(tr) {
+    try { return tr?.preview || null; } catch { return null; }
   }
 
   /** Clicks on the count-in beats that fall before the song starts (song time < 0). */
   function scheduleCountIn(tr, from, p0) {
-    const ctx = audioCtx(tr);
-    const g = state.grid;
-    const times = [];
-    for (let k = Math.ceil(g.posAt(from) - 1e-6); k < p0 - 1e-6; k++) {
-      const t = g.timeAt(k);
-      if (t >= from - 1e-6 && t < 0) times.push(t);
-    }
-    countIn = { nodes: [], times };
-    if (!ctx || !times.length) return;
-    // The preview's pass starts START_DELAY_S after play() at the start the
-    // transport really used (it may pad earlier for a lead-in); the music
-    // also runs through the master limiter's delay, which these clicks skip.
-    const start = Number.isFinite(tr._opts?.from) ? tr._opts.from : from;
-    const lat = Number.isFinite(tr.preview?.vocalLatency) ? tr.preview.vocalLatency : 0;
-    const c0 = ctx.currentTime + START_DELAY_S + lat;
-    for (const t of times) {
-      const at = c0 + (t - start);
-      if (at < ctx.currentTime) continue;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.frequency.value = 1500;
-      gain.gain.setValueAtTime(0.0001, at);
-      gain.gain.exponentialRampToValueAtTime(0.35, at + 0.002);
-      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(at);
-      osc.stop(at + 0.06);
-      osc.onended = () => { osc.disconnect(); gain.disconnect(); };
-      countIn.nodes.push(osc);
-    }
+    const clicks = countInClicks(state.grid, from, p0);
+    countIn = { handle: null, times: clicks.map((x) => x.t) };
+    const pv = previewOf(tr);
+    if (!clicks.length || typeof pv?.scheduleClicks !== 'function') return;
+    // The preview maps song times through the pass it is playing, so the
+    // clicks land on the start the transport really used, on the click bus
+    // (click gain and master limiter, the bed's own delay). Beats on a bar
+    // line (the grid's bar pattern carried back before the song) get the
+    // downbeat click.
+    countIn.handle = pv.scheduleClicks(clicks);
   }
 
   function stopCountIn() {
-    for (const n of countIn.nodes) { try { n.stop(); } catch { /* already stopped */ } }
-    countIn.nodes = [];
+    countIn.handle?.stop();
+    countIn.handle = null;
   }
 
   const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
@@ -740,9 +736,9 @@ export default function create(state, app) {
   }
 
   let lastChordAudition = null;
-  /** A short triad for one chord (root in octave 3, the song's tuning applied). */
+  let chordSound = null;
+  /** A short triad for one chord (root in octave 3, the song's tuning applied), on the preview's master bus. */
   function auditionChord(c) {
-    const ctx = audioCtx(transport());
     const pc = rootPc(c.root);
     lastChordAudition = { name: chordName(c), start_beat: c.start_beat, midi: [] };
     flash(`${chordName(c)} · beats ${c.start_beat}–${c.end_beat}`);
@@ -750,26 +746,15 @@ export default function create(state, app) {
     const root = 48 + pc;
     const notes = [root, root + (c.quality === 'min' ? 3 : 4), root + 7, root + 12];
     lastChordAudition.midi = notes;
-    if (!ctx) return;
-    try { if (ctx.state !== 'running') ctx.resume().catch(() => {}); } catch { /* ignore */ }
+    const pv = previewOf(transport());
+    if (typeof pv?.auditionChord !== 'function') return;
     const cents = Number.isFinite(state.song?.tuning_cents) ? state.song.tuning_cents : 0;
-    const at = ctx.currentTime + 0.02;
-    const out = ctx.createGain();
-    out.gain.setValueAtTime(0.0001, at);
-    out.gain.exponentialRampToValueAtTime(0.22, at + 0.02);
-    out.gain.setValueAtTime(0.22, at + 0.6);
-    out.gain.exponentialRampToValueAtTime(0.0001, at + 1.1);
-    out.connect(ctx.destination);
-    for (const m of notes) {
-      const osc = ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.value = 440 * 2 ** ((m + cents / 100 - 69) / 12);
-      osc.connect(out);
-      osc.start(at);
-      osc.stop(at + 1.15);
-      osc.onended = () => osc.disconnect();
-    }
-    setTimeout(() => out.disconnect(), 1400);
+    chordSound = pv.auditionChord(notes, { cents });
+  }
+
+  function stopChord() {
+    chordSound?.stop();
+    chordSound = null;
   }
 
   function chordAt(pos) {
@@ -1434,6 +1419,7 @@ export default function create(state, app) {
   function unmount() {
     // The click audition belongs to this screen; leaving it stops the sound.
     if (transport()?.playing) stopPlay();
+    stopChord();
     clearTimeout(replayTimer);
     clearTimeout(flashTimer);
     view.setPlayheadSource(null);
@@ -1468,6 +1454,7 @@ export default function create(state, app) {
       get spots() { return spots.map((s) => ({ ...s })); },
       get playOpts() { return playOpts && { ...playOpts }; },
       get countIn() { return countIn.times.slice(); },
+      get countInScheduled() { return countIn.handle ? { times: countIn.handle.times.slice(), when: countIn.handle.when.slice(), downbeats: countIn.handle.downbeats.slice() } : null; },
       get chordLabels() { return chordLabels.map((c) => ({ ...c })); },
       get lastChordAudition() { return lastChordAudition && { ...lastChordAudition }; },
       auditionChordAt: (pos) => { const c = chordAt(pos); if (c) auditionChord(c); return !!c; },

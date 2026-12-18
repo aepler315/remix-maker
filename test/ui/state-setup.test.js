@@ -161,10 +161,9 @@ test('a Manual default offset is stored on project.defaults', () => {
   clearTimeout(state._saveTimer);
 });
 
-// Needs src/core/project.js effectiveSettings to read defaults.semitones/cents
-// (contract issue raised by the setup track). Skipped until that lands, so it
-// documents the expected behaviour without failing this track's run.
-test('a Manual default offset reaches effectiveSettings (core change pending)', { skip: effectiveSettings({ defaults: { semitones: 1 } }, {}).semitones !== 1 && 'needs project.js effectiveSettings to read defaults.semitones/cents' }, () => {
+// project.js effectiveSettings reads defaults.semitones/cents (contract issue
+// raised by the setup track, landed by core).
+test('a Manual default offset reaches effectiveSettings', () => {
   const s = effectiveSettings({ defaults: { pitch_mode: 'manual', semitones: 5, cents: -20 } }, { type: 'place', voice: 1, pos: 0, syllable: 'c1s1' });
   assert.deepEqual([s.semitones, s.cents], [5, -20]);
   const o = effectiveSettings({ defaults: { semitones: 5 } }, { override: { semitones: 2 } });

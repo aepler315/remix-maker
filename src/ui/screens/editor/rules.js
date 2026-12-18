@@ -115,18 +115,99 @@ export const SMALL_LABEL = 9 / 11;
 
 /**
  * The fitting status line: how many of the placements render as the fitted
- * audio and how many still play the instant detuned preview.
- * @param {{ fitted: number, total: number }} all every placement of the plan
+ * audio and how many still play the instant detuned preview, and how many
+ * hit the engine's stretch cap (renderer.cappedFor: silent after a point).
+ * @param {{ fitted: number, total: number, capped?: number }} all every placement of the plan
  * @param {{ fitted: number, total: number }} [vis] the ones in view
- * @returns {{ text: string, state: 'none'|'pending'|'done', title: string }}
+ * @returns {{ text: string, state: 'none'|'pending'|'done', title: string, capped: number }}
  */
 export function fitStatus(all, vis = null) {
-  if (!all || !all.total) return { text: '', state: 'none', title: '' };
+  if (!all || !all.total) return { text: '', state: 'none', title: '', capped: 0 };
   const pending = all.total - all.fitted;
-  const title = 'Placements play the instant (detuned) preview until their fitted render is ready. Hatched blocks are still fitting.';
-  if (!pending) return { text: `Fitted ${all.total}/${all.total}`, state: 'done', title };
+  const capped = Math.max(0, Math.floor(all.capped || 0));
+  let title = 'Placements play the instant (detuned) preview until their fitted render is ready. Hatched blocks are still fitting.';
+  const cap = capped ? ` · ${capped} capped` : '';
+  if (capped) title += ` ${capped} placement${capped === 1 ? ' is' : 's are'} longer than the engine will stretch: ${capped === 1 ? 'it goes' : 'they go'} silent before the end of the slot (the darkened end of the block).`;
+  if (!pending) return { text: `Fitted ${all.total}/${all.total}${cap}`, state: 'done', title, capped };
   const inView = vis && vis.total ? ` · ${vis.total - vis.fitted} in view` : '';
-  return { text: `Fitting ${all.fitted}/${all.total}${inView}`, state: 'pending', title };
+  return { text: `Fitting ${all.fitted}/${all.total}${inView}${cap}`, state: 'pending', title, capped };
+}
+
+/**
+ * The engine's limiting stretch for a capped entry, from renderer.cappedFor's
+ * { audibleSec, wantSec, renderedSec, ratio }: ratio is the requested stretch
+ * of the engine segment (want / segIn), and the segment rendered renderedSec
+ * of the want, so the cap is ratio · rendered / want (want measured from the
+ * segment start, which is audibleSec − renderedSec into the render).
+ * @returns {number} NaN when it cannot be told
+ */
+export function capRatio(c) {
+  if (!c) return NaN;
+  const segStart = c.audibleSec - c.renderedSec;
+  const want = c.wantSec - segStart;
+  if (!(want > 0) || !Number.isFinite(c.ratio)) return NaN;
+  return c.ratio * (c.renderedSec / want);
+}
+
+/** The cap badge: 'capped at Nx, silent after X s' (X from the entry's audio start), or '' when not capped. */
+export function capBadge(c) {
+  if (!c?.capped) return '';
+  const r = capRatio(c);
+  const n = Number.isFinite(r) ? (r >= 10 ? r.toFixed(0) : r.toFixed(1)) : '?';
+  return `capped at ${n}x, silent after ${Number.isFinite(c.audibleSec) ? c.audibleSec.toFixed(2) : '?'} s`;
+}
+
+/**
+ * The warnings to show for a placement: the editor's cap badge first, and
+ * core's own 'capped at N×, …' line (warnings.js capWarning) dropped when the
+ * badge is shown, so the cap is listed once.
+ * @param {string} badge capBadge() result ('' when not capped)
+ * @param {string[]} [warnings] entry.warnings
+ * @returns {string[]}
+ */
+export function warningList(badge, warnings) {
+  const ws = Array.isArray(warnings) ? warnings : [];
+  if (!badge) return [...ws];
+  return [badge, ...ws.filter((w) => !/^capped at\b/.test(String(w)))];
+}
+
+/**
+ * The geometry of a recorded hold (H) on a placement's block, in song seconds.
+ * The bar runs from the anchor to where the syllable actually goes silent
+ * (soundEnd, else audioEnd): a hold shorter than the natural Stretch body
+ * keeps the natural length, so the sound runs past the recorded hold, and a
+ * hard rest still cuts it. holdEnd (beats) is only the recorded hold: tHold
+ * marks it.
+ * @param {object} entry plan entry
+ * @param {{ timeAt: (pos: number) => number }} grid
+ * @returns {{ tStart: number, tEnd: number, tHold: number, past: boolean }|null}
+ *   past: the sound runs on past the recorded hold
+ */
+export function holdBar(entry, grid) {
+  if (!entry || entry.missing || entry.holdEnd == null || !grid) return null;
+  const tHold = grid.timeAt(entry.holdEnd);
+  const tEnd = entry.soundEnd ?? (entry.truncateAt != null && entry.truncateAt < entry.audioEnd ? entry.truncateAt : entry.audioEnd);
+  if (!Number.isFinite(tHold) || !Number.isFinite(tEnd)) return null;
+  return { tStart: entry.anchorTime, tEnd, tHold, past: tEnd > tHold + 1e-3 };
+}
+
+/**
+ * The inspector's hold line for a held placement, or '' without a hold.
+ * @param {{ pos: number, hold?: number }} event
+ * @param {object|null} entry its plan entry
+ * @param {{ timeAt: (pos: number) => number }|null} grid
+ * @param {(pos: number) => string} fmtPos
+ */
+export function holdText(event, entry, grid, fmtPos) {
+  const h = Number(event?.hold);
+  if (!(h > 0)) return '';
+  const n = String(Math.round(h * 1000) / 1000);
+  const beats = `${n} beat${Math.abs(h - 1) < 1e-9 ? '' : 's'}, to ${fmtPos(event.pos + h)}`;
+  const bar = entry && grid ? holdBar(entry, grid) : null;
+  if (!bar) return beats;
+  if (entry.endReason === 'hard-rest' && bar.tEnd < bar.tHold - 1e-3) return `${beats}, cut by a hard rest`;
+  if (bar.past) return `${beats}, sounds on: the natural length is longer`;
+  return beats;
 }
 
 /**

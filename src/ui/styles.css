@@ -144,11 +144,17 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 canvas { display: block; }
 
 /* ---- Toasts ---- */
-#toasts { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 1000; pointer-events: none; }
+/* Toasts sit top-right under the 44 px top bar, clear of the tables and hint
+   bars at the bottom of the screens (1366x768). At most the two newest show
+   in full; the next two older collapse to slim bars, anything older is hidden
+   until the newer ones time out. dom.js toast() appends, so newest is last. */
+#toasts { position: fixed; right: 16px; top: 52px; bottom: auto; display: grid; gap: 6px; z-index: 1000; pointer-events: none; max-width: min(420px, calc(100vw - 32px)); }
+#toasts > .toast:nth-last-child(n+3) { height: 4px; padding: 0; overflow: hidden; color: transparent; font-size: 0; box-shadow: none; opacity: .7; }
+#toasts > .toast:nth-last-child(n+5) { display: none; }
 .toast { background: var(--panel-2); border: 1px solid var(--line-2); border-left: 3px solid var(--accent); padding: 8px 14px; border-radius: var(--radius); box-shadow: 0 6px 24px rgba(0, 0, 0, .4); transition: opacity .35s, transform .35s; max-width: 420px; }
 .toast.warn { border-left-color: var(--warn); }
 .toast.error { border-left-color: var(--bad); }
-.toast.out { opacity: 0; transform: translateY(6px); }
+.toast.out { opacity: 0; transform: translateY(-6px); }
 
 /* ---- Modal ---- */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(5, 7, 10, .6); display: grid; place-items: center; z-index: 500; }

@@ -1,6 +1,8 @@
 // Warning badges. The tool warns and never blocks (spec Goals): a 3-octave
 // shift, an 8x stretch or 40 stacked voices all render, each with a badge.
 
+import { fitSegmentOf } from '../engine/rubberband.js';
+
 /** Shifts beyond this many semitones (either way) get a badge. */
 export const SHIFT_WARN_SEMITONES = 12;
 /** Stretch ratios outside [STRETCH_MIN, STRETCH_MAX] get a badge. */
@@ -30,6 +32,45 @@ export function stretchWarning(ratio) {
   if (ratio >= STRETCH_MIN - EPS && ratio <= STRETCH_MAX + EPS) return null;
   const text = ratio >= 10 ? trimNum(ratio, 0) : trimNum(ratio, 2);
   return `stretch ${text}×`;
+}
+
+/**
+ * The engine's stretch cap for one plan entry, with the engine's own
+ * arithmetic (engine/rubberband.js fitSegmentOf, as the renderer's fitCapOf):
+ * the body after the anchor stretches at most MAX_SEGMENT_RATIO / max(1,
+ * 2^(shift/12)) times, within an output budget of at most MAX_ENGINE_SECONDS
+ * shared with the tail extension. A longer request fades out and is silent
+ * from there. Lengths are the fit job's: leadIn + renderBody (crossfade tail
+ * included) out of leadIn + naturalBody; audibleSec counts from audioStart.
+ * @param {{ naturalBody: number, renderBody?: number, bodyOut?: number, leadIn?: number, shift?: number, sampleRate?: number }} e
+ * @returns {{ capped: boolean, cap: number, audibleSec: number, wantSec: number }|null}
+ */
+export function stretchCap({ naturalBody, renderBody, bodyOut, leadIn = 0, shift = 0, sampleRate = 44100 } = {}) {
+  const want = Number.isFinite(renderBody) ? renderBody : bodyOut;
+  if (!(naturalBody > 0) || !Number.isFinite(want) || want <= 0 || !(sampleRate > 0)) return null;
+  const sr = sampleRate;
+  const lead = Number.isFinite(leadIn) && leadIn > 0 ? leadIn : 0;
+  const leadN = Math.round(lead * sr);
+  const n = leadN + Math.max(1, Math.round(naturalBody * sr));
+  const seg = fitSegmentOf({
+    samples: { length: n }, sampleRate: sr, leadIn: leadN, bodyOut: Math.max(1, Math.round(want * sr)),
+    semitones: Number.isFinite(shift) ? shift : 0, quality: 'preview',
+  });
+  if (!seg) return null;
+  return {
+    capped: !!seg.capped,
+    cap: seg.segIn > 0 ? seg.segOut / seg.segIn : 1,
+    audibleSec: seg.keep / sr,
+    wantSec: seg.outLen / sr,
+  };
+}
+
+/** `'capped at 250×, silent after 9.3 s'` for an entry past the engine's stretch cap, else null. */
+export function capWarning(entry) {
+  const c = stretchCap(entry);
+  if (!c?.capped) return null;
+  const n = c.cap >= 10 ? trimNum(c.cap, 0) : trimNum(c.cap, 2);
+  return `capped at ${n}×, silent after ${trimNum(c.audibleSec, 1)} s`;
 }
 
 /** `'16 voices stacked'` from STACK_WARN_VOICES simultaneously sounding voices, else null. */
@@ -121,6 +162,11 @@ export function planWarnings(plan) {
     }
     const r = stretchWarning(e.stretch);
     if (r) w.push(r);
+    const c = capWarning({
+      naturalBody: e.naturalBody, renderBody: e.renderBody, bodyOut: e.bodyOut, leadIn: e.leadIn,
+      shift: e.pitch && !e.pitch.skipped ? e.pitch.shift : 0, sampleRate: e.sampleRate > 0 ? e.sampleRate : 44100,
+    });
+    if (c) w.push(c);
     const k = stackWarning(stacks[i]);
     if (k) w.push(k);
     out[i] = w;

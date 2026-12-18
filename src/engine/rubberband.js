@@ -57,13 +57,13 @@ export const PROCESS_BLOCK = 1024;
 /** Largest numerator and denominator of the snapped pitch scale (0 disables snapping). */
 export const PITCH_MAX_TERM = 4096;
 /** Smallest body the engine is asked for: a 0-1 sample body makes R3 log "outhop calculated as: 0". */
-const MIN_ENGINE_BODY = 4;
+export const MIN_ENGINE_BODY = 4;
 /** Samples retrieved per retrieve() call. */
 const RETRIEVE_CHUNK = 16384;
 /** A render whose engine output falls short by more than this is an engine fault. */
 const SHORTFALL_TOLERANCE = 32;
 /** Shortest stretched segment (samples at 48 kHz or below) R3 renders to full length; see the header. */
-const TAIL_GUARD = 4096;
+export const TAIL_GUARD = 4096;
 /** Shortest tail extension (samples at 48 kHz or below). 1,024 recovers as much as 2,048 or 4,096 on 100-300 ms bodies at 3-19x (.smoke/engine/tail-extend.mjs). */
 export const TAIL_EXTEND = 1024;
 /** Shortest stretch of input the tail mirror reflects (ms); a shorter body borrows the end of its lead-in. */
@@ -90,12 +90,14 @@ export const MAX_TAIL_OVERHEAD = 4;
  * 18.5 s. A longer request stops there, fades over CAP_FADE_MS and is silent
  * to its exact length; lastRender.capped and lastRender.segOut report it (the
  * renderer and UI must surface it: docs/engine-trial.md, "Stretch cap").
- * The cap keeps each render under 512, but not the transition on a reused
- * stretcher: after a capped +12 st render (time ratio ~352x, pitch scale 2),
- * the next job's time ratio briefly meets the old pitch scale (~704x) and R3
- * logs the inhop warning once. The output is still bit-identical to a fresh
- * render (.smoke/fix/review-engine-doc/reuse-after-cap.mjs); setting the
- * pitch scale before the time ratio on reuse would avoid the log line.
+ * The cap keeps each render under 512, and so does the transition on a
+ * reused stretcher: rubberband_reset() keeps the old ratio and scale, so a
+ * reused stretcher is set back to time ratio 1 before the new pitch scale and
+ * then the new ratio. Setting either one first would briefly pair it with the
+ * old other one (after a capped +12 st render, time ratio ~352x x the old
+ * pitch scale 2 = ~704x; after a capped 0 st render at ~500x, the new scale 2
+ * x 500 = ~1000x) and R3 would log the inhop warning. The output was
+ * bit-identical either way (.smoke/integ/engine-audio/hashes.mjs).
  */
 export const MAX_SEGMENT_RATIO = 500;
 /** Fade (ms) before the silence that fills a capped stretch. */
@@ -268,6 +270,71 @@ function checkJob(job) {
 }
 
 /**
+ * The segment arithmetic of renderFit for a job, without rendering: which
+ * part of the input stretches, how much of it the engine renders and whether
+ * that hits the stretch cap (lastRender.capped). renderFit uses exactly these
+ * numbers, so a caller can predict the cap (renderer fitCapOf) with no
+ * mirrored constants. Pure; never touches the engine.
+ *
+ * @param {object} job a renderFit job (samples only need a length)
+ * @returns {{ engine: boolean, capped: boolean, segStart: number, segIn: number, segOut: number, keep: number,
+ *   outLen: number, leadIn: number, semitones: number, cfg?: object, scale?: number, pin?: boolean, extend?: boolean,
+ *   ext?: number, total?: number, want?: number, engineLen?: number, ratio?: number, maxProcess?: number, block?: number }|null}
+ *   engine: false for the fast paths (empty, identity copy), where nothing
+ *   stretches. segStart: first input sample of the stretched segment (the
+ *   anchor when pinned, else 0); segIn / segOut: its input / rendered length;
+ *   keep: engine samples copied to the output (the rest is silence when capped).
+ *   null when the job has no sample length or sample rate.
+ */
+export function fitSegmentOf(job) {
+  const n = job?.samples?.length;
+  const sr = job?.sampleRate;
+  if (!Number.isInteger(n) || !(sr > 0) || !Number.isFinite(sr)) return null;
+  const leadIn = Math.min(n, Math.max(0, Math.round(+job.leadIn || 0)));
+  const bodyOut = Math.max(0, Math.round(+job.bodyOut || 0));
+  const outLen = leadIn + bodyOut;
+  const semitones = roundSemitones(job.semitones);
+  if (outLen === 0 || n === 0 || (outLen === n && semitones === 0)) {
+    return { engine: false, capped: false, segStart: 0, segIn: n, segOut: outLen, keep: outLen, outLen, leadIn, semitones };
+  }
+  const cfg = resolveEngineConfig(job);
+  const scale = pitchScaleFor(semitones, cfg.pitchSnap ?? PITCH_MAX_TERM);
+  const bodyIn = n - leadIn;
+  // Pin only when there is both a lead-in and a body to keep apart; otherwise
+  // the even stretch is already the right map. (`pin: false` exists so the
+  // trial can show what the map prevents.)
+  const pin = cfg.pin !== false && leadIn > 0 && bodyIn > 0;
+  // The stretched segment: the body when pinned, else the whole clip. It and
+  // its tail extension render at one ratio; the engine is asked for at least
+  // MIN_ENGINE_BODY samples of it and at most the budget (header); the result
+  // is trimmed or filled to exactly outLen.
+  const segStart = pin ? leadIn : 0;
+  const segIn = n - segStart;
+  const srScale = Math.max(1, sr / 48000);
+  // tail: 'zero' (the old zero guard, no extension past it) exists only so the
+  // trial can show what the extension prevents.
+  const extend = cfg.tail !== 'zero';
+  const guard = Math.ceil(TAIL_GUARD * srScale);
+  const ext = extend ? Math.max(guard - segIn, Math.ceil((cfg.tailExtend ?? TAIL_EXTEND) * srScale)) : Math.max(0, guard - segIn);
+  const total = n + ext;
+  const want = Math.max(outLen - segStart, MIN_ENGINE_BODY);
+  const budget = Math.max(segIn + ext, Math.min(MAX_ENGINE_SECONDS * sr, Math.max(ENGINE_FLOOR_SECONDS * sr, MAX_TAIL_OVERHEAD * want)));
+  const segOut = Math.min(want, Math.floor((segIn * MAX_SEGMENT_RATIO) / Math.max(1, scale)), Math.floor((budget * segIn) / (segIn + ext)));
+  const capped = outLen - segStart > segOut;
+  const segRatio = segOut / segIn;
+  const engineLen = segStart + Math.round((segIn + ext) * segRatio);
+  const ratio = engineLen / total;
+  const localRatio = Math.max(1, ratio, segRatio);
+  const block = Math.min(PROCESS_BLOCK, total);
+  const maxProcess = Math.ceil(block * localRatio);
+  const keep = Math.min(outLen, segStart + segOut); // engine samples copied out
+  return {
+    engine: true, capped, segStart, segIn, segOut, keep, outLen, leadIn, semitones,
+    cfg, scale, pin, extend, ext, total, want, engineLen, ratio, maxProcess, block,
+  };
+}
+
+/**
  * Fits one syllable: pitch shift by `semitones` (formants preserved unless
  * `formantPreserve === false`) and stretch so the output is exactly
  * `leadIn + bodyOut` samples long, with input sample `leadIn` (the anchor)
@@ -283,56 +350,24 @@ export function renderFit(rb, job) {
   checkJob(job);
   const samples = job.samples;
   const n = samples.length;
-  const leadIn = Math.min(n, Math.max(0, Math.round(+job.leadIn)));
-  const bodyOut = Math.max(0, Math.round(+job.bodyOut));
-  const outLen = leadIn + bodyOut;
-  const semitones = roundSemitones(job.semitones);
+  const seg = fitSegmentOf(job);
+  const { outLen, leadIn } = seg;
   rb.counters.renders++;
   rb.lastRender = null;
 
   const out = new Float32Array(outLen);
   if (outLen === 0 || n === 0) return out;
   // Identity: natural length, no shift. A copy, so callers may own the result.
-  if (outLen === n && semitones === 0) {
+  if (!seg.engine) {
     out.set(samples);
     rb.counters.identity++;
     return out;
   }
 
-  const cfg = resolveEngineConfig(job);
+  const { cfg, scale, pin, extend, segStart, ext, total, capped, segOut, engineLen, ratio, block, maxProcess, keep } = seg;
   const options = engineOptions(cfg, job.formantPreserve !== false);
-  const scale = pitchScaleFor(semitones, cfg.pitchSnap ?? PITCH_MAX_TERM);
-  const bodyIn = n - leadIn;
-  // Pin only when there is both a lead-in and a body to keep apart; otherwise
-  // the even stretch is already the right map. (`pin: false` exists so the
-  // trial can show what the map prevents.)
-  const pin = cfg.pin !== false && leadIn > 0 && bodyIn > 0;
-  // The stretched segment: the body when pinned, else the whole clip. It and
-  // its tail extension render at one ratio; the engine is asked for at least
-  // MIN_ENGINE_BODY samples of it and at most the budget (header); the result
-  // is trimmed or filled to exactly outLen below.
   const sr = job.sampleRate;
-  const segStart = pin ? leadIn : 0;
-  const segIn = n - segStart;
-  const srScale = Math.max(1, sr / 48000);
-  // tail: 'zero' (the old zero guard, no extension past it) exists only so the
-  // trial can show what the extension prevents.
-  const extend = cfg.tail !== 'zero';
   let tail = 'zero';
-  const guard = Math.ceil(TAIL_GUARD * srScale);
-  const ext = extend ? Math.max(guard - segIn, Math.ceil((cfg.tailExtend ?? TAIL_EXTEND) * srScale)) : Math.max(0, guard - segIn);
-  const total = n + ext;
-  const want = Math.max(outLen - segStart, MIN_ENGINE_BODY);
-  const budget = Math.max(segIn + ext, Math.min(MAX_ENGINE_SECONDS * sr, Math.max(ENGINE_FLOOR_SECONDS * sr, MAX_TAIL_OVERHEAD * want)));
-  const segOut = Math.min(want, Math.floor((segIn * MAX_SEGMENT_RATIO) / Math.max(1, scale)), Math.floor((budget * segIn) / (segIn + ext)));
-  const capped = outLen - segStart > segOut;
-  const segRatio = segOut / segIn;
-  const engineLen = segStart + Math.round((segIn + ext) * segRatio);
-  const ratio = engineLen / total;
-  const localRatio = Math.max(1, ratio, segRatio);
-  const block = Math.min(PROCESS_BLOCK, total);
-  const maxProcess = Math.ceil(block * localRatio);
-  const keep = Math.min(outLen, segStart + segOut); // engine samples copied out
 
   // R2 keeps offline state across rubberband_reset(); 'always' exists only so
   // the trial can demonstrate that.
@@ -344,8 +379,12 @@ export function renderFit(rb, job) {
   let inPtr = 0, inChan = 0, outPtr = 0, outChan = 0, fromPtr = 0, toPtr = 0;
   let produced = 0, written = 0;
   try {
-    api.rubberband_set_time_ratio(state, ratio);
+    // A reused stretcher still holds the last job's ratio and scale; going
+    // through ratio 1 keeps ratio x scale inside R3's limit at every step
+    // (MAX_SEGMENT_RATIO). A fresh one starts at 1 and 1.
+    if (!slot.fresh) api.rubberband_set_time_ratio(state, 1);
     api.rubberband_set_pitch_scale(state, scale);
+    api.rubberband_set_time_ratio(state, ratio);
     api.rubberband_set_expected_input_duration(state, total);
     api.rubberband_set_max_process_size(state, maxProcess);
 

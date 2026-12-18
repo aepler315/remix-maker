@@ -88,19 +88,46 @@ export function followSelection(sel, change) {
 }
 
 /**
- * Which melody Melody mode reads (spec "Pitch"): the MIDI when one is set and
- * gives notes, else the detected notes, which the editor must label rough.
+ * Which melody Melody mode reads (spec "Pitch"), as core resolveMelodyNotes
+ * decides it: the MIDI when the source is MIDI and it gives notes; the
+ * detected notes when the source is "detected" (the editor must label them
+ * rough); otherwise none (source None, or MIDI with no notes loaded), and
+ * every Melody placement uses the Chord target ('chord-fallback').
  * @param {object} state AppState-like ({ project, midi, melodyNotes })
- * @returns {'midi'|'detected'}
+ * @returns {'midi'|'detected'|'none'}
  */
 export function melodySource(state) {
   const m = state?.project?.melody;
   const notes = state?.melodyNotes;
-  return m?.source === 'midi' && Array.isArray(notes) && notes.length ? 'midi' : 'detected';
+  if (m?.source === 'midi') return Array.isArray(notes) && notes.length ? 'midi' : 'none';
+  return m?.source === 'detected' ? 'detected' : 'none';
 }
 
-export const MELODY_LABEL = { midi: 'Melody (MIDI)', detected: 'Melody (detected, rough)' };
+export const MELODY_LABEL = { midi: 'Melody (MIDI)', detected: 'Melody (detected, rough)', none: 'Melody (none: Chord)' };
 export const MELODY_TITLE = {
   midi: 'Melody notes from the MIDI file, aligned on the Mix tab',
   detected: 'Melody notes detected from the recording: rough, right on pitch about half the time. Load a MIDI file on the Mix tab for an accurate melody',
+  none: 'No melody notes (source None, or the MIDI file is not loaded), so Melody mode uses the Chord target. Choose the detected melody or load a MIDI file on the Mix tab',
 };
+/** The editor's Melody overlay button text per source. */
+export const MELODY_BUTTON = { midi: 'Melody (MIDI)', detected: 'Melody (rough)', none: 'Melody (none)' };
+
+/**
+ * The pitchTarget() arguments for the inspector's "next (Space)" preview:
+ * the project is passed so a null melodyNotes resolves the way the plan does
+ * (no notes unless the source is "detected").
+ */
+export function previewTargetArgs(state, { mode, syllable, pos, manual }) {
+  return {
+    mode, syllable, pos, song: state.song, melodyNotes: state.melodyNotes ?? null, manual,
+    project: state.project ?? null,
+    confidenceThreshold: state.project?.melody?.confidence_threshold,
+  };
+}
+
+/** Placeholders of the inspector's st and ¢ fields: the project's default offset (Setup, Manual). */
+export function offsetPlaceholders(project) {
+  const d = project?.defaults || {};
+  const f = (v) => (Number.isFinite(v) ? String(v) : '0');
+  return { semis: f(d.semitones), cents: f(d.cents) };
+}

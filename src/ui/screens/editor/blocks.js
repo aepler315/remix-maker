@@ -9,12 +9,16 @@
 // Rests are hatched; hard rests in the warning red. An entry with warnings
 // carries an amber dot (the screen shows the list in a DOM tooltip). A
 // placement whose fitted render is not ready yet (it plays the instant
-// detuned preview) is drawn paler with a dashed bottom edge.
+// detuned preview) is drawn paler with a dashed bottom edge. A recorded hold
+// (H) draws a sustain bar along the block's foot, from the anchor to where
+// the syllable goes silent, with a notch at the recorded hold's end. A
+// placement past the engine's stretch cap is darkened from where its render
+// goes silent (renderer.cappedFor) to the end of its slot.
 //
 // The hit list lives in typed arrays that grow and are reused, so a redraw
 // per keypress allocates nothing per block.
 
-import { labelPlacement } from './rules.js';
+import { labelPlacement, holdBar } from './rules.js';
 
 const INIT_CAP = 256;
 /** A rest block shows the silence up to the next event in its voice, at most this many beats. */
@@ -28,7 +32,7 @@ export class BlockLayer {
     this.refs = [];
     /** Plan entries drawn in the last frame (what renderer.ensure keeps fitted). */
     this.visible = [];
-    this.stats = { blocks: 0, rests: 0, pending: 0, ms: 0 };
+    this.stats = { blocks: 0, rests: 0, pending: 0, holds: 0, capped: 0, ms: 0 };
     this._labelW = new Map();
     this._hatch = new Map();
     this._grow(INIT_CAP);
@@ -122,7 +126,8 @@ export class BlockLayer {
    * @param {{ plan: object[], events: object[], grid: object, lanes: Map<number, {y: number, h: number}>,
    *   colorOf: (clipId: string) => string, labelOf: (sid: string) => string, colors: object,
    *   selected: {voice: number, pos: number}|null, dimKey: string|null,
-   *   isFitted?: (entry: object) => boolean }} o isFitted: false draws the block as still fitting
+   *   isFitted?: (entry: object) => boolean, cappedOf?: (entry: object) => object|null }} o
+   *   isFitted: false draws the block as still fitting; cappedOf: renderer.cappedFor's answer
    */
   draw(ctx, v, o) {
     const t = performance.now();
@@ -135,7 +140,7 @@ export class BlockLayer {
     const sel = o.selected;
     let selRect = null;
     let rests = 0;
-    let pendingN = 0;
+    let pendingN = 0, holdsN = 0, cappedN = 0;
     const fontFull = `600 11px ${colors.font}`, fontSmall = `600 9px ${colors.font}`;
     ctx.textBaseline = 'middle';
     ctx.font = fontFull;
@@ -243,6 +248,33 @@ export class BlockLayer {
         ctx.stroke();
         ctx.setLineDash([]);
       }
+      // Past the stretch cap the render is silent: darken that end of the block.
+      const cap = o.cappedOf ? o.cappedOf(e) : null;
+      if (cap?.capped && Number.isFinite(cap.audibleSec)) {
+        const xs = Math.max(x0, v.timeToX(e.audioStart + cap.audibleSec));
+        if (x1 > xs) {
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = 'rgba(11, 13, 18, 0.62)';
+          ctx.fillRect(xs, y, x1 - xs, hh);
+          ctx.fillStyle = colors.bad;
+          ctx.fillRect(Math.round(xs) - 1, y, 2, hh);
+          ctx.globalAlpha = dim ? 0.35 : 1;
+        }
+        cappedN++;
+      }
+      // A recorded hold: a sustain bar along the foot to where it goes silent.
+      const hb = holdBar(e, grid);
+      if (hb) {
+        const hx0 = Math.max(x0, v.timeToX(hb.tStart)), hx1 = Math.min(x1, v.timeToX(hb.tEnd));
+        const bh = hh >= 14 ? 3 : 2;
+        ctx.globalAlpha = dim ? 0.35 : 1;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        if (hx1 > hx0) ctx.fillRect(hx0, y + hh - bh, hx1 - hx0, bh);
+        ctx.fillRect(Math.max(hx0, hx1 - 2), y + hh - bh - 3, 2, bh + 3);
+        const xh = v.timeToX(hb.tHold);
+        if (xh > hx0 + 2 && xh < hx1 - 2) { ctx.fillStyle = '#0b0d12'; ctx.fillRect(Math.round(xh) - 1, y + hh - bh, 2, bh); }
+        holdsN++;
+      }
       // Anchor tick: where the syllable lands on the grid.
       ctx.fillStyle = overlap ? color : 'rgba(255, 255, 255, 0.9)';
       ctx.fillRect(Math.round(xa) - 1, y, 2, hh);
@@ -285,6 +317,8 @@ export class BlockLayer {
     this.stats.blocks = this.visible.length;
     this.stats.rests = rests;
     this.stats.pending = pendingN;
+    this.stats.holds = holdsN;
+    this.stats.capped = cappedN;
     this.stats.ms = performance.now() - t;
   }
 }

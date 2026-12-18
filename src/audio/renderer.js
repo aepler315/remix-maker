@@ -25,10 +25,7 @@
 
 import { renderLengths, buildRenderPlan } from '../core/renderPlan.js';
 import { putEvent } from '../core/project.js';
-import {
-  fitJobKey, shapeClip, pitchScaleFor, resolveEngineConfig, roundSemitones,
-  TAIL_EXTEND, MAX_ENGINE_SECONDS, ENGINE_FLOOR_SECONDS, MAX_TAIL_OVERHEAD, MAX_SEGMENT_RATIO,
-} from '../engine/rubberband.js';
+import { fitJobKey, shapeClip, fitSegmentOf } from '../engine/rubberband.js';
 
 /** Settled decisions: the job's source id, so fitJobKey never hashes samples. */
 export function sourceKeyOf(entry) {
@@ -113,18 +110,12 @@ export function shapeEntry(entry, raw, sampleRate) {
   return shapeClip(raw, shapeFor(entry, sampleRate));
 }
 
-// renderFit's private constants (src/engine/rubberband.js), mirrored until the
-// engine exports its own cap helper. test/audio/renderer.test.js checks this
-// prediction against renderFit's lastRender.capped.
-const TAIL_GUARD = 4096;
-const MIN_ENGINE_BODY = 4;
-
 /**
  * Whether the engine will hit its stretch cap on this job (renderFit's
  * lastRender.capped): the stretched segment is longer than the engine will
  * render (MAX_SEGMENT_RATIO times its input, or the output budget), so the
  * render stops early, fades out and is filled with silence to its length.
- * Pure; mirrors renderFit's segment and budget arithmetic exactly.
+ * Pure; the arithmetic is the engine's own (rubberband.js fitSegmentOf).
  *
  * @param {object} job a fit job (fitJobFor)
  * @returns {{ capped: boolean, segIn: number, segOut: number, want: number, audibleSamples: number, ratio: number }|null}
@@ -134,31 +125,12 @@ const MIN_ENGINE_BODY = 4;
  *   null for a job that is not valid.
  */
 export function fitCapOf(job) {
-  const n = job?.samples?.length;
-  const sr = job?.sampleRate;
-  if (!Number.isInteger(n) || !(sr > 0)) return null;
-  const leadIn = Math.min(n, Math.max(0, Math.round(+job.leadIn || 0)));
-  const bodyOut = Math.max(0, Math.round(+job.bodyOut || 0));
-  const outLen = leadIn + bodyOut;
-  const semitones = roundSemitones(job.semitones);
-  const none = { capped: false, segIn: n, segOut: outLen, want: outLen, audibleSamples: outLen, ratio: n ? outLen / n : 1 };
-  if (outLen === 0 || n === 0) return none;
-  if (outLen === n && semitones === 0) return none; // identity: a copy
-  const cfg = resolveEngineConfig(job);
-  const scale = pitchScaleFor(semitones, cfg.pitchSnap ?? undefined);
-  const bodyIn = n - leadIn;
-  const pin = cfg.pin !== false && leadIn > 0 && bodyIn > 0;
-  const segStart = pin ? leadIn : 0;
-  const segIn = n - segStart;
-  const srScale = Math.max(1, sr / 48000);
-  const extend = cfg.tail !== 'zero';
-  const guard = Math.ceil(TAIL_GUARD * srScale);
-  const ext = extend ? Math.max(guard - segIn, Math.ceil((cfg.tailExtend ?? TAIL_EXTEND) * srScale)) : Math.max(0, guard - segIn);
-  const want = Math.max(outLen - segStart, MIN_ENGINE_BODY);
-  const budget = Math.max(segIn + ext, Math.min(MAX_ENGINE_SECONDS * sr, Math.max(ENGINE_FLOOR_SECONDS * sr, MAX_TAIL_OVERHEAD * want)));
-  const segOut = Math.min(want, Math.floor((segIn * MAX_SEGMENT_RATIO) / Math.max(1, scale)), Math.floor((budget * segIn) / (segIn + ext)));
-  const capped = outLen - segStart > segOut;
-  return { capped, segIn, segOut, want: outLen - segStart, audibleSamples: Math.min(outLen, segStart + segOut), ratio: segIn ? (outLen - segStart) / segIn : 1 };
+  const seg = fitSegmentOf(job);
+  if (!seg) return null;
+  const { outLen, segStart, segIn, segOut } = seg;
+  const n = job.samples.length;
+  if (!seg.engine) return { capped: false, segIn: n, segOut: outLen, want: outLen, audibleSamples: outLen, ratio: n ? outLen / n : 1 };
+  return { capped: seg.capped, segIn, segOut, want: outLen - segStart, audibleSamples: seg.keep, ratio: segIn ? (outLen - segStart) / segIn : 1 };
 }
 
 /** Length in samples of an entry's final shaped buffer: renderLengths total, cut by a hard rest. */

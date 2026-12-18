@@ -1,8 +1,10 @@
 import { test } from 'node:test';
+import { MAX_SEGMENT_RATIO, MAX_ENGINE_SECONDS } from '../../src/engine/rubberband.js';
 import assert from 'node:assert/strict';
+import { fitCapOf } from '../../src/audio/renderer.js';
 
 import {
-  shiftWarning, stretchWarning, stackWarning, stackCounts, planWarnings,
+  shiftWarning, stretchWarning, stackWarning, stackCounts, planWarnings, capWarning, stretchCap,
   SHIFT_WARN_SEMITONES, STRETCH_MIN, STRETCH_MAX, STACK_WARN_VOICES,
 } from '../../src/core/warnings.js';
 
@@ -109,4 +111,56 @@ test('stackCounts scales: 2,000 entries in a few ms', (t) => {
     assert.equal(counts[i], voices.size, `entry ${i}`);
   }
   assert.ok(ms < 20);
+});
+
+// ---- engine stretch cap (rubberband MAX_SEGMENT_RATIO / MAX_ENGINE_SECONDS) ----
+
+test('capWarning: a stretch past MAX_SEGMENT_RATIO / max(1, 2^(shift/12)) is flagged with where it goes silent', () => {
+  assert.equal(MAX_SEGMENT_RATIO, 500);
+  // 40 ms body asked to fill 30 s: 750x, over 500x.
+  assert.equal(capWarning({ naturalBody: 0.04, renderBody: 30, leadIn: 0.05 }), 'capped at 500×, silent after 20.1 s');
+  // +12 st halves the cap: 250x.
+  assert.equal(capWarning({ naturalBody: 0.04, renderBody: 15, leadIn: 0, shift: 12 }), 'capped at 250×, silent after 10 s');
+  assert.equal(capWarning({ naturalBody: 0.04, renderBody: 15, leadIn: 0, shift: -12 }), null, 'a downward shift does not lower the cap');
+  assert.equal(capWarning({ naturalBody: 0.04, renderBody: 19.9 }), null, 'under the cap');
+  assert.equal(capWarning({ naturalBody: 0, renderBody: 5 }), null, 'an empty body');
+  assert.equal(stretchCap({ naturalBody: 0.04, renderBody: 30, leadIn: 0.05 }).audibleSec.toFixed(2), '20.05');
+});
+
+test('capWarning: a request past MAX_ENGINE_SECONDS is flagged even under the ratio cap', () => {
+  assert.equal(MAX_ENGINE_SECONDS, 60);
+  // The 60 s budget is shared with the tail extension, as in the engine.
+  assert.equal(capWarning({ naturalBody: 0.5, renderBody: 90, leadIn: 0.1 }), 'capped at 115×, silent after 57.4 s');
+  assert.equal(capWarning({ naturalBody: 0.5, renderBody: 50 }), null);
+});
+
+test('planWarnings adds the cap badge next to the stretch badge', () => {
+  const base = { voice: 1, anchorTime: 0, audioStart: 0, audioEnd: 31, naturalBody: 0.04, leadIn: 0.05, bodyOut: 30, renderBody: 30, stretch: 750, pitch: { shift: 0 } };
+  const [w] = planWarnings([base]);
+  assert.deepEqual(w, ['stretch 750×', 'capped at 500×, silent after 20.1 s']);
+  const [skipped] = planWarnings([{ ...base, pitch: { shift: 24, skipped: true } }]);
+  assert.ok(skipped.includes('capped at 500×, silent after 20.1 s'), 'a skipped shift does not count');
+  const [shifted] = planWarnings([{ ...base, pitch: { shift: 12 } }]);
+  assert.ok(shifted.includes('capped at 250×, silent after 10.1 s'));
+});
+
+test('stretchCap matches the renderer\'s fitCapOf (the engine\'s own arithmetic)', () => {
+  const sr = 44100;
+  for (const [body, want, shift, lead] of [[0.037, 18, 0, 0.05], [0.037, 20, 0, 0.05], [0.037, 20, 12, 0.05], [0.5, 90, 0, 0.1], [0.2, 70, 0, 0.05], [0.01, 4, 0, 0.02], [0.08, 60, 7, 0.05]]) {
+    const leadIn = Math.round(lead * sr);
+    const f = fitCapOf({ samples: new Float32Array(leadIn + Math.round(body * sr)), sampleRate: sr, leadIn, bodyOut: Math.round(want * sr), semitones: shift, quality: 'preview' });
+    const c = stretchCap({ naturalBody: body, renderBody: want, leadIn: lead, shift, sampleRate: sr });
+    assert.equal(c.capped, f.capped, `${body}/${want}/${shift}`);
+    assert.ok(Math.abs(c.audibleSec - f.audibleSamples / sr) < 1e-9, `${body}/${want}/${shift}: ${c.audibleSec} vs ${f.audibleSamples / sr}`);
+  }
+});
+
+test('planWarnings counts the cap in the entry\'s own sample rate', () => {
+  // 0.2 s body asked to fill 54 s: capped by the 60 s budget at 44.1 kHz, not at 48 kHz.
+  const base = { voice: 1, anchorTime: 0, audioStart: 0, audioEnd: 54, naturalBody: 0.2, leadIn: 0, bodyOut: 54, renderBody: 54, stretch: 270, pitch: { shift: 0 } };
+  const capped = (w) => w.some((x) => x.startsWith('capped at'));
+  assert.ok(capped(planWarnings([{ ...base, sampleRate: 44100 }])[0]), '44.1 kHz is capped');
+  assert.ok(capped(planWarnings([base])[0]), 'no rate: 44.1 kHz');
+  assert.ok(!capped(planWarnings([{ ...base, sampleRate: 48000 }])[0]), '48 kHz is not');
+  assert.equal(stretchCap({ naturalBody: 0.2, renderBody: 54, sampleRate: 48000 }).capped, false);
 });

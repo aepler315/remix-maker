@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   loadRubberBand, renderFit, shapeClip, fitJobKey, hashSamples, roundSemitones, rationalApprox, pitchScaleFor,
   resolveEngineConfig, engineOptions, ENGINE_PRESETS, PITCH_MAX_TERM, PROCESS_BLOCK, MAX_SEGMENT_RATIO,
-  MAX_ENGINE_SECONDS, ENGINE_FLOOR_SECONDS, MAX_TAIL_OVERHEAD, TAIL_EXTEND,
+  MAX_ENGINE_SECONDS, ENGINE_FLOOR_SECONDS, MAX_TAIL_OVERHEAD, TAIL_EXTEND, TAIL_GUARD, MIN_ENGINE_BODY, fitSegmentOf,
 } from '../../src/engine/rubberband.js';
 import { anchorProbe, probeAnchorErrMs, probeShiftErrCents, cents, f0Track, median } from '../../tools/engine-trial.mjs';
 
@@ -354,6 +354,85 @@ test('reset + reuse (R3) is bit-identical to a fresh instance and re-sets the ke
     });
     if (pass === 1) assert.equal(rb.counters.reused - before, jobs.length);
   }
+});
+
+test('a reused stretcher after a capped render never passes R3\'s ratio limit, in either order (no inhop warning, output unchanged)', async () => {
+  // Integrator fix: rubberband_reset() keeps the old ratio and scale. Setting
+  // the time ratio first paired ~352x with the old +12 st scale 2 (~704x);
+  // setting the scale first would pair a capped 0 st ~500x with scale 2.
+  const rb = await rbPromise;
+  const lead = ms(53), bodyIn = 1632;
+  const x = anchorProbe(lead + bodyIn, lead, SR);
+  const up = job(x, lead, bodyIn * 400, 12);   // capped at 250x, scale 2
+  const flat = job(x, lead, bodyIn * 600, 0);  // capped at 500x, scale 1
+  const fresh = [up, flat].map((j) => hashSamples(renderFit(rb, { ...j, engineConfig: { reuse: false } })));
+  // Every ratio x scale the stretcher holds, call by call, on reused stretchers.
+  const api = rb.api;
+  const cur = new Map();
+  let worst = 0;
+  const wrap = (name, field) => {
+    const real = api[name];
+    api[name] = (st, v) => {
+      const c = cur.get(st) || { ratio: 1, scale: 1 };
+      c[field] = v;
+      cur.set(st, c);
+      worst = Math.max(worst, c.ratio * c.scale);
+      return real.call(api, st, v);
+    };
+    return () => { api[name] = real; };
+  };
+  const undo = [wrap('rubberband_set_time_ratio', 'ratio'), wrap('rubberband_set_pitch_scale', 'scale')];
+  const before = engineLines.length;
+  try {
+    for (const seq of [[up, flat], [flat, up], [up, flat]]) {
+      for (const j of seq) {
+        const y = renderFit(rb, j);
+        assert.equal(rb.lastRender.capped, true);
+        assert.equal(hashSamples(y), fresh[j === up ? 0 : 1], 'a reused render is bit-identical to a fresh one');
+      }
+    }
+  } finally { for (const u of undo) u(); }
+  assert.ok(rb.counters.reused > 0);
+  assert.ok(worst <= 512, `ratio x scale peaked at ${worst.toFixed(1)}`);
+  assert.deepEqual(engineLines.slice(before), [], 'no RubberBand log lines');
+});
+
+test('fitSegmentOf is renderFit\'s own arithmetic (capped, segOut, keep) and exports the guards', async () => {
+  const rb = await rbPromise;
+  assert.equal(TAIL_GUARD, 4096);
+  assert.equal(MIN_ENGINE_BODY, 4);
+  const x = syllable(50, 230);
+  const leadIn = ms(50), bodyIn = x.length - leadIn;
+  const short = anchorProbe(ms(53) + 1632, ms(53), SR);
+  const cases = [
+    job(x, leadIn, bodyIn, 0),                        // identity
+    job(x, leadIn, bodyIn, -5),                       // shift only
+    job(x, leadIn, bodyIn * 3, 2.5),                  // ordinary stretch
+    job(x, 0, x.length * 2, 7),                       // unpinned
+    job(short, ms(53), 1632 * 400, 12),               // ratio cap, pitch-scaled
+    job(short, ms(53), 1632 * 600, 0),                // ratio cap
+    job(anchorProbe(4410, 4310, SR), 4310, 20000, 3), // output budget
+    job(x, leadIn, 1, 0),                             // under MIN_ENGINE_BODY
+    { ...job(x, leadIn, bodyIn * 2, 0), engineConfig: { tail: 'zero' } },
+    { ...job(x, leadIn, bodyIn * 2, 0), sampleRate: 96000 },
+  ];
+  for (const [i, j] of cases.entries()) {
+    const seg = fitSegmentOf(j);
+    const y = renderFit(rb, j);
+    assert.equal(seg.outLen, y.length, `case ${i}: outLen`);
+    const lr = rb.lastRender;
+    assert.equal(seg.engine, !!lr, `case ${i}: engine path`);
+    if (!lr) { assert.equal(seg.capped, false); continue; }
+    assert.equal(seg.capped, lr.capped, `case ${i}: capped`);
+    assert.equal(seg.segOut, lr.segOut, `case ${i}: segOut`);
+    assert.equal(seg.engineLen, lr.expected, `case ${i}: engine length`);
+    assert.equal(seg.ext, lr.pad, `case ${i}: tail extension`);
+    assert.equal(seg.maxProcess, lr.maxProcess, `case ${i}: max process`);
+    assert.equal(seg.segStart, lr.pinned ? j.leadIn : 0, `case ${i}: segStart`);
+    if (seg.capped) assert.ok(y.subarray(seg.keep).every((v) => v === 0), `case ${i}: silent after keep`);
+  }
+  assert.equal(fitSegmentOf(null), null);
+  assert.equal(fitSegmentOf({ samples: new Float32Array(4), sampleRate: 0 }), null);
 });
 
 test('R2 (EngineFaster) stretchers are never reused, because R2 reset is broken', async () => {

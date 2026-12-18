@@ -27,7 +27,9 @@ export const PITCH_MODES = Object.freeze(['chord', 'keysnap', 'melody', 'manual'
 export const LENGTH_MODES = Object.freeze(['stretch', 'overlap']);
 
 export function defaultSettings() {
-  return { pitch_mode: 'chord', length_mode: 'stretch', fill: 1.0, formant_preserve: true, step: 1.0 };
+  // semitones/cents: the Manual default offset (Setup), used when an event's
+  // effective pitch mode is Manual and it has no offset override.
+  return { pitch_mode: 'chord', length_mode: 'stretch', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0 };
 }
 
 /**
@@ -201,8 +203,8 @@ export function effectiveSettings(project, event) {
     length_mode: o.length_mode ?? d.length_mode,
     fill: o.fill ?? d.fill,
     formant_preserve: o.formant_preserve ?? d.formant_preserve,
-    semitones: o.semitones ?? 0,
-    cents: o.cents ?? 0,
+    semitones: o.semitones ?? d.semitones ?? 0,
+    cents: o.cents ?? d.cents ?? 0,
   };
 }
 
@@ -217,6 +219,9 @@ export function validateProject(json) {
   const d = json.defaults || {};
   if (d.pitch_mode && !PITCH_MODES.includes(d.pitch_mode)) errors.push(`unknown pitch_mode ${d.pitch_mode}`);
   if (d.length_mode && !LENGTH_MODES.includes(d.length_mode)) errors.push(`unknown length_mode ${d.length_mode}`);
+  for (const k of ['semitones', 'cents']) {
+    if (d[k] != null && !Number.isFinite(d[k])) warnings.push(`defaults.${k} ${JSON.stringify(d[k])} is not a number: 0 is used`);
+  }
   const seen = new Set();
   for (const [i, e] of events.entries()) {
     if (!e || typeof e !== 'object') { errors.push(`event ${i}: not an object`); continue; }
@@ -268,6 +273,18 @@ export function normalizeMix(mix, warnings = null) {
   return out;
 }
 
+/** Defaults merged over the base; a Manual default offset (semitones/cents)
+ *  that is not a finite number falls back to 0, with a warning. */
+function normalizeDefaults(base, raw, warnings = null) {
+  const out = { ...base, ...(raw && typeof raw === 'object' ? raw : {}) };
+  for (const k of ['semitones', 'cents']) {
+    if (Number.isFinite(out[k])) continue;
+    if (out[k] != null) warnings?.push(`defaults.${k} ${JSON.stringify(out[k])} is not a number: 0 is used`);
+    out[k] = 0;
+  }
+  return out;
+}
+
 export function serializeProject(project) {
   return `${JSON.stringify({ ...project, events: normalizeEvents(project.events) }, null, 2)}\n`;
 }
@@ -285,7 +302,7 @@ export function parseProject(text, { warnings = null } = {}) {
   return {
     ...base,
     ...raw,
-    defaults: { ...base.defaults, ...(raw.defaults || {}) },
+    defaults: normalizeDefaults(base.defaults, raw.defaults, warnings),
     melody: { ...base.melody, ...(raw.melody || {}) },
     mix: normalizeMix(raw.mix, warnings),
     session: { ...base.session, ...(raw.session || {}) },

@@ -130,6 +130,12 @@ function emptyChange(message = null, label = null) {
   return { added: [], removed: [], audition: null, message, label, wrapped: false };
 }
 
+/** A valid song end in beats: finite and >= 0, else no upper bound. */
+function endOf(end) {
+  const e = +end;
+  return Number.isFinite(e) ? Math.max(0, e) : Infinity;
+}
+
 const STATE_KEYS = ['cursor', 'activeClip', 'activeVoice', 'pointers', 'lastUsed', 'clipVoices'];
 
 /**
@@ -140,15 +146,19 @@ const STATE_KEYS = ['cursor', 'activeClip', 'activeVoice', 'pointers', 'lastUsed
 export class PlacementLoop {
   /**
    * @param {{ project: object, clips?: object[], grid?: import('./grid.js').BeatGrid|null,
-   *           sections?: object[], session?: object }} opts
+   *           sections?: object[], session?: object, end?: number }} opts
    *   clips are clip json objects in order; session defaults to project.session.
+   *   end: the song's last position in beats (grid.posAt(song.duration_s));
+   *   setCursor and the advance after Space/R/X/H stay between the song's
+   *   start (see _bound) and end. Omitted: only the lower bound applies.
    */
-  constructor({ project, clips = [], grid = null, sections = [], session } = {}) {
+  constructor({ project, clips = [], grid = null, sections = [], session, end = Infinity } = {}) {
     if (!project || typeof project !== 'object') throw new Error('PlacementLoop needs a project');
     if (!Array.isArray(project.events)) project.events = [];
     this.project = project;
     this.grid = grid;
     this.sections = sections || [];
+    this.end = endOf(end);
     this._undo = [];
     this._redo = [];
     // Hold wins: the cursor a placement (or the H that last held it) left,
@@ -210,7 +220,9 @@ export class PlacementLoop {
     const defStep = +this.project.defaults?.step;
     this.step = clampStep(s.step > 0 ? +s.step : defStep > 0 ? defStep : 1);
     this.triplet = !!s.triplet;
-    this.cursor = Number.isFinite(s.cursor) ? canonicalPos(s.cursor) : 0;
+    // Bounded like setCursor: a session saved with the cursor past the song
+    // end (older held-Space walks) must not open there.
+    this.cursor = this._bound(Number.isFinite(s.cursor) ? s.cursor : 0);
     this.pointers = {};
     this.lastUsed = {};
     this.clipVoices = {};
@@ -242,10 +254,25 @@ export class PlacementLoop {
     this._sync();
   }
 
-  /** After a grid correction: the grid and sections the loop reports against. */
-  setGrid(grid, sections = this.sections) {
+  /** After a grid correction: the grid and sections the loop reports against
+   *  (and, when given, the song's end position in beats). */
+  setGrid(grid, sections = this.sections, end = undefined) {
     this.grid = grid;
     this.sections = sections || [];
+    if (end !== undefined) this.end = endOf(end);
+    this.cursor = this._bound(this.cursor);
+    this._sync();
+  }
+
+  /**
+   * A cursor position kept inside the song: from its start (beat 0, or the
+   * earlier song time 0 when the first beat comes after it, so a pickup
+   * before beat 0 stays reachable) to `end`.
+   */
+  _bound(pos) {
+    const t0 = this.grid ? this.grid.posAt(0) : 0;
+    const lo = Number.isFinite(t0) ? Math.min(0, t0) : 0;
+    return canonicalPos(Math.max(lo, Math.min(this.end, pos)));
   }
 
   /** project.json `session` (plus `last_used`, an addition to the documented shape). */
@@ -363,7 +390,7 @@ export class PlacementLoop {
   }
 
   _advance() {
-    this.cursor = addBeats(this.cursor, this.effectiveStep);
+    this.cursor = this._bound(addBeats(this.cursor, this.effectiveStep));
   }
 
   _advancePointer(clipId, fromIndex) {
@@ -548,6 +575,7 @@ export class PlacementLoop {
     for (const e of entry.removed) putEvent(this.project, e);
     entry.hooks?.undo?.();
     this._restore(entry.before, entry.keys);
+    this.cursor = this._bound(this.cursor);
     this._sounding = entry.before.sounding ?? null;
     this._redo.push(entry);
     this._sync();
@@ -565,6 +593,7 @@ export class PlacementLoop {
     for (const e of entry.added) putEvent(this.project, e);
     entry.hooks?.redo?.();
     this._restore(entry.after, entry.keys);
+    this.cursor = this._bound(this.cursor);
     this._sounding = entry.after.sounding ?? null;
     this._undo.push(entry);
     this._sync();
@@ -579,7 +608,7 @@ export class PlacementLoop {
   /** Click on a beat or a fractional position. @returns the new cursor */
   setCursor(pos) {
     const p = +pos;
-    if (Number.isFinite(p)) this.cursor = canonicalPos(p);
+    if (Number.isFinite(p)) this.cursor = this._bound(p);
     this._sync();
     return this.cursor;
   }
@@ -640,6 +669,19 @@ export class PlacementLoop {
     if (!n) return;
     const i = Math.round(+index);
     this.pointers[clipId] = ((i % n) + n) % n;
+    this._sync();
+  }
+
+  /**
+   * Record the syllable R repeats for a clip (any clip's syllable, as a tray
+   * pick allows), or clear it with null. Unknown ids are ignored. Use inside
+   * applyEdit to make it undoable.
+   */
+  setLastUsed(clipId, syllableId) {
+    if (!this.clipIds.includes(clipId)) return;
+    if (syllableId === null) this.lastUsed[clipId] = null;
+    else if (this._syl.has(syllableId)) this.lastUsed[clipId] = syllableId;
+    else return;
     this._sync();
   }
 

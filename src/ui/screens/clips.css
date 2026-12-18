@@ -14,6 +14,7 @@
 .clip-tab-count { font-size: 11.5px; color: var(--faint); }
 .clip-tab.active .clip-tab-count:not(.warn-text) { color: var(--muted); }
 .clips-bar .placed-chip { white-space: nowrap; }
+.clips-bar .next-btn { flex: none; white-space: nowrap; }
 
 /* ---- add clip ---- */
 .add-panel { display: grid; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }

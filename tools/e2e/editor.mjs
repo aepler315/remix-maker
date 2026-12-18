@@ -26,6 +26,10 @@
 //     the song and stale offset messages clear; inspector numbers clamp and
 //     st/¢ lock outside Manual; the fitting status counts fitted renders; the
 //     last section pair shows the song's tail and a cursor past it;
+//   - integration (2026-12-18): melody source None draws no notes and reads
+//     as the Chord target (preview included), detected reads rough; a hold
+//     (H) draws a sustain bar to where it goes silent and survives nudge,
+//     drag and swap; a placement past the stretch cap is badged and counted;
 //   - screenshots at 1920×1080 and 1366×768 (out/e2e/editor-*.png) with
 //     layout checks; key-to-frame latency and held Space (synthetic auto-repeat
 //     at 30 Hz with ~100 blocks on screen).
@@ -437,7 +441,43 @@ async function main() {
     await t.app(({ state }) => state.services.transport.stop());
     await frames(2);
   }
-  // Melody overlay toggle.
+  // Melody overlay toggle. A new project has no melody source (None): Melody
+  // mode uses the Chord target, the overlay draws no notes and says so.
+  const melodyLabels = () => t.page.evaluate(() => ({
+    btn: document.querySelector('.ed-melody').textContent,
+    src: document.querySelector('.ed-melody').dataset.source,
+    opt: document.querySelector('.in-pitch option[value="melody"]')?.textContent,
+  }));
+  c.eq(await t.app(({ state }) => state.project.melody.source), null, 'the fixture project has no melody source (None)');
+  await t.page.click('.ed-melody');
+  await frames(3);
+  const notesNone = await t.app(({ app }) => app.current.debug.view.stats.notesDrawn);
+  await t.page.click('.ed-melody');
+  await frames(3);
+  c.ok(!notesNone, `source None: the Melody overlay draws no rough notes (${notesNone} drawn)`);
+  let mlabels = await melodyLabels();
+  c.ok(mlabels.src === 'none' && /none/i.test(mlabels.btn) && /chord/i.test(mlabels.opt) && !/rough/i.test(mlabels.btn + mlabels.opt), `source None is labelled as using the Chord target (button "${mlabels.btn}", pitch option "${mlabels.opt}")`);
+  {
+    // The next-up preview reads the project's source: under None, Melody lands on the Chord target.
+    const back = (await snap()).cursor;
+    await t.app(({ state }) => state.setDefaults({ pitch_mode: 'melody' }));
+    await frames(2);
+    const used = new Set();
+    for (const q of [8, 24, 40, 56, 72]) {
+      await t.app(({ state }, x) => state.act('setCursor', x), q);
+      await frames(2);
+      used.add(await t.page.evaluate(() => [...document.querySelectorAll('.ed-inspector dd')].map((x) => x.textContent).find((x) => /st,/.test(x)) || ''));
+    }
+    const texts = [...used];
+    c.ok(texts.some((x) => /chord \(no melody source\)/.test(x)) && texts.every((x) => x === '' || (/chord/.test(x) && !/st, melody/.test(x))), `None: the next (Space) preview uses the Chord target, never the rough melody (${texts.join(' | ')})`);
+    await t.app(({ state }) => state.setDefaults({ pitch_mode: 'chord' }));
+    await t.app(({ state }, x) => state.act('setCursor', x), back);
+    await settle();
+    if ((await dbg()).propagation) await press('Escape');
+  }
+  // Choosing the detected melody: the overlay shows it, labelled rough.
+  await t.app(({ state }) => state.setMelody({ source: 'detected' }));
+  await frames(2);
   await t.page.click('.ed-melody');
   await frames(3);
   const notesOn = await t.app(({ app }) => app.current.debug.view.stats.notesDrawn);
@@ -445,12 +485,11 @@ async function main() {
   await frames(3);
   const notesOff = await t.app(({ app }) => app.current.debug.view.stats.notesDrawn);
   c.ok(notesOn > 0 && !notesOff, `the Melody button overlays the detected melody (${notesOn} notes drawn) and hides it again`);
-  // Spec "Pitch": with no MIDI the melody is the detected one and says so.
-  const mlabels = await t.page.evaluate(() => ({
-    btn: document.querySelector('.ed-melody').textContent,
-    opt: document.querySelector('.in-pitch option[value="melody"]')?.textContent,
-  }));
+  // Spec "Pitch": the detected melody is the rough one and says so.
+  mlabels = await melodyLabels();
   c.ok(/rough/i.test(mlabels.btn) && /detected/i.test(mlabels.opt) && /rough/i.test(mlabels.opt), `detected melody labelled rough (button "${mlabels.btn}", pitch option "${mlabels.opt}")`);
+  await t.app(({ state }) => state.setMelody({ source: null }));
+  await frames(2);
   await press('KeyZ');
   await settle();
   d = await dbg();
@@ -656,6 +695,15 @@ async function main() {
   await frames(1);
   ev = (await snap()).events.find((e) => e.voice === 1 && e.pos === 2);
   c.ok(!ev.override?.pitch_mode && !('semitones' in (ev.override || {})), 'choosing Project default removes the override key');
+  {
+    // Empty st and ¢ fields fall back to the project's default offset (Setup, Manual): the placeholders show it.
+    await t.app(({ state }) => state.setDefaults({ semitones: -3, cents: 25 }));
+    await frames(2);
+    const ph = await t.page.evaluate(() => ({ s: document.querySelector('.in-semis').placeholder, c: document.querySelector('.in-cents').placeholder }));
+    c.eq(ph, { s: '-3', c: '25' }, 'the st and ¢ placeholders show the project default offset');
+    await t.app(({ state }) => state.setDefaults({ semitones: 0, cents: 0 }));
+    await frames(2);
+  }
   c.ok(await t.page.evaluate(() => document.querySelector('.in-semis').disabled && document.querySelector('.in-cents').disabled),
     'outside Manual pitch mode, st and ¢ are locked (they would be stored and do nothing)');
   c.ok(await t.page.evaluate(() => { const el = document.querySelector('.ed-inspector'); return el.scrollHeight <= el.clientHeight + 1; }), '1920: the inspector shows a selection without scrolling');
@@ -830,8 +878,22 @@ async function main() {
     const { propagate } = await import('/src/core/propagate.js');
     return propagate({ project: state.project, song: state.song, grid: state.grid, clips: state.clipJsons, fromIndex: 0, toIndex: 6, mode: 'rhythm', voices: state.loop.activeVoice, pointers: state.loop.pointers });
   });
+  // The copy records lastUsed through the loop's own setter when core has it.
+  const hasSetter = await t.app(({ state }) => {
+    const L = state.loop;
+    if (typeof L.setLastUsed !== 'function') return false;
+    window.__setLastUsedCalls = [];
+    const orig = L.setLastUsed;
+    L.setLastUsed = function (...a) { window.__setLastUsedCalls.push(a); return orig.apply(this, a); };
+    window.__restoreSetLastUsed = () => { delete L.setLastUsed; if (L.setLastUsed !== orig) L.setLastUsed = orig; };
+    return true;
+  });
   await t.page.click('.prop-apply');
   await frames(2);
+  if (hasSetter) {
+    const calls = await t.page.evaluate(() => { const c2 = window.__setLastUsedCalls; window.__restoreSetLastUsed(); return c2; });
+    c.ok(calls.length >= 1 && calls.every((a) => typeof a[0] === 'string'), `Copy rhythm sets lastUsed through loop.setLastUsed (${JSON.stringify(calls)})`);
+  }
   after = await snap();
   const gotA2 = after.events.filter((e) => inSec(e, secs[6]));
   c.eq(gotA2, expectRhythm.events, 'Copy rhythm (voice 1 only) matches core propagate()');
@@ -1131,11 +1193,121 @@ async function fixes() {
     fx.tail = { cur, statuses };
     c.ok(cur.x >= 0 && cur.x <= cur.w, `the cursor past the last beat line stays on screen (x ${r1(cur.x)} of ${r1(cur.w)}, beat ${cur.cursor})`);
     const lastBlocks = d.blocks.filter((b) => b.voice === 7 && b.kind === 'place' && b.pos >= Math.floor(info.lastBeat) - 2 - 1e-6);
-    c.ok(lastBlocks.length === 5 && lastBlocks.every((b) => b.x0 < cur.w - 2), `the 5 placements at the end are all on screen (${lastBlocks.map((b) => r1(b.x0)).join(', ')})`);
+    // The loop stops the cursor at the song end (core), so the last Spaces replace there.
+    const endPos = info.endPos;
+    const distinct = new Set((await snap()).events.filter((e) => e.voice === 7 && e.pos >= Math.floor(info.lastBeat) - 2 - 1e-6).map((e) => e.pos)).size;
+    c.ok(cur.cursor <= endPos + 1e-6, `the cursor stops at the song end (beat ${cur.cursor} ≤ ${endPos})`);
+    c.ok(lastBlocks.length === distinct && distinct >= 4 && lastBlocks.every((b) => b.x0 < cur.w - 2), `the ${distinct} placements at the end are all on screen (${lastBlocks.map((b) => r1(b.x0)).join(', ')})`);
     c.ok(statuses.some((x) => /past the end of the song/.test(x)), `a placement past the song end says so ("${statuses.at(-1)}")`);
     await shot('editor-1920-song-end');
   }
 
+  await holdsAndCaps();
+}
+
+/** Recorded holds (H) draw a sustain bar and survive drag, nudge and swap; the stretch cap shows. */
+async function holdsAndCaps() {
+  console.log('holds and stretch cap');
+  const fx = report.fixes;
+  let d;
+  await t.app(({ state }) => { state.act('setVoice', 8); state.act('setStep', 1); });
+  for (let i = 0; i < 12 && (await dbg()).vi > 0; i++) { await t.page.keyboard.press('PageUp'); await frames(1); }
+  await settle();
+  if ((await dbg()).propagation) await press('Escape');
+  await t.app(({ state }) => state.act('setCursor', 4));
+  await settle();
+  const v8 = async () => JSON.stringify((await snap()).events.filter((e) => e.voice === 8));
+  const v8before = await v8();
+  await press('Space');
+  await press('KeyH');
+  await press('KeyH');
+  await settle();
+  const held = (await snap()).events.find((e) => e.voice === 8 && e.pos === 4);
+  c.ok(held?.type === 'place' && held.hold > 0, `Space then H H records a hold on the placement (${JSON.stringify(held)})`);
+  d = await dbg();
+  let blk = d.blocks.find((b) => b.voice === 8 && near(b.pos, 4));
+  const ent = await t.app(({ state }) => { const e = state.plan.find((x) => x.voice === 8 && x.pos === 4); return { soundEnd: e.soundEnd, audioEnd: e.audioEnd, holdEnd: e.holdEnd, endReason: e.endReason }; });
+  const xEnd = await t.app(({ app }, tt) => app.current.debug.view.timeToX(tt), ent.soundEnd);
+  c.ok(blk && blk.holdEnd != null && d.blockStats.holds >= 1, `the held block draws a sustain bar (holds drawn ${d.blockStats.holds}, holdEnd ${blk?.holdEnd})`);
+  c.ok(blk && Math.abs(blk.x1 - xEnd) < 1.5, `the held block reaches where it goes silent (x1 ${r1(blk?.x1)} vs soundEnd ${r1(xEnd)}, ${ent.endReason})`);
+  fx.hold = { held, ent };
+  // Select it: the inspector names the hold.
+  let p = await blockCenter(blk);
+  await t.page.mouse.click(p.x, p.y);
+  await frames(2);
+  const holdRow = await t.page.evaluate(() => { const dts = [...document.querySelectorAll('.ed-inspector dt')]; const i = dts.findIndex((x) => x.textContent === 'Hold'); return i >= 0 ? document.querySelectorAll('.ed-inspector dd')[i].textContent : null; });
+  c.ok(holdRow && /beats?, to beat/.test(holdRow), `the inspector shows the hold ("${holdRow}")`);
+  // Nudge, drag and swap keep the hold.
+  await press('ArrowRight');
+  let ev = (await snap()).events.find((e) => e.voice === 8 && e.pos === 5);
+  c.ok(ev?.hold === held.hold, `→ nudge keeps the hold (${ev?.hold})`);
+  d = await dbg();
+  blk = d.blocks.find((b) => b.voice === 8 && near(b.pos, 5));
+  p = await blockCenter(blk);
+  const dx = (await pointAt(9)).x - (await pointAt(5)).x;
+  await t.page.mouse.move(p.x, p.y);
+  await t.page.mouse.down();
+  await t.page.mouse.move(p.x + dx * 0.5, p.y, { steps: 4 });
+  await t.page.mouse.move(p.x + dx + 2, p.y, { steps: 4 });
+  await t.page.mouse.up();
+  await frames(2);
+  ev = (await snap()).events.find((e) => e.voice === 8 && e.pos === 9);
+  c.ok(ev?.hold === held.hold, `dragging keeps the hold (${JSON.stringify(ev)})`);
+  const otherSid = ev?.syllable === 'c1s1' ? 'c1s2' : 'c1s1';
+  await t.page.click(`.ed-tray .syl[data-sid="${otherSid}"]`);
+  await frames(2);
+  ev = (await snap()).events.find((e) => e.voice === 8 && e.pos === 9);
+  c.ok(ev?.syllable === otherSid && ev.hold === held.hold, `a tray swap keeps the hold (${JSON.stringify(ev)})`);
+  // Space, H, H, nudge, drag, swap: undo until voice 8 is as it was (the undo stack is capped, so its length is no guide).
+  for (let i = 0; i < 8 && (await v8()) !== v8before; i++) await press('Control+KeyZ');
+  {
+    const left = await v8();
+    c.ok(left === v8before, `undo takes the held placement and its edits back (${left})`);
+  }
+  await press('Escape');
+  await settle();
+
+  // The stretch cap: a syllable held far past what the engine will stretch.
+  const capKey = await t.app(async ({ state }) => {
+    const { putEvent } = await import('/src/core/project.js');
+    state.edit('cap probe', (project) => { putEvent(project, { type: 'place', voice: 9, pos: 100, syllable: 'c1s6', hold: 150 }); });
+    const e = state.plan.find((x) => x.voice === 9 && x.pos === 100);
+    const r = state.services.renderer;
+    return { key: e?.key, cap: r?.cappedFor ? r.cappedFor(e) : 'no renderer', soundEnd: e?.soundEnd, anchor: e?.anchorTime };
+  });
+  fx.cap = capKey;
+  c.ok(capKey.cap?.capped === true, `a 150-beat hold of "of" is past the engine's stretch cap (${JSON.stringify(capKey.cap)})`);
+  await t.app(({ state }) => state.act('setVoice', 9));
+  await press('KeyZ');
+  await settle();
+  await t.page.waitForFunction(() => /capped/.test(document.querySelector('.ed-fit')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+  d = await dbg();
+  c.ok(/1 capped/.test(d.fit.text) && d.fit.capped === 1, `the fitting status counts the capped placement ("${d.fit.text}")`);
+  blk = d.blocks.find((b) => b.voice === 9 && near(b.pos, 100));
+  c.ok(blk?.cap && /^capped at \d+(\.\d)?x, silent after \d+\.\d\d s$/.test(blk.cap) && d.blockStats.capped >= 1, `the capped block is badged ("${blk?.cap}", drawn ${d.blockStats.capped})`);
+  p = await blockCenter(blk);
+  await t.page.mouse.click(p.x, p.y);
+  await frames(2);
+  const capLine = await t.page.evaluate(() => [...document.querySelectorAll('.insp-warnings li')].map((li) => li.textContent).find((x) => /capped at/.test(x)) || null);
+  c.ok(capLine && capLine.startsWith(blk.cap), `the inspector lists the cap first ("${capLine}")`);
+  // The cap is listed once: core's own 'capped at N×' warning is dropped when the badge shows.
+  const capCount = await t.page.evaluate(() => {
+    const ul = document.querySelector('.insp-warnings');
+    const all = (ul?.title || '').split('\n');
+    return { title: all.filter((x) => /^capped at/.test(x)).length, lis: [...(ul?.querySelectorAll('li') || [])].filter((li) => /capped at/.test(li.textContent)).length, all };
+  });
+  c.ok(capCount.title === 1 && capCount.lis === 1, `the inspector lists the cap once (${JSON.stringify(capCount.all)})`);
+  await t.page.mouse.move(p.x, p.y + 1);
+  await frames(2);
+  const tipCaps = await t.page.evaluate(() => { const el = document.querySelector('.ed-tip'); return el && !el.hidden ? [...el.querySelectorAll('.tip-warn li')].map((li) => li.textContent) : null; });
+  c.ok(tipCaps && tipCaps.filter((x) => /^capped at/.test(x)).length === 1 && tipCaps[0] === blk.cap, `the block tooltip lists the cap once, badge first (${JSON.stringify(tipCaps)})`);
+  await shot('editor-1920-capped');
+  await press('Control+KeyZ');
+  await press('Escape');
+  await settle();
+  d = await dbg();
+  await t.page.waitForFunction(() => !/capped/.test(document.querySelector('.ed-fit')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+  c.ok(!/capped/.test((await dbg()).fit.text), 'undo removes the capped placement and its count');
 }
 
 async function shot(name) {

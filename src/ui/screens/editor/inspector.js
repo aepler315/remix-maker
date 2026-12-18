@@ -13,8 +13,8 @@ import { midiName, nameToPc, keyPrefersFlats } from '../../../core/music.js';
 import { effectiveSettings } from '../../../core/project.js';
 import { pitchTarget } from '../../../core/pitchTarget.js';
 import { fmtTime } from '../../dom.js';
-import { melodySource, MELODY_LABEL, MELODY_TITLE } from './selection.js';
-import { clampNumber } from './rules.js';
+import { melodySource, MELODY_LABEL, MELODY_TITLE, previewTargetArgs, offsetPlaceholders } from './selection.js';
+import { clampNumber, capBadge, holdText, warningList } from './rules.js';
 
 const PITCH_LABEL = { chord: 'Chord', keysnap: 'Key-snap', melody: 'Melody', manual: 'Manual', natural: 'Natural' };
 const USED_LABEL = {
@@ -101,6 +101,7 @@ export class Inspector {
 
   _used(mode) {
     const t = USED_LABEL[mode] || mode;
+    if (mode === 'chord-fallback' && this._msrc === 'none') return 'chord (no melody source)';
     return mode === 'melody' && this._msrc === 'detected' ? `${t}, detected (rough)` : t;
   }
 
@@ -148,7 +149,7 @@ export class Inspector {
       if (syl && song) {
         try {
           const set = effectiveSettings(state.project, null);
-          target = pitchTarget({ mode: set.pitch_mode, syllable: syl, pos: loop.cursor, song, melodyNotes: state.melodyNotes, manual: set, confidenceThreshold: state.project?.melody?.confidence_threshold });
+          target = pitchTarget(previewTargetArgs(state, { mode: set.pitch_mode, syllable: syl, pos: loop.cursor, manual: set }));
         } catch { target = null; }
       }
       this._facts([
@@ -188,14 +189,21 @@ export class Inspector {
     const ms = entry && !entry.missing ? `${Math.round((entry.bodyOut || 0) * 1000)} ms` : '';
     const lengthText = !entry || entry.missing ? '—' : `${mode} ${factor} · ${ms} · ${ends}`;
     const lengthTitle = !entry || entry.missing ? '' : `${mode} ${factor} · ${ms} · ${END_TITLE[endKey] || endKey}${cut}`;
+    const held = holdText(event, entry, state.grid, formatPosition);
     this._facts([
       ['Position', at(event.pos), 'num'],
       ['Pitch', pitchText, 'num'],
       ['Length', lengthText, 'num'],
+      held && ['Hold', held, 'num'],
     ]);
-    this.facts.lastChild.title = lengthTitle;
+    const lenDd = this.facts.querySelectorAll('dd')[2];
+    if (lenDd) lenDd.title = lengthTitle;
+    // The engine's stretch cap comes first: past it the placement is silent.
+    let badge = '';
+    if (entry && !entry.missing) { try { badge = capBadge(state.services?.renderer?.cappedFor?.(entry)); } catch { badge = ''; } }
+    this.el.dataset.capped = badge ? 'true' : 'false';
     // At most two lines; the full list is in the tooltip (and on the block's dot).
-    const ws = entry?.warnings || [];
+    const ws = warningList(badge, entry?.warnings);
     fill(this.warnings, ws.slice(0, MAX_WARNINGS).map((w, i) => h('li', null, i === MAX_WARNINGS - 1 && ws.length > MAX_WARNINGS ? `${w} (+${ws.length - MAX_WARNINGS} more)` : w)));
     this.warnings.title = ws.join('\n');
     if (document.activeElement !== this.f.pitch) this.f.pitch.value = o.pitch_mode ?? '';
@@ -205,8 +213,10 @@ export class Inspector {
     this.f.pitch.options[0].title = `Project default (${pdef})`;
     if (document.activeElement !== this.f.semis) this.f.semis.value = o.semitones ?? '';
     if (document.activeElement !== this.f.cents) this.f.cents.value = o.cents ?? '';
-    this.f.semis.placeholder = '0';
-    this.f.cents.placeholder = '0';
+    // Empty fields fall back to the project's default offset (Setup, Manual).
+    const ph = offsetPlaceholders(state.project);
+    this.f.semis.placeholder = ph.semis;
+    this.f.cents.placeholder = ph.cents;
     const manual = set.pitch_mode === 'manual';
     // st and ¢ only act in Manual pitch mode: elsewhere they are locked, not silently stored.
     this.f.semis.disabled = !manual;

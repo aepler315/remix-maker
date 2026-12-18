@@ -71,6 +71,11 @@ function num(v) {
   return v == null || v === '' ? NaN : +v;
 }
 
+function clipRate(clip) {
+  const r = +clip?.sample_rate;
+  return Number.isFinite(r) && r > 0 ? r : 44100;
+}
+
 function sliceFade(v) {
   return Number.isFinite(v) && v >= 0 ? v : DEFAULT_SLICE_FADE_MS;
 }
@@ -103,7 +108,8 @@ export function renderLengths(entry, sampleRate) {
  *   truncateAt, pitch, formantPreserve, fill, warnings,
  *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
  *     the body to render, crossfade tail included), tail (crossfade tail seconds), soundEnd (where it
- *     actually goes silent: truncateAt or audioEnd), missing (syllable id not found in any clip).
+ *     actually goes silent: truncateAt or audioEnd), missing (syllable id not found in any clip),
+ *     sampleRate (the clip's sample_rate, 44100 when it has none).
  *
  * endReason 'natural' = no later event in the voice at all; 'section-end' = the voice continues in a
  * later section, so the body still plays at natural length (spec: no later event within the section).
@@ -180,6 +186,9 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       clipId: hit?.clipId ?? clipIdOf(syllableId),
       section,
       sectionLabel: section >= 0 ? sections[section].label ?? null : null,
+      // The clip's own rate (assembleFolder decodes at json.sample_rate, else
+      // 44.1 kHz), which the engine's stretch cap counts in.
+      sampleRate: clipRate(hit?.clip),
       sliceStart: missing ? null : start,
       sliceEnd: missing ? null : end,
       anchorTime: t,

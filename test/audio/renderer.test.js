@@ -360,3 +360,9 @@ test('Renderer.cappedFor / cappedEntries: ordinary entries are not capped; a slo
   assert.equal(r.cappedFor({ ...plan[0], missing: true, sliceStart: null }), null);
   r.dispose();
 });
+
+test('fitCapOf uses the engine\'s own segment arithmetic (no mirrored engine constants in renderer.js)', () => {
+  const src = fs.readFileSync(new URL('../../src/audio/renderer.js', import.meta.url), 'utf8');
+  assert.ok(!/const\s+(TAIL_GUARD|MIN_ENGINE_BODY)\b/.test(src), 'no private copies of TAIL_GUARD / MIN_ENGINE_BODY');
+  assert.ok(/import\s*\{[^}]*\bfitSegmentOf\b[^}]*\}\s*from\s*'\.\.\/engine\/rubberband\.js'/.test(src), 'imports fitSegmentOf');
+});

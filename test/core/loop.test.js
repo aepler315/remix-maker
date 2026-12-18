@@ -954,3 +954,82 @@ test('Hold wins: after a tempo remap, H right where the placement left the curso
   loop.hold(); // 18 -> 19: the anchor moved with the remap
   assert.equal(findEvent(project, 1, 16).hold, 3);
 });
+
+// ---- cursor bounds and setLastUsed (integrator, core-state) ------------------
+
+test('setCursor and the advance after Space/R/X/H stay inside the song', () => {
+  const project = createProject({ clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+  const loop = new PlacementLoop({ project, clips: [exampleClip()], grid: hyruleGrid(), sections: [], end: 10 });
+  assert.equal(loop.setCursor(-3), canonicalPos(loop.grid.posAt(0)), 'never before the song starts (time 0, a pickup before beat 0)');
+  assert.ok(loop.grid.posAt(0) < 0 && loop.setCursor(-0.25) === -0.25, 'a pickup before beat 0 is reachable');
+  assert.equal(loop.setCursor(12), 10, 'never past the end of the song');
+  loop.setCursor(9);
+  loop.placeNext();
+  assert.equal(loop.cursor, 10);
+  loop.placeNext();
+  loop.repeat();
+  loop.rest();
+  loop.hold();
+  assert.equal(loop.cursor, 10, 'held Space/R/X/H do not walk past the end');
+  assert.ok(project.events.every((e) => e.pos <= 10), 'no event past the end');
+  loop.setGrid(loop.grid, loop.sections, 20);
+  loop.placeNext();
+  assert.equal(loop.cursor, 11, 'setGrid moves the end');
+});
+
+test('with no end given only the lower bound applies', () => {
+  const { loop } = setup();
+  assert.equal(loop.setCursor(-1), canonicalPos(loop.grid.posAt(0)));
+  assert.equal(loop.setCursor(5000), 5000);
+});
+
+test('setLastUsed records what R repeats, undoable inside applyEdit', () => {
+  const { loop, project } = setup({ clips: [exampleClip('c1'), exampleClip('c2')] });
+  loop.applyEdit('copy rhythm', (_p, lp) => lp.setLastUsed('c1', 'c2s3'));
+  assert.equal(loop.state.lastUsed.c1, 'c2s3', 'any clip\'s syllable');
+  assert.equal(project.session.last_used?.c1 ?? loop.lastUsed.c1, 'c2s3');
+  loop.repeat();
+  assert.equal(project.events[0].syllable, 'c2s3');
+  loop.undo();
+  loop.undo();
+  assert.equal(loop.lastUsed.c1, null, 'undo restores it');
+  loop.setLastUsed('c1', 'nope');
+  assert.equal(loop.lastUsed.c1, null, 'unknown syllable ignored');
+  loop.setLastUsed('zz', 'c1s1');
+  assert.equal(loop.lastUsed.zz, undefined, 'unknown clip ignored');
+  loop.setLastUsed('c1', 'c1s2');
+  loop.setLastUsed('c1', null);
+  assert.equal(loop.lastUsed.c1, null, 'null clears');
+});
+
+// ---- the cursor bound on load, setGrid and undo (second integrator, core-state) ----
+
+test('a saved session cursor past the song end opens at the end, not past it', () => {
+  const project = createProject({ clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+  project.session.cursor = 5000;
+  const loop = new PlacementLoop({ project, clips: [exampleClip()], grid: hyruleGrid(), sections: [], end: 100 });
+  assert.equal(loop.cursor, 100);
+  loop.placeNext();
+  assert.ok(project.events.every((e) => e.pos <= 100), 'Space right after opening places inside the song');
+  const again = PlacementLoop.fromSession({ cursor: 5000 }, { project, clips: [exampleClip()], grid: hyruleGrid(), sections: [], end: 100 });
+  assert.equal(again.cursor, 100, 'fromSession too');
+});
+
+test('setGrid with a smaller end pulls a cursor already past it back in', () => {
+  const { loop } = setup();
+  loop.setCursor(300);
+  loop.setGrid(loop.grid, loop.sections, 100);
+  assert.equal(loop.cursor, 100);
+  assert.equal(loop.project.session.cursor, 100, 'the saved session follows');
+});
+
+test('undo and redo do not restore a cursor past an end setGrid has since lowered', () => {
+  const { loop } = setup();
+  loop.setCursor(300);
+  loop.placeNext(); // before: 300, after: 301
+  loop.setGrid(loop.grid, loop.sections, 100);
+  loop.undo();
+  assert.equal(loop.cursor, 100, 'undo');
+  loop.redo();
+  assert.equal(loop.cursor, 100, 'redo');
+});

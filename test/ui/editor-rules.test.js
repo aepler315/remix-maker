@@ -8,8 +8,14 @@ import { clipIdOf } from '../../src/core/project.js';
 import { suggestSource } from '../../src/core/propagate.js';
 import {
   songEndPos, clampCursor, offsetTarget, clampNumber, lastPlacedByClip, labelPlacement, fitStatus, SMALL_LABEL,
+  capRatio, capBadge, holdBar, holdText, warningList,
 } from '../../src/ui/screens/editor/rules.js';
 import { initialChoice } from '../../src/ui/screens/editor/propagation.js';
+import { fitCapOf } from '../../src/audio/renderer.js';
+import { MAX_SEGMENT_RATIO } from '../../src/engine/rubberband.js';
+import { createProject, putEvent } from '../../src/core/project.js';
+import { buildRenderPlan } from '../../src/core/renderPlan.js';
+import { formatPosition } from '../../src/core/positions.js';
 import { MELODY_TITLE, MELODY_LABEL } from '../../src/ui/screens/editor/selection.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -94,6 +100,75 @@ test('fitStatus: counts fitted vs instant-preview placements', () => {
   assert.equal(d.text, 'Fitted 8/8');
 });
 
+test('fitStatus: counts capped placements in the status (stretch cap)', () => {
+  const p = fitStatus({ fitted: 3, total: 8, capped: 2 }, { fitted: 1, total: 4 });
+  assert.match(p.text, /Fitting 3\/8 · 3 in view · 2 capped/);
+  assert.equal(p.capped, 2);
+  assert.match(p.title, /2 placements are longer than the engine will stretch/);
+  const d = fitStatus({ fitted: 8, total: 8, capped: 1 });
+  assert.equal(d.text, 'Fitted 8/8 · 1 capped');
+  assert.match(d.title, /1 placement is longer/);
+  assert.equal(fitStatus({ fitted: 8, total: 8, capped: 0 }).text, 'Fitted 8/8');
+});
+
+test('capRatio / capBadge: the limiting stretch and where it goes silent, as renderer.cappedFor reports', () => {
+  const SR = 48000;
+  const src = new Float32Array(300);
+  // The renderer test's '600x a 200-sample body' case: capped at MAX_SEGMENT_RATIO.
+  const job = { samples: src, sampleRate: SR, leadIn: 100, bodyOut: 200 * 600, semitones: 0, formantPreserve: true, quality: 'preview', sourceKey: 't' };
+  const k = fitCapOf(job);
+  assert.equal(k.capped, true);
+  const c = { capped: true, audibleSec: k.audibleSamples / SR, wantSec: (job.leadIn + job.bodyOut) / SR, renderedSec: k.segOut / SR, ratio: k.ratio };
+  const r = capRatio(c);
+  assert.ok(Math.abs(r - k.segOut / k.segIn) < 1e-9, `cap ${r} = segOut/segIn ${k.segOut / k.segIn}`);
+  assert.ok(r <= MAX_SEGMENT_RATIO + 1e-9 && r > 100, `${r}`);
+  assert.equal(capBadge(c), `capped at ${r.toFixed(0)}x, silent after ${c.audibleSec.toFixed(2)} s`);
+  assert.equal(capBadge({ ...c, capped: false }), '');
+  assert.equal(capBadge(null), '');
+  assert.ok(Number.isNaN(capRatio(null)));
+});
+
+test('holdBar / holdText: a recorded hold draws to where the syllable goes silent, not to holdEnd', () => {
+  const clip = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/clip_c1.json'), 'utf8'));
+  const sid = clip.syllables[0].id;
+  const planOf = (events, defaults = {}) => {
+    const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+    Object.assign(project.defaults, defaults);
+    for (const e of events) putEvent(project, e);
+    return buildRenderPlan({ project, song, clips: [clip], grid, melodyNotes: null });
+  };
+  const at = 64;
+  // No hold: no bar.
+  assert.equal(holdBar(planOf([{ type: 'place', voice: 1, pos: at, syllable: sid }])[0], grid), null);
+  // A long hold: Stretch is held to the hold's end, and the bar ends where it sounds.
+  const long = planOf([{ type: 'place', voice: 1, pos: at, syllable: sid, hold: 4 }])[0];
+  const b = holdBar(long, grid);
+  assert.ok(b, 'bar');
+  assert.equal(b.tEnd, long.soundEnd);
+  assert.equal(b.tStart, long.anchorTime);
+  assert.ok(Math.abs(b.tHold - grid.timeAt(at + 4)) < 1e-9);
+  assert.equal(b.past, false);
+  assert.equal(holdText({ pos: at, hold: 4 }, long, grid, formatPosition), '4 beats, to beat 68');
+  // A hold shorter than the natural body keeps the natural length: the bar runs past the recorded hold.
+  const tiny = planOf([{ type: 'place', voice: 1, pos: at, syllable: sid, hold: 0.0625 }])[0];
+  assert.notEqual(tiny.endReason, 'hold');
+  const t = holdBar(tiny, grid);
+  assert.ok(t.tEnd > t.tHold + 1e-3, `sound ${t.tEnd} past the hold ${t.tHold}`);
+  assert.equal(t.tEnd, tiny.soundEnd);
+  assert.equal(t.past, true);
+  assert.match(holdText({ pos: at, hold: 0.0625 }, tiny, grid, formatPosition), /natural length is longer/);
+  // A hard rest inside the hold cuts it: the bar ends at the cut.
+  const cut = planOf([{ type: 'place', voice: 1, pos: at, syllable: sid, hold: 4 }, { type: 'rest', voice: 1, pos: at + 2, hard: true }]);
+  const ce = cut.find((e) => e.syllableId === sid);
+  const cb = holdBar(ce, grid);
+  assert.ok(Math.abs(cb.tEnd - grid.timeAt(at + 2)) < 1e-6, `${cb.tEnd} vs ${grid.timeAt(at + 2)}`);
+  assert.match(holdText({ pos: at, hold: 4 }, ce, grid, formatPosition), /cut by a hard rest/);
+  // Missing entries and no grid: no bar.
+  assert.equal(holdBar({ ...long, missing: true }, grid), null);
+  assert.equal(holdBar(long, null), null);
+  assert.equal(holdText({ pos: at }, long, grid, formatPosition), '');
+});
+
 test('initialChoice: the note matches the preselected mode (M6: D empty, Blank selected)', () => {
   const sections = [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: 'D' }, { label: 'C′' }, { label: 'D′' }];
   // D′ suggests Copy exactly from D, but D is empty: only C is a candidate.
@@ -140,4 +215,27 @@ test('BlockLayer.placeOverlaps: the next-up tag knows when it would cover a plac
   assert.equal(b.placeOverlaps(2, 105, 150), false, 'another voice');
   assert.equal(b.placeOverlaps(1, 150, 190), false, 'clear of the block');
   assert.equal(b.placeOverlaps(1, 205, 230), false, 'rests do not count');
+});
+
+test('warningList: the cap badge replaces core\'s own capped warning, so the cap is listed once', async () => {
+  const { capWarning } = await import('../../src/core/warnings.js');
+  assert.equal(typeof capWarning, 'function');
+  const coreCap = 'capped at 455\u00d7, silent after 38.7 s';
+  const badge = 'capped at 455x, silent after 38.71 s';
+  const ws = ['stretch 1357\u00d7', coreCap];
+  assert.deepEqual(warningList(badge, ws), [badge, 'stretch 1357\u00d7']);
+  assert.deepEqual(ws, ['stretch 1357\u00d7', coreCap], 'input not mutated');
+  // No badge (renderer cannot tell): core's line stays, it is the only cap report.
+  assert.deepEqual(warningList('', ws), ws);
+  assert.deepEqual(warningList('', undefined), []);
+  assert.deepEqual(warningList(badge, null), [badge]);
+});
+
+test('inspector and block tooltip build their warning lists through warningList', () => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/ui/screens/editor');
+  for (const f of ['inspector.js', 'index.js']) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    assert.match(src, /warningList\(badge,/, `${f} uses warningList`);
+    assert.doesNotMatch(src, /\[badge, \.\.\./, `${f} does not prepend the badge by hand`);
+  }
 });

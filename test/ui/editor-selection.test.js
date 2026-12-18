@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snapTo, snapUnitFor, followSelection, melodySource } from '../../src/ui/screens/editor/selection.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createProject } from '../../src/core/project.js';
+import { pitchTarget } from '../../src/core/pitchTarget.js';
+import {
+  snapTo, snapUnitFor, followSelection, melodySource, MELODY_LABEL, MELODY_TITLE, MELODY_BUTTON, previewTargetArgs, offsetPlaceholders,
+} from '../../src/ui/screens/editor/selection.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 const P = (voice, pos, syllable) => ({ type: 'place', voice, pos, syllable });
 const R = (voice, pos, hard = false) => ({ type: 'rest', voice, pos, hard });
@@ -68,9 +77,44 @@ test('followSelection: untouched selections are returned as is', () => {
   assert.equal(followSelection(null, { removed: [], added: [] }), null);
 });
 
-test('melodySource: MIDI only when set and giving notes, else the rough detected notes', () => {
+test('melodySource: MIDI only when set and giving notes, detected only when chosen, else none (Chord target)', () => {
   assert.equal(melodySource({ project: { melody: { source: 'midi' } }, melodyNotes: [{ pos: 0 }] }), 'midi');
-  assert.equal(melodySource({ project: { melody: { source: 'midi' } }, melodyNotes: [] }), 'detected');
+  // Core gives MIDI with no notes loaded, and source None, no notes: chord-fallback.
+  assert.equal(melodySource({ project: { melody: { source: 'midi' } }, melodyNotes: [] }), 'none');
+  assert.equal(melodySource({ project: { melody: { source: 'midi' } }, melodyNotes: null }), 'none');
   assert.equal(melodySource({ project: { melody: { source: 'detected' } }, melodyNotes: [{ pos: 0 }] }), 'detected');
-  assert.equal(melodySource({ project: {}, melodyNotes: null }), 'detected');
+  assert.equal(melodySource({ project: { melody: { source: null } }, melodyNotes: null }), 'none');
+  assert.equal(melodySource({ project: {}, melodyNotes: null }), 'none');
+  for (const k of ['midi', 'detected', 'none']) {
+    assert.ok(MELODY_LABEL[k] && MELODY_TITLE[k] && MELODY_BUTTON[k], k);
+  }
+  assert.match(MELODY_LABEL.none, /Chord/);
+  assert.match(MELODY_TITLE.none, /Chord target/);
+  assert.match(MELODY_BUTTON.detected, /rough/);
+});
+
+test('previewTargetArgs: the next-up preview passes the project, so source None reads the Chord target (M6)', () => {
+  const song = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/hyrule_castle.song.json'), 'utf8'));
+  const clip = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/clip_c1.json'), 'utf8'));
+  const syl = clip.syllables.find((s) => Number.isFinite(s.f0_hz) && s.f0_confident !== false);
+  const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+  assert.equal(project.melody.source, null);
+  const state = { song, project, melodyNotes: null };
+  const args = previewTargetArgs(state, { mode: 'melody', syllable: syl, pos: 40, manual: null });
+  assert.equal(args.project, project);
+  const none = new Set();
+  for (let pos = 0; pos < 300; pos += 1) none.add(pitchTarget(previewTargetArgs(state, { mode: 'melody', syllable: syl, pos, manual: null })).usedMode);
+  assert.ok(!none.has('melody'), `None: no melody notes anywhere, so Melody uses the Chord target (${[...none]})`);
+  assert.ok(none.has('chord-fallback'));
+  // With the detected melody chosen, the same preview reads the detected notes when one sounds there.
+  const detected = { ...project, melody: { ...project.melody, source: 'detected' } };
+  const modes = new Set();
+  for (let pos = 0; pos < 300; pos += 1) modes.add(pitchTarget(previewTargetArgs({ song, project: detected, melodyNotes: null }, { mode: 'melody', syllable: syl, pos, manual: null })).usedMode);
+  assert.ok(modes.has('melody'), `detected source finds melody notes somewhere (${[...modes]})`);
+});
+
+test('offsetPlaceholders: st and ¢ show the project default offset, else 0', () => {
+  assert.deepEqual(offsetPlaceholders({ defaults: { semitones: -3, cents: 25 } }), { semis: '-3', cents: '25' });
+  assert.deepEqual(offsetPlaceholders({ defaults: {} }), { semis: '0', cents: '0' });
+  assert.deepEqual(offsetPlaceholders(null), { semis: '0', cents: '0' });
 });

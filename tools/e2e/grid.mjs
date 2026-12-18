@@ -413,6 +413,10 @@ try {
     await page.mouse.click(lane.left + cx, lane.y);
     const aud = await dbg(({ app }) => app.current.debug.lastChordAudition);
     c.ok(aud && aud.name === chord85 && aud.midi.length >= 3, `a click on a chord plays it (${JSON.stringify(aud)})`);
+    // The chord sounds through the preview's master bus (the master limiter), not nodes of the screen's own.
+    const pvChord = await dbg(({ state }) => { const p = state.services.transport.preview.lastChordAudition; return p && { midi: p.midi, stop: typeof p.stop }; });
+    report.previewChord = pvChord;
+    c.ok(pvChord && pvChord.stop === 'function' && JSON.stringify(pvChord.midi) === JSON.stringify(aud.midi), `the chord plays through preview.auditionChord (${JSON.stringify(pvChord)})`);
     c.eq((await snap()).beats, orig.beats, 'a chord click changes nothing');
 
     // M4: halving drops pins that sit on removed beats, and says so.
@@ -640,6 +644,27 @@ try {
     const ci = await dbg(({ state, app }) => { const g = state.grid, p0 = g.posAt(0.02); return { o: app.current.debug.playOpts, clicks: app.current.debug.countIn, bar: g.timeAt(p0 - (g.barAt(Math.max(0, p0))?.meter || 4)) }; });
     c.ok(ci.o.from < 0 && near(ci.o.from, ci.bar, 1e-6), `a tap pass at the song start starts a bar early (from ${ci.o.from.toFixed(3)} s)`);
     c.ok(ci.clicks.length >= 3 && ci.clicks.every((x) => x < 0), `count-in clicks on the beats before the song (${ci.clicks.map((x) => x.toFixed(2)).join(', ')})`);
+    // The count-in goes through preview.scheduleClicks: on the play session's click bus, at the session clock's times.
+    const cs = await dbg(({ state, app }) => {
+      const pv = state.services.transport.preview, s = pv._session, h = app.current.debug.countInScheduled;
+      if (!s || !h) return { h, playing: !!s };
+      const p0 = s.clock.pass(0);
+      // Which click sound each count-in beat got, against the grid's bar
+      // pattern carried back before beat 0 (worked out here, independently).
+      const g = state.grid, bars = g.bars();
+      const ref = bars.find((b) => !b.pickup) || bars[0];
+      const m = Math.max(1, Math.round(ref.meter));
+      const got = h.downbeats.map((d) => (d ? 'down' : 'beat'));
+      const srcs = [...s.clicks];
+      const bufs = { down: srcs.filter((x) => x.buffer === pv._clicks.down).length, beat: srcs.filter((x) => x.buffer === pv._clicks.beat).length };
+      const want = h.times.map((t) => { const k = Math.round(g.posAt(t)); return ((((k - ref.startPos) % m) + m) % m) === 0 ? 'down' : 'beat'; });
+      return { h, onClock: h.times.every((t, i) => Math.abs(p0.ctxStart + (t - p0.songStart) - h.when[i]) < 1e-9), inSession: s.clicks.size, got, want, bufs };
+    });
+    report.countInScheduled = cs;
+    c.ok(cs.h && cs.h.times.length >= 1 && cs.onClock, `count-in clicks are scheduled on the preview session's clock (${JSON.stringify(cs)})`);
+    // The downbeat sound goes on the grid's bar lines (carried back before the song), not on the first click.
+    c.ok(cs.got && cs.got.join() === cs.want.join() && cs.bufs.down === cs.got.filter((x) => x === 'down').length,
+      `count-in accents follow the bar pattern (got ${cs.got}, want ${cs.want}, buffers ${JSON.stringify(cs.bufs)})`);
     await page.keyboard.press('Escape');
     await page.click('.discard-tap-btn');
   }
