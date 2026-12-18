@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // e2e for the grid verification screen (src/ui/screens/grid.js) on the
-// fixture project (Hyrule Castle, 323 beats, plus clip c1), port 8142.
+// fixture project (Hyrule Castle, 323 beats, plus clip c1), port 8142
+// (E2E_PORT overrides).
 //
 // Every correction kind runs through the real UI (buttons, keys, mouse
 // clicks and drags on the timeline canvas) and is checked against the spec:
 //   - index-preserving edits (shift, set downbeat, drag a beat, a tap fix that
 //     keeps the count) leave every placement's position alone and move its time;
 //   - halve / double and a re-indexed tap region move positions and keep times
-//     (the tap region sits past beat 100, where AppState.applyGridEdit's
-//     identity probe would skip the remap);
+//     (the tap region sits past beat 100, which AppState.applyGridEdit's
+//     every-position identity probe must still catch; a hold inside it keeps
+//     its musical end);
 //   - undo restores beats, events, sections, chords, pins and bpm exactly, and
-//     redo lands on the same values again;
+//     redo lands on the same values again, also across chains of remapping
+//     edits (halve, double, a re-indexed tap, with pins and nudges between);
 //   - the click audition plays with the metronome, loops a region, follows
 //     the playhead and restarts after an edit; a real tap pass records taps;
 //   - "Grid verified" writes song.grid_verified.
@@ -219,6 +222,79 @@ try {
     c.eq((await snap()).beats.length, 161, 'redo halve (Ctrl+Shift+Z)');
     await page.keyboard.press('Control+z');
     c.eq((await snap()).events, orig.events, 'undo halve again');
+  }
+
+  // ---- chained remapping edits: undo/redo across several maps --------------------------------
+  // Regression: after two remapping edits in a row, the second undo used to
+  // say "The grid was changed elsewhere" and clear the history (the entry
+  // left on the other stack still held the pre-remap span arrays).
+  {
+    const staleToasts = () => page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].filter((n) => /changed elsewhere/.test(n.textContent)).length);
+    const clearToasts = () => page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((x) => x.remove()));
+    const hist = () => dbg(({ app }) => ({ undo: app.current.debug.undo.length, redo: app.current.debug.redo.length }));
+    const key = (k) => page.keyboard.press(k);
+    const run = async (name, steps) => {
+      await clearToasts();
+      await page.evaluate(() => document.activeElement?.blur());
+      const seen = [await snap()];
+      for (const st of steps) { await st(); seen.push(await snap()); }
+      const n = steps.length;
+      for (let k = n - 1; k >= 0; k--) {
+        await key('Control+z');
+        c.eq(await snap(), seen[k], `${name}: undo ${n - k} of ${n} restores the state before step ${k + 1}`);
+      }
+      c.eq(await hist(), { undo: 0, redo: n }, `${name}: every step is on the redo stack`);
+      for (let k = 1; k <= n; k++) {
+        await key('Control+y');
+        c.eq(await snap(), seen[k], `${name}: redo ${k} of ${n} lands on the state after step ${k}`);
+      }
+      c.eq(await hist(), { undo: n, redo: 0 }, `${name}: every step is back on the undo stack`);
+      for (let k = n - 1; k >= 0; k--) await key('Control+z');
+      c.eq(await snap(), seen[0], `${name}: undone again to the start`);
+      c.eq(await staleToasts(), 0, `${name}: no "changed elsewhere" warning`);
+    };
+    const halveStep = () => key('BracketLeft');
+    const doubleStep = () => key('BracketRight');
+    const pinStep = async () => { await dbg(({ app }) => app.current.debug.selectBeat(6)); await key('KeyP'); };
+    const tapStep = async () => {
+      await dbg(({ app, state }) => {
+        app.current.debug.setRegion(state.grid.timeAt(149.5), state.grid.timeAt(170.5));
+        const B = state.song.beats, per = ((B[170].t - B[150].t) / 20) * 0.88;
+        app.current.debug.setTaps(Array.from({ length: 24 }, (_, k) => B[150].t + k * per));
+      });
+      await frames();
+      await page.click('.apply-tap-btn');
+    };
+    await run('halve, double', [halveStep, doubleStep]);
+    await run('double, halve', [doubleStep, halveStep]);
+    await run('halve, pin, double', [halveStep, pinStep, doubleStep]);
+    await run('double, pin, nudge, halve', [doubleStep, pinStep, () => key('Period'), halveStep]);
+    await run('tap re-index, halve, double', [tapStep, halveStep, doubleStep]);
+    c.eq(await snap(), orig, 'chained edits: the grid is back where it started');
+
+    // Identity still decides staleness: sections replaced elsewhere between
+    // two grid edits make the older edit's undo stale, even after the newer
+    // one is undone cleanly.
+    const raw = await dbg(({ state }) => JSON.parse(JSON.stringify({ song: state.song, events: state.project.events, cursor: state.project.session?.cursor ?? 0 })));
+    await clearToasts();
+    await halveStep();
+    await dbg(({ state }) => state.setSongField('sections', state.song.sections.map((o) => ({ ...o }))));
+    await doubleStep();
+    await key('Control+z');
+    c.eq([await hist(), await staleToasts()], [{ undo: 1, redo: 1 }, 0], 'stale guard: the newer edit still undoes cleanly');
+    const mid = await snap();
+    await key('Control+z');
+    c.eq(await snap(), mid, 'stale guard: the older edit is not undone over a later outside change');
+    c.eq(await hist(), { undo: 0, redo: 0 }, 'stale guard: the history is cleared');
+    c.ok(await staleToasts() >= 1, 'stale guard: and the grid says so');
+    await dbg(({ state }, r) => {
+      for (const k of Object.keys(state.song)) if (!(k in r.song)) delete state.song[k];
+      for (const [k, v] of Object.entries(r.song)) state.song[k] = v;
+      state.project.events = r.events;
+      if (state.project.session) state.project.session.cursor = r.cursor;
+      state.applyGridEdit({ beats: r.song.beats, mapPos: null }, 'test:restore');
+    }, raw);
+    c.eq(await snap(), orig, 'stale guard: song restored for the rest of the run');
   }
 
   // ---- set downbeat (real click on a beat line) ---------------------------------------------
@@ -484,7 +560,14 @@ try {
     c.ok(/BeatAnchor: confidence \d+% · level [\d.½]+×/.test(info), `the tap readout shows BeatAnchor's confidence and level (${info})`);
     c.eq((await snap()).beats, orig.beats, 'the fitted result is only a preview until applied');
     await shot('grid-tap-preview');
+    // A held placement inside the re-indexed region: its hold keeps its
+    // musical end (remapEvent), so it grows with the extra beats.
+    const held = () => dbg(({ state }) => { const e = state.project.events.find((x) => x.syllable === 'c1s6'); return { pos: e.pos, hold: e.hold ?? null, t1: state.grid.timeAt(e.pos + (e.hold ?? 0)) }; });
+    await dbg(({ state }) => state.edit('test hold', (p) => { p.events.find((x) => x.syllable === 'c1s6').hold = 6; }));
+    const h0 = await held();
     await page.click('.apply-tap-btn');
+    const h1 = await held();
+    c.ok(h1.hold > 6 && near(h1.t1, h0.t1, 1e-6), `apply: a hold inside the region keeps its end time and gains beats (${JSON.stringify([h0, h1])})`);
     const s = await snap();
     c.eq(s.beats.length, 326, 'apply: the region was replaced (326 beats)');
     const before = orig.events.map((e, i) => i).filter((i) => orig.events[i].pos <= 149);
@@ -501,6 +584,7 @@ try {
     c.ok(await dbg(({ state }) => (state.song.key_regions || []).every((k) => Number.isInteger(k.start_beat) && Number.isInteger(k.end_beat))), 'apply: key regions stay on whole beats');
     await page.keyboard.press('Control+z');
     const u = await snap();
+    c.eq(await held(), h0, 'undo tap: the hold is restored exactly');
     c.eq(u.beats, orig.beats, 'undo tap: beats restored');
     c.eq(u.events, orig.events, 'undo tap: placements restored exactly');
     c.eq(u.sections, orig.sections, 'undo tap: sections restored');
@@ -509,8 +593,10 @@ try {
     await page.keyboard.press('Control+y');
     const r2 = await snap();
     c.eq([r2.beats, r2.events, r2.sections], [s.beats, s.events, s.sections], 'redo tap lands on the same grid and positions');
+    c.eq(await held(), h1, 'redo tap: the hold lands on the same length again');
     await page.keyboard.press('Control+z');
     c.eq((await snap()).events, orig.events, 'undo tap again');
+    await dbg(({ state }) => state.edit('test unhold', (p) => { delete p.events.find((x) => x.syllable === 'c1s6').hold; }));
   }
 
   // ---- tap along: a phase fix that keeps the count (identity map) ----------------------------

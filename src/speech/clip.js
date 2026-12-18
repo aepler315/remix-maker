@@ -11,6 +11,7 @@ import { splitPhrases } from './cuts.js';
 import {
   measureSlice, octaveGuard, trimToZeroCrossings, sliceFades, clipMedianHz,
 } from './measure.js';
+import { transposeSt, TRANSPOSE_MAX_ST } from '../core/project.js';
 
 export const CLIP_VERSION = 1;
 
@@ -30,7 +31,23 @@ const r1 = (x) => Math.round(x * 10) / 10;
  * @property {boolean} [anchor_manual]
  * @property {number|null} [f0_hz] with f0_manual, kept and exempt from the octave guard
  * @property {boolean} [f0_manual]
+ * @property {number} [transpose_st] the syllable's default semitone ticks, kept (see below)
  */
+
+/**
+ * `syllables[i].transpose_st` (optional, a whole number of semitones within
+ * ±TRANSPOSE_MAX_ST, default 0; owner decision 2026-12-18): the syllable's
+ * default up/down ticks. Every placement of the syllable is shifted by it on
+ * top of its pitch target, plus the placement's own `transpose_st` in
+ * project.json. Written only when non-zero, so older files read as 0.
+ * AppState.setSyllableTranspose sets it; buildClip keeps it from its slice
+ * input.
+ * @param {object} syl a clip syllable
+ * @returns {number} its ticks (0 when absent or invalid)
+ */
+export function syllableTranspose(syl) {
+  return transposeSt(syl?.transpose_st);
+}
 
 /** Letters of a label or word as compared for word matching: case and punctuation (dots included) ignored. */
 const spelling = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
@@ -174,6 +191,8 @@ export function buildClip({
       syl.f0_hz = src.f0_hz > 0 ? src.f0_hz : null;
       syl.f0_confident = syl.f0_hz != null;
     }
+    const tick = transposeSt(src.transpose_st);
+    if (tick !== 0) syl.transpose_st = tick;
     syllables.push(syl);
   }
 
@@ -271,6 +290,9 @@ export function validateClip(json) {
     if (s.f0_hz != null && !(isNum(s.f0_hz) && s.f0_hz > 0)) errors.push(`${at}: f0_hz must be null or positive`);
     if (s.f0_confident != null && typeof s.f0_confident !== 'boolean') errors.push(`${at}: f0_confident must be boolean`);
     if (s.f0_manual != null && typeof s.f0_manual !== 'boolean') errors.push(`${at}: f0_manual must be boolean`);
+    if (s.transpose_st != null && !(Number.isInteger(s.transpose_st) && Math.abs(s.transpose_st) <= TRANSPOSE_MAX_ST)) {
+      warnings.push(`${at}: transpose_st ${JSON.stringify(s.transpose_st)} is not a whole number of semitones within ±${TRANSPOSE_MAX_ST}: ${transposeSt(s.transpose_st)} is used`);
+    }
     if (s.voiced != null && !(isNum(s.voiced) && s.voiced >= 0 && s.voiced <= 1)) errors.push(`${at}: voiced must be in [0, 1]`);
     if (s.loudness_db != null && !isNum(s.loudness_db)) errors.push(`${at}: loudness_db must be a number or null`);
     for (const k of ['fade_in_ms', 'fade_out_ms']) {

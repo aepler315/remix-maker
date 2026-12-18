@@ -59,6 +59,21 @@ test('a map that moves nothing is treated as the identity', () => {
   assert.equal(events, 0);
 });
 
+test('a map that moves only a hold end is applied and rescales the hold', () => {
+  const state = open();
+  state.act('setCursor', 10);
+  state.act('placeNext');
+  state.project.events[0].hold = 4; // sounds from beat 10 to beat 14
+  // A monotonic bump inside (12, 20): every other probed point (0, the event
+  // at 10, the cursor, the section bounds) stays put, so only the hold end
+  // (14 -> 15.5) shows that the map is not the identity.
+  const bump = (p) => (p <= 12 || p >= 20 ? p : p + ((p - 12) * (20 - p)) / 8);
+  state.applyGridEdit({ beats: state.song.beats, mapPos: bump });
+  const e = state.project.events[0];
+  assert.equal(e.pos, 10);
+  assert.equal(e.hold, 5.5);
+});
+
 test('setViewSection emits view only on a change', () => {
   const state = open();
   const seen = [];

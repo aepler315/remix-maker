@@ -9,7 +9,9 @@
 // Events (CustomEvent, detail in parentheses):
 //   loaded    (null)            a project was opened or created
 //   song      ({ reason })      song.json changed (grid edit, sections, chords, verify flag)
-//   clips     ({ clipId })      a clip json was replaced (slice edits)
+//   clips     ({ clipId })      a clip json was replaced (slice edits); a syllable's
+//                               semitone tick sends { clipId, syllableId, reason: 'transpose',
+//                               transpose_st } with the same json object, edited in place
 //   events    (Change)          placements/rests changed (loop action, edit, undo)
 //   session   (state)           cursor / pointer / step / clip / voice changed
 //   project   ({ key })         defaults or melody settings changed
@@ -23,7 +25,7 @@
 //   closed    (null)            the open project was closed (deleted, or home)
 
 import { BeatGrid } from '../core/grid.js';
-import { parseProject, serializeProject, clipIdOf, remapEvent } from '../core/project.js';
+import { parseProject, serializeProject, clipIdOf, remapEvent, transposeSt } from '../core/project.js';
 import { snapSpans } from '../core/gridEdit.js';
 import { tempoCurve } from '../analysis/songJson.js';
 import { PlacementLoop } from '../core/loop.js';
@@ -267,8 +269,8 @@ export class AppState extends EventTarget {
    * The loop is rebuilt, which drops its undo history, on purpose: history
    * entries hold positions from before the remap, so undoing one afterwards
    * would remove whatever now sits at the old position. The grid screen keeps
-   * its own undo stack for grid edits, and its remapWith() relies on this
-   * rebuild to drop the 'grid remap' edit it makes just before.
+   * its own undo stack for grid edits; its remapWith() only calls this method
+   * and makes no event edit of its own.
    */
   applyGridEdit({ beats, mapPos = null }, reason = 'grid') {
     const map = mapPos && !isIdentity(mapPos, this._gridProbePoints()) ? mapPos : null;
@@ -299,7 +301,12 @@ export class AppState extends EventTarget {
   /** Every position applyGridEdit's map could move. */
   _gridProbePoints() {
     const pts = [0];
-    for (const e of this.project?.events || []) pts.push(e.pos);
+    // A hold's end is probed too: a map that moves only a hold's end is not
+    // the identity, and remapEvent must rescale that hold.
+    for (const e of this.project?.events || []) {
+      pts.push(e.pos);
+      if (e.hold > 0) pts.push(e.pos + e.hold);
+    }
     if (this.project?.session) pts.push(this.project.session.cursor ?? 0);
     for (const k of ['sections', 'chords', 'melody', 'key_regions']) {
       for (const o of this.song?.[k] || []) pts.push(o.start_beat, o.end_beat);
@@ -368,6 +375,53 @@ export class AppState extends EventTarget {
     }
     this._rebuildLoop();
     this.emit('clips', { clipId: json.id });
+  }
+
+  /**
+   * Set a syllable's default semitone ticks (clip json
+   * `syllables[i].transpose_st`, owner decision 2026-12-18): every placement
+   * of the syllable is shifted by it on top of its pitch target and its own
+   * placement tick. `st` is clamped to a whole number within
+   * ±TRANSPOSE_MAX_ST (24); 0 removes the field.
+   *
+   * One undo step in the editor's history (Ctrl+Z / Backspace), recorded as a
+   * loop edit with hooks, since the value lives in the clip json and not in
+   * the event list. The clip json object keeps its identity (the syllable is
+   * edited in place), so the Clips screen's slice history survives. Emits
+   * `clips` with { clipId, syllableId, reason: 'transpose', transpose_st }
+   * on the change and again on its undo and redo, which drops the render plan:
+   * the next plan gives the syllable's placements their new shift, and only
+   * those entries get a new fit job key (fitJobKey includes the semitones), so
+   * only they refit.
+   * @param {string} clipId
+   * @param {string} syllableId
+   * @param {number} st
+   * @returns {{ clipId: string, syllableId: string, from: number, to: number, placements: number }|null}
+   *   null when nothing changed (the same value); placements = how many events place the syllable
+   */
+  setSyllableTranspose(clipId, syllableId, st) {
+    const c = this.clipById(clipId);
+    if (!c) throw new Error(`No clip ${clipId}`);
+    const find = () => this.clipById(clipId)?.json.syllables?.find((x) => x.id === syllableId) || null;
+    const syl = find();
+    if (!syl) throw new Error(`No syllable ${syllableId} in clip ${clipId}`);
+    const from = transposeSt(syl.transpose_st), to = transposeSt(st);
+    if (from === to && (syl.transpose_st === undefined || syl.transpose_st === to)) return null;
+    const apply = (v) => {
+      const x = find();
+      if (!x) return;
+      if (v) x.transpose_st = v; else delete x.transpose_st;
+      this.emit('clips', { clipId, syllableId, reason: 'transpose', transpose_st: v });
+    };
+    const label = `syllable ${syl.label || syllableId} ${to > 0 ? '+' : ''}${to} st`;
+    if (this.loop) {
+      this.loop.applyEdit(label, () => {}, { undo: () => apply(from), redo: () => apply(to) });
+      this.project.session = this.loop.toSession();
+    }
+    apply(to);
+    if (this.loop) this.emit('session', this.loop.state);
+    const placements = (this.project?.events || []).filter((e) => e.type === 'place' && e.syllable === syllableId).length;
+    return { clipId, syllableId, from, to, placements };
   }
 
   // ---- Project settings --------------------------------------------------

@@ -3,3 +3,4 @@ fixtures/
 .smoke/
 out/
 *.log
+models/

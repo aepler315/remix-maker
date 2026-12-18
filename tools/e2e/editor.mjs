@@ -30,6 +30,12 @@
 //     as the Chord target (preview included), detected reads rough; a hold
 //     (H) draws a sustain bar to where it goes silent and survives nudge,
 //     drag and swap; a placement past the stretch cap is badged and counted;
+//   - semitone ticks (owner decision 2026-12-18): Alt+↑/↓ and the inspector's
+//     ▲/▼ on the selected placement, its tag on the block, one undo step each,
+//     only the ticked entry gets a new fit job key (one fit), the syllable
+//     default (state.setSyllableTranspose) on every placement of it, Natural
+//     mode, rests and no selection ignored, the inspector at 1366×768
+//     (`--only=ticks` runs just this part);
 //   - screenshots at 1920×1080 and 1366×768 (out/e2e/editor-*.png) with
 //     layout checks; key-to-frame latency and held Space (synthetic auto-repeat
 //     at 30 Hz with ~100 blocks on screen).
@@ -41,6 +47,7 @@ import { openFixtureProject, checker, OUT } from './lib.mjs';
 // E2E_PORT lets a fixer run alongside the track's own run on 8144.
 const PORT = Number(process.env.E2E_PORT) || 8144;
 const HEADED = process.argv.includes('--headed');
+const ONLY = (process.argv.find((a) => a.startsWith('--only=')) || '').slice(7) || null;
 const c = checker('editor');
 const report = { port: PORT, headless: !HEADED, latency: {}, held: {}, layout: {} };
 
@@ -1095,6 +1102,7 @@ async function main() {
   await shot('editor-1920-voices');
 
   await fixes();
+  await ticks();
 
   fs.writeFileSync(path.join(OUT, 'editor-report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ latency: report.latency, held: report.held, layout: report.layout }, null, 1));
@@ -1348,8 +1356,240 @@ async function layoutCheck(tag) {
   return { timelineH: Math.round(L.timeline.h), dockH: Math.round(L.dock.h), trayW: Math.round(L.tray.w), bigButton: [Math.round(L.bigButton.w), Math.round(L.bigButton.h)], stripOverflow: L.stripOverflow };
 }
 
+/** Every plan entry's fit job key (renderer.fitJobFor + fitJobKey), by entry key. */
+const jobKeys = () => t.app(async ({ state }) => {
+  const { fitJobFor } = await import('/src/audio/renderer.js');
+  const { fitJobKey } = await import('/src/engine/rubberband.js');
+  const out = {};
+  for (const e of state.plan) {
+    const c = state.clipById(e.clipId);
+    const job = c ? fitJobFor(e, c.mono, c.buffer.sampleRate) : null;
+    out[e.key] = job ? fitJobKey(job) : null;
+  }
+  return out;
+});
+const entryOf = (voice, pos) => t.app(({ state }, a) => {
+  const e = state.plan.find((x) => x.voice === a.voice && Math.abs(x.pos - a.pos) < 1e-9);
+  return e ? { shift: e.pitch.shift, baseShift: e.pitch.baseShift, ticks: e.pitch.transposeSt, skipped: e.pitch.skipped, warnings: e.warnings } : null;
+}, { voice, pos });
+const evAt = (voice, pos) => t.app(({ state }, a) => {
+  const e = state.project.events.find((x) => x.voice === a.voice && Math.abs(x.pos - a.pos) < 1e-9);
+  return e ? { ...e } : null;
+}, { voice, pos });
+const inspTicks = () => t.page.evaluate(() => ({
+  value: document.querySelector('.ed-inspector .in-tick')?.textContent ?? null,
+  syl: document.querySelector('.ed-inspector .in-tick-syl')?.textContent ?? null,
+  pitch: [...document.querySelectorAll('.ed-inspector .insp-facts dd')][1]?.textContent ?? null,
+}));
+
+/** Per-syllable semitone ticks in the editor. */
+async function ticks() {
+  console.log('semitone ticks');
+  const P = 40;
+  // A voice nothing else uses, in the two-section view.
+  const V = await t.app(({ state }) => Math.max(0, ...state.project.events.map((x) => x.voice)) + 1);
+  await press('Escape');
+  if ((await dbg()).mode === 'beat') { await press('Escape'); await settle(); }
+  if ((await dbg()).mode === 'song') { await press('KeyZ'); await settle(); }
+  await t.app(async ({ state }, a) => {
+    const { putEvent } = await import('/src/core/project.js');
+    state.edit('tick probe', (project) => {
+      putEvent(project, { type: 'place', voice: a.V, pos: a.P, syllable: 'c1s3' });
+      putEvent(project, { type: 'place', voice: a.V, pos: a.P + 1, syllable: 'c1s3' });
+      putEvent(project, { type: 'place', voice: a.V, pos: a.P + 2, syllable: 'c1s5' });
+      putEvent(project, { type: 'rest', voice: a.V, pos: a.P + 3, hard: false });
+    });
+    state.act('setVoice', a.V);
+    state.act('setCursor', a.P + 4);
+  }, { V, P });
+  await settle();
+  const base = await entryOf(V, P);
+  const base2 = await entryOf(V, P + 1);
+  const base3 = await entryOf(V, P + 2);
+  c.ok(base && !base.skipped && base.ticks === 0, `the probe placement is voiced and untransposed (${JSON.stringify(base)})`);
+  let blk = await blockOf(V, P);
+  c.ok(!!blk, 'the probe block is drawn');
+  if (!blk) return;
+  // Alt+↑ with nothing selected does nothing (and is not claimed).
+  const ev0 = (await snap()).events;
+  await press('Alt+ArrowUp');
+  c.eq((await snap()).events, ev0, 'Alt+↑ with no selection changes nothing');
+
+  let p = await blockCenter(blk);
+  await t.page.mouse.click(p.x, p.y);
+  await frames(2);
+  c.eq((await dbg()).selection, { type: 'place', voice: V, pos: P }, 'the probe block is selected');
+  const keys0 = await jobKeys();
+  const fit0 = await t.app(({ state }) => ({ ...(state.services.fit?.stats || {}) }));
+  const before = await snap();
+  await press('Alt+ArrowUp');
+  await frames(2);
+  const after = await snap();
+  c.eq((await evAt(V, P)).transpose_st, 1, 'Alt+↑ writes transpose_st +1 on the placement');
+  let e = await entryOf(V, P);
+  c.ok(near(e.shift, base.shift + 1, 1e-9) && e.ticks === 1 && near(e.baseShift, base.shift, 1e-9), `the plan shift moves by +1 on top of the target (${base.shift.toFixed(3)} → ${e.shift.toFixed(3)})`);
+  c.ok(near((await entryOf(V, P + 1)).shift, base2.shift, 1e-9), 'another placement of the same syllable keeps its shift');
+  let it = await inspTicks();
+  c.eq(it.value, '+1', 'the inspector shows the placement tick +1');
+  c.ok(/ticks \+1/.test(it.pitch || ''), `the inspector pitch line mentions the ticks ("${it.pitch}")`);
+  let d = await dbg();
+  blk = d.blocks.find((b) => b.voice === V && near(b.pos, P));
+  c.ok(blk?.ticks === 1 && d.blockStats.ticks >= 1, `the block carries the tick and its tag is drawn (ticks ${blk?.ticks}, tags drawn ${d.blockStats.ticks})`);
+  const keys1 = await jobKeys();
+  const diff = Object.keys(keys1).filter((k) => keys0[k] !== keys1[k]);
+  c.eq(diff, [`${V}@${P}`], 'only the ticked entry gets a new fit job key (fitJobKey includes the total shift)');
+  // The renderer asks the FitClient for that one new job only.
+  if (state0HasFit(fit0)) {
+    await t.page.waitForFunction((m) => (window.__app.state.services.fit?.stats?.misses ?? 0) > m, fit0.misses, { timeout: 5000 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 400));
+    const fit1 = await t.app(({ state }) => ({ ...(state.services.fit?.stats || {}) }));
+    report.ticksFit = { before: fit0, after: fit1 };
+    c.ok(fit1.misses - fit0.misses <= 1, `one tick costs at most one new fit (FitClient misses +${fit1.misses - fit0.misses})`);
+  }
+  await undoRedo('Alt+↑', before, after);
+
+  // ▲ ▲ via the inspector, then Alt+↓ three times: +2, then −1.
+  await t.page.click('.ed-inspector .in-tick-up');
+  await frames(1);
+  c.eq((await evAt(V, P)).transpose_st, 2, 'the inspector ▲ adds one more tick (+2)');
+  c.eq((await inspTicks()).value, '+2', 'the inspector shows +2');
+  await shot('editor-1920-ticks');
+  for (let i = 0; i < 3; i++) await press('Alt+ArrowDown');
+  c.eq((await evAt(V, P)).transpose_st, -1, 'Alt+↓ three times: −1');
+  c.eq((await inspTicks()).value, '\u22121', 'the inspector shows −1');
+  e = await entryOf(V, P);
+  c.ok(near(e.shift, base.shift - 1, 1e-9), 'the plan shift is one semitone under the target');
+  await press('Control+KeyZ');
+  c.eq((await evAt(V, P)).transpose_st, undefined, 'each tick is its own undo step (−1 → 0 removes the field)');
+  await t.page.click('.ed-inspector .in-tick-down');
+  await frames(1);
+  c.eq((await evAt(V, P)).transpose_st, -1, 'the inspector ▼ takes one tick off');
+
+  // The syllable default: every placement of c1s3 moves; it adds to the placement tick.
+  const r = await t.app(({ state }) => state.setSyllableTranspose('c1', 'c1s3', 2));
+  await frames(2);
+  c.eq(r?.placements >= 2 && r.to, 2, 'setSyllableTranspose sets the syllable default (+2)');
+  e = await entryOf(V, P);
+  c.ok(near(e.shift, base.shift + 1, 1e-9) && e.ticks === 1, `syllable +2 and placement −1 add (+1; shift ${e.shift.toFixed(3)})`);
+  c.ok(near((await entryOf(V, P + 1)).shift, base2.shift + 2, 1e-9), 'the other c1s3 placement moves +2');
+  c.ok(near((await entryOf(V, P + 2)).shift, base3.shift, 1e-9), 'a placement of another syllable does not move');
+  it = await inspTicks();
+  c.eq([it.value, it.syl], ['\u22121', 'syl +2'], 'the inspector shows the placement tick and the syllable default');
+  d = await dbg();
+  c.eq(d.blocks.filter((b) => b.voice === V && b.kind === 'place' && b.pos >= P - 1e-6 && b.pos <= P + 2 + 1e-6).map((b) => b.ticks), [1, 2, 0], 'the block tags follow the totals (+1, +2, none)');
+  await press('Control+KeyZ');
+  await frames(2);
+  c.eq(await t.app(({ state }) => state.clipById('c1').json.syllables.find((s) => s.id === 'c1s3').transpose_st), undefined, 'Ctrl+Z in the editor undoes the syllable default');
+  c.ok(near((await entryOf(V, P + 1)).shift, base2.shift, 1e-9), 'and the plan follows the undo');
+
+  // The syllable default from the editor: syl ▲ in the inspector and Alt+Shift+↑.
+  const sylOf = () => t.app(({ state }) => state.clipById('c1').json.syllables.find((s) => s.id === 'c1s3').transpose_st);
+  c.eq((await inspTicks()).syl, 'syl 0', 'the inspector shows the syllable default (0)');
+  await t.page.click('.ed-inspector .in-tick-syl-up');
+  await frames(2);
+  c.eq(await sylOf(), 1, 'the inspector syl ▲ sets the syllable default (+1)');
+  c.ok(near((await entryOf(V, P + 1)).shift, base2.shift + 1, 1e-9) && near((await entryOf(V, P)).shift, base.shift, 1e-9),
+    'every placement of the syllable moves +1 (the −1 placement lands on its target)');
+  c.ok(near((await entryOf(V, P + 2)).shift, base3.shift, 1e-9), 'a placement of another syllable does not move');
+  c.eq((await inspTicks()).syl, 'syl +1', 'the inspector shows syl +1');
+  await press('Alt+Shift+ArrowUp');
+  await frames(2);
+  c.eq(await sylOf(), 2, 'Alt+Shift+↑ adds one more (+2)');
+  c.eq((await evAt(V, P)).transpose_st, -1, 'Alt+Shift+↑ leaves the placement tick alone');
+  await press('Control+KeyZ');
+  await frames(2);
+  c.eq(await sylOf(), 1, 'Ctrl+Z undoes one syllable tick');
+  await t.page.click('.ed-inspector .in-tick-syl-down');
+  await frames(2);
+  c.eq(await sylOf(), undefined, 'the inspector syl ▼ back to 0 removes the field');
+  c.ok(near((await entryOf(V, P + 1)).shift, base2.shift, 1e-9), 'and the plan follows');
+
+  // Natural mode: the shift is exactly the ticks.
+  await t.page.selectOption('.ed-inspector .in-pitch', 'natural');
+  await frames(1);
+  e = await entryOf(V, P);
+  c.ok(near(e.shift, -1, 1e-9) && near(e.baseShift, 0, 1e-9), `Natural: the ticks still apply (shift ${e.shift})`);
+
+  // A rest takes no tick.
+  blk = await blockOf(V, P + 3);
+  if (blk) {
+    p = await blockCenter(blk);
+    await t.page.mouse.click(p.x, p.y);
+    await frames(1);
+    const evs = (await snap()).events;
+    await press('Alt+ArrowUp');
+    c.eq((await snap()).events, evs, 'Alt+↑ on a rest changes nothing');
+  }
+
+  // The inspector at 1366×768: the tick controls are visible inside it.
+  // Select at 1920 (lane 7 may sit under the dock at 768 px), then resize.
+  blk = await blockOf(V, P);
+  if (blk) {
+    p = await blockCenter(blk);
+    await t.page.mouse.click(p.x, p.y);
+    await frames(2);
+  }
+  await t.page.setViewportSize({ width: 1366, height: 768 });
+  await settle();
+  c.eq((await dbg()).selection, { type: 'place', voice: V, pos: P }, '1366×768: the probe placement is still selected');
+  const lay = await t.page.evaluate(() => {
+    const box = (el) => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom }; };
+    const insp = document.querySelector('.ed-inspector');
+    const ib = box(insp);
+    const parts = ['.in-tick-syl-down', '.in-tick-syl', '.in-tick-syl-up', '.in-tick-down', '.in-tick', '.in-tick-up'].map((s) => box(insp.querySelector(s)));
+    const strong = insp.querySelector('.insp-title strong');
+    const title = { text: strong?.textContent ?? '', full: !!strong && strong.scrollWidth <= strong.clientWidth + 1 };
+    return { ib, parts, title, sel: insp.dataset.kind, inside: parts.every((b) => b.l >= ib.l - 0.5 && b.r <= ib.r + 0.5 && b.t >= ib.t - 0.5 && b.b <= ib.b + 0.5 && b.r > b.l), hOverflow: insp.scrollWidth > insp.clientWidth + 1, scrolls: insp.scrollHeight > insp.clientHeight + 1 };
+  });
+  report.ticksLayout1366 = lay;
+  c.ok(lay.title.full && lay.title.text.length > 0, `1366×768: the syllable label in the inspector head is not cut off by the tick controls (${JSON.stringify(lay.title)})`);
+  c.ok(lay.inside && !lay.hOverflow, `1366×768: syl ▼ value ▲ and ▼ value ▲ sit inside the inspector (${JSON.stringify(lay)})`);
+  await shot('editor-1366-ticks');
+  await t.page.setViewportSize({ width: 1920, height: 1080 });
+  await settle();
+
+  // Save and reopen through the shell's own path (store → assembleFolder →
+  // state.load): both tick fields come back and the plan shifts match.
+  await t.app(({ state }) => state.setSyllableTranspose('c1', 'c1s3', 2));
+  const saved = { ev: await evAt(V, P), shift: (await entryOf(V, P)).shift, shift2: (await entryOf(V, P + 1)).shift };
+  const reopened = await t.app(async ({ state, app }) => {
+    if (!state.services.store || !state.folder) return { skipped: true };
+    await state.saveNow();
+    const ok = await app.openProject(state.folder.id, { screen: 'editor' });
+    return { ok, syl: state.clipById('c1').json.syllables.find((x) => x.id === 'c1s3').transpose_st };
+  });
+  await settle();
+  if (reopened.skipped) console.log('  (no store: save/reload not checked)');
+  else {
+    c.ok(reopened.ok, 'the project reopens from the store');
+    c.eq(reopened.syl, 2, 'the syllable default survives save and reload (clip json)');
+    c.eq((await evAt(V, P))?.transpose_st, saved.ev.transpose_st, 'the placement tick survives save and reload (project.json)');
+    c.ok(near((await entryOf(V, P))?.shift, saved.shift, 1e-9) && near((await entryOf(V, P + 1))?.shift, saved.shift2, 1e-9), 'the reloaded plan shifts match');
+  }
+
+  // Clean up the probe.
+  await t.app(({ state }, a) => {
+    state.setSyllableTranspose('c1', 'c1s3', 0);
+    state.edit('tick probe cleanup', (project) => { project.events = project.events.filter((x) => x.voice !== a.V); });
+    state.act('setVoice', 1);
+  }, { V });
+  await press('Escape');
+  await settle();
+}
+const state0HasFit = (s) => s && Number.isFinite(s.misses);
+
+/** `--only=ticks`: open the fixture and run the ticks part alone. */
+async function onlyTicks() {
+  t = await openFixtureProject({ screen: 'editor', port: PORT, headless: !HEADED, viewport: { width: 1920, height: 1080 } });
+  await settle();
+  await ticks();
+  fs.writeFileSync(path.join(OUT, 'editor-ticks-report.json'), JSON.stringify(report, null, 2));
+  c.eq(t.errors(), [], 'no console errors or page errors');
+}
+
 try {
-  await main();
+  if (ONLY === 'ticks') await onlyTicks();
+  else await main();
 } catch (e) {
   console.error(e);
   c.ok(false, `script error: ${e.message}`);

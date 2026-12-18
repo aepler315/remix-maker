@@ -206,15 +206,10 @@ export default function create(state, app) {
     undoStack.push({ label, field, before: state.song[field], after: value });
     if (undoStack.length > UNDO_MAX) undoStack.shift();
     ownWrite = true;
-    try {
-      state.setSongField(field, value);
-      // The Song grid's undo puts back its snapshot of these fields and
-      // checks only song.beats for staleness, so a grid undo after this edit
-      // would silently revert it. Installing a copy of the same beats (no
-      // position moves) makes that history stale instead: the grid clears it
-      // with a warning rather than throwing this edit away.
-      if (GRID_SPAN_FIELDS.includes(field) && Array.isArray(state.song.beats)) state.setSongField('beats', state.song.beats.slice());
-    } finally { ownWrite = false; }
+    // A grid undo never reverts this edit: the Song grid's history records
+    // the identity of the GRID_SPAN_FIELDS arrays it left, and setSongField
+    // installs a new array, so that history reads as stale and is cleared.
+    try { state.setSongField(field, value); } finally { ownWrite = false; }
   }
 
   function undo() {

@@ -42,7 +42,7 @@ import { sectionIndexAt, canonicalPos } from '../../../core/grid.js';
 import {
   formatPosition, formatReadout, parseOffset, nextSubdivision, stepOptions, stepLabel, addBeats,
 } from '../../../core/positions.js';
-import { findEvent, putEvent, removeEvent, voicesInUse } from '../../../core/project.js';
+import { findEvent, putEvent, removeEvent, voicesInUse, transposeSt } from '../../../core/project.js';
 import { suggestSource, propagate, applyPropagation, eventsInSection } from '../../../core/propagate.js';
 import { resolveMelodyNotes } from '../../../core/melody.js';
 import { BlockLayer, drawGhost } from './blocks.js';
@@ -51,7 +51,7 @@ import { Tray } from './tray.js';
 import { Inspector } from './inspector.js';
 import { PropagationBar } from './propagation.js';
 import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE, MELODY_BUTTON } from './selection.js';
-import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus, capBadge, warningList } from './rules.js';
+import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus, capBadge, warningList, applyTicks, tickTag, syllableTickRequest } from './rules.js';
 import { clipIdOf } from '../../../core/project.js';
 
 loadCss(new URL('./editor.css', import.meta.url));
@@ -210,6 +210,8 @@ export default function create(state, app) {
     onDelete: () => deleteSelected(),
     onHard: (hard) => setRestHard(hard),
     onDeselect: () => select(null),
+    onTick: (delta) => tickSelected(delta),
+    onSylTick: (delta) => tickSyllableDefault(delta),
   });
   const dock = h('footer.ed-dock', null, actions, tray.el, inspector.el);
 
@@ -597,6 +599,26 @@ export default function create(state, app) {
     return change;
   }
 
+  /**
+   * Alt+Shift+↑ / Alt+Shift+↓ and the inspector's syl ▼/▲: one semitone on
+   * the selected placement's syllable default (clip json transpose_st), which
+   * every placement of that syllable adds. One undo step (state.setSyllableTranspose).
+   */
+  function tickSyllableDefault(delta) {
+    const ev = selectedEvent();
+    if (!ev || ev.type !== 'place') { if (ui.sel) setStatus('Ticks move placements, not rests'); return null; }
+    const syl = state.syllableById(ev.syllable);
+    const req = syllableTickRequest(ev, syl, clipIdOf(ev.syllable), delta, transposeSt);
+    if (!req) { setStatus(syl ? `Syllable tick is at its limit (${tickTag(transposeSt(syl.transpose_st)) || '0'} st)` : 'Syllable not found'); return null; }
+    let r = null;
+    try { r = state.setSyllableTranspose(req.clipId, req.syllableId, req.to); } catch (e) { setStatus(String(e?.message || e)); return null; }
+    view?.invalidateStatic();
+    touch('inspector', 'lanes');
+    if (r) setStatus(`${labelOf(ev.syllable)}: syllable tick ${tickTag(r.to) || '0'} st on ${r.placements} placement${r.placements === 1 ? '' : 's'}`);
+    if (r) { try { state.services.transport?.audition?.(ev); } catch { /* sound is optional */ } }
+    return r;
+  }
+
   /** Move the cursor as a jump to a section: the view shows that section first. */
   function jumpCursor(pos) {
     ui.explicit = true;
@@ -763,6 +785,38 @@ export default function create(state, app) {
     });
     const now = selectedEvent();
     if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+  }
+
+  /**
+   * The selected events as a list. The editor selects one event at a time
+   * today; tickSelected works over this list so a multi-selection ticks
+   * every selected placement in one undo step when one exists.
+   */
+  function selectionList() {
+    return ui.sel ? [ui.sel] : [];
+  }
+
+  /**
+   * Alt+↑ / Alt+↓ and the inspector's ▲/▼: one semitone tick up or down on
+   * every selected placement (its `transpose_st`, added on top of whatever
+   * pitch target is active and of the syllable's default tick). One undo step.
+   */
+  function tickSelected(delta) {
+    const sels = selectionList().filter((s) => s.type === 'place');
+    if (!sels.length || !state.loop) { if (ui.sel) setStatus('Ticks move placements, not rests'); return null; }
+    let changed = [];
+    const change = state.edit(delta > 0 ? 'tick up' : 'tick down', (project) => {
+      changed = applyTicks(project, sels, delta, transposeSt, findEvent);
+    });
+    revalidateSelection();
+    view?.invalidateStatic();
+    touch('inspector', 'lanes');
+    const ev = selectedEvent();
+    if (!changed.length) setStatus(`Placement tick is at its limit (${tickTag(transposeSt(ev?.transpose_st)) || '0'} st)`);
+    else if (changed.length === 1 && ev) setStatus(`${labelOf(ev.syllable)}: placement tick ${tickTag(changed[0].to) || '0'} st`);
+    else setStatus(`${changed.length} placements ${delta > 0 ? 'up' : 'down'} one semitone`);
+    if (changed.length && ev?.type === 'place') { try { state.services.transport?.audition?.(ev); } catch { /* sound is optional */ } }
+    return change;
   }
 
   function setRestHard(hard) {
@@ -1016,7 +1070,8 @@ export default function create(state, app) {
       if (hit.kind === 'place') {
         const badge = capBadge(cappedOf(ref));
         const ws = warningList(badge, ref.warnings);
-        const pitch = ref.pitch && !ref.pitch.skipped ? ` · ${ref.pitch.shift >= 0 ? '+' : '−'}${Math.abs(ref.pitch.shift).toFixed(1)} st` : '';
+        const ticks = ref.pitch?.transposeSt ? ` (ticks ${tickTag(ref.pitch.transposeSt)})` : '';
+        const pitch = ref.pitch && !ref.pitch.skipped ? ` · ${ref.pitch.shift >= 0 ? '+' : '−'}${Math.abs(ref.pitch.shift).toFixed(1)} st${ticks}` : '';
         fill(tip,
           h('div.tip-head', null, h('strong', null, labelOf(ref.syllableId)), h('span.muted', null, ` ${ref.syllableId} · voice ${ref.voice}`)),
           h('div.num', null, `${formatPosition(ref.pos)}${pitch}${ref.missing ? '' : ` · ${ref.lengthMode} ${ref.stretch.toFixed(2)}×`}${ref.holdEnd != null && !ref.missing ? ' · held (H)' : ''}`),
@@ -1257,6 +1312,14 @@ export default function create(state, app) {
         return true;
       }
       case 'Delete': if (!plain) return false; if (ui.sel) deleteSelected(); return true;
+      case 'ArrowUp': case 'ArrowDown':
+        // Alt+↑ / Alt+↓: semitone tick on the selected placement(s);
+        // Alt+Shift+↑ / ↓: on the selected placement's syllable default.
+        if (!alt || ctrl) return false;
+        if (!ui.sel) return false;
+        if (shift) tickSyllableDefault(c === 'ArrowUp' ? 1 : -1);
+        else tickSelected(c === 'ArrowUp' ? 1 : -1);
+        return true;
       case 'PageDown': if (ctrl || alt) return false; pageBy(+1); return true;
       case 'PageUp': if (ctrl || alt) return false; pageBy(-1); return true;
       default: break;
@@ -1421,6 +1484,7 @@ export default function create(state, app) {
           syllable: b.kind === 'place' ? b.ref.syllableId : null, x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, warn: b.warn,
           warnings: b.kind === 'place' ? [...(b.ref.warnings || [])] : [],
           holdEnd: b.kind === 'place' ? (b.ref.holdEnd ?? null) : null,
+          ticks: b.kind === 'place' ? (b.ref.pitch?.transposeSt ?? 0) : 0,
           cap: b.kind === 'place' ? (capBadge(cappedOf(b.ref)) || null) : null,
         })),
         blockStats: { ...blocks.stats },

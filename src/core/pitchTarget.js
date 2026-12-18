@@ -11,8 +11,22 @@
 // -tuning before the search and the result moved back. Searching against the
 // raw source would, for a song 40 cents sharp, pick a tone that ends up
 // farther from the voice than its neighbour.
+//
+// Semitone ticks (owner decision 2026-12-18): after the mode's target is
+// found, the syllable's default tick (clip json syllables[i].transpose_st)
+// and the placement's own tick (project.json place event transpose_st,
+// passed as `transpose`) are added to it, in every mode, Natural and Manual
+// included: targetMidi and shift both move by their sum. The result says how
+// much came from ticks (transposeSt) and what the mode alone gave
+// (baseShift). A syllable the modes skip (unvoiced, voiced < 20%) has no
+// usable target, so its active target is "no shift"; ticks add on top of
+// that: with ticks ≠ 0 it comes back not skipped, shift = ticks exactly (no
+// chord/key/melody snap, baseShift 0), ticksOnly = true and the skip reason
+// kept. targetMidi = sourceMidi + ticks when the f0 is known, else both null.
+// With no ticks it stays skipped and unshifted, as before.
 
 import { POS_EPSILON } from './grid.js';
+import { transposeSt } from './project.js';
 import { hzToMidi, nameToPc, mod12, chordPcs, scalePcs, nearestMidiWithPc } from './music.js';
 import { MelodyIndex, resolveMelodyNotes } from './melody.js';
 
@@ -164,6 +178,30 @@ function result(sourceMidi, targetMidi, usedMode, reason = null, skipped = false
   return { sourceMidi, targetMidi, shift, skipped, reason, usedMode, tuningCents };
 }
 
+/** The semitone ticks of one placement: the syllable's default plus the placement's own (integers). */
+export function ticksOf(syllable, transpose = 0) {
+  return transposeSt(syllable?.transpose_st) + transposeSt(transpose);
+}
+
+/** Add `ticks` semitones on top of a mode's target; a skipped target is "no shift", so ticks alone. */
+function withTicks(r, ticks) {
+  r.transposeSt = ticks;
+  r.baseShift = r.shift;
+  r.ticksOnly = false;
+  if (!ticks) return r;
+  if (r.skipped) {
+    r.skipped = false;
+    r.ticksOnly = true;
+    r.baseShift = 0;
+    r.targetMidi = r.sourceMidi != null ? r.sourceMidi + ticks : null;
+    r.shift = ticks;
+  } else if (r.targetMidi != null && r.sourceMidi != null) {
+    r.targetMidi += ticks;
+    r.shift = r.targetMidi - r.sourceMidi;
+  }
+  return r;
+}
+
 function chordTarget(ctx, src, pos, usedMode, reason) {
   const t = ctx.tuning;
   const ch = ctx.chordAt(pos);
@@ -179,13 +217,24 @@ function chordTarget(ctx, src, pos, usedMode, reason) {
 /**
  * Pitch target using a prepared context (the fast path for many lookups).
  * @param {PitchContext} ctx
- * @param {{ mode: string, syllable: object, pos: number, manual?: { semitones?: number, cents?: number } }} args
+ * @param {{ mode: string, syllable: object, pos: number, manual?: { semitones?: number, cents?: number },
+ *   transpose?: number }} args
+ *   transpose: the placement's own semitone ticks (place event transpose_st); the syllable's
+ *   default ticks (syllable.transpose_st) are read from the syllable. Both add to the target.
  * @returns {{ sourceMidi: number|null, targetMidi: number|null, shift: number, skipped: boolean,
- *   reason: string|null, usedMode: string, tuningCents: number }}
+ *   reason: string|null, usedMode: string, tuningCents: number, transposeSt: number, baseShift: number,
+ *   ticksOnly: boolean }}
  *   usedMode is the rule that produced the target: 'chord' | 'key-tonic' | 'keysnap' | 'melody' |
  *   'chord-fallback' (Melody with no usable note) | 'manual' | 'natural'.
+ *   shift = baseShift (the mode's own shift) + transposeSt (ticks). A syllable the modes skip
+ *   (unvoiced, voiced<20%) with ticks ≠ 0 is returned not skipped with shift = ticks, baseShift 0,
+ *   ticksOnly true and its skip reason; with no ticks it stays skipped (shift 0).
  */
-export function pitchTargetIn(ctx, { mode, syllable, pos, manual = null }) {
+export function pitchTargetIn(ctx, { mode, syllable, pos, manual = null, transpose = 0 }) {
+  return withTicks(modeTarget(ctx, mode, syllable, pos, manual), ticksOf(syllable, transpose));
+}
+
+function modeTarget(ctx, mode, syllable, pos, manual) {
   const f0 = syllable?.f0_hz;
   if (!(Number.isFinite(f0) && f0 > 0)) return result(null, null, 'natural', 'unvoiced', true);
   const src = hzToMidi(f0);
@@ -223,14 +272,15 @@ export function pitchTargetIn(ctx, { mode, syllable, pos, manual = null }) {
  * for the contract but unused: chords, keys and notes are all in beats.
  * @param {{ mode: string, syllable: object, pos: number, song: object, grid?: object,
  *   melodyNotes?: Array|null, manual?: {semitones?: number, cents?: number},
- *   confidenceThreshold?: number, project?: object|null }} args
+ *   confidenceThreshold?: number, project?: object|null, transpose?: number }} args
+ *   transpose: the placement's own semitone ticks, added with the syllable's (see pitchTargetIn).
  *   project (optional): with melodyNotes null, its melody.source decides the
  *   notes exactly as buildRenderPlan does (None or an unloaded MIDI = no
  *   notes = 'chord-fallback'), so a preview matches the placement. Without
  *   it, null still means the detected melody.
  */
-export function pitchTarget({ mode, syllable, pos, song, grid = null, melodyNotes = null, manual = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD, project = null }) {
+export function pitchTarget({ mode, syllable, pos, song, grid = null, melodyNotes = null, manual = null, confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD, project = null, transpose = 0 }) {
   void grid;
   const ctx = new PitchContext({ song, melodyNotes, confidenceThreshold, project });
-  return pitchTargetIn(ctx, { mode, syllable, pos, manual });
+  return pitchTargetIn(ctx, { mode, syllable, pos, manual, transpose });
 }

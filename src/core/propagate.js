@@ -34,7 +34,7 @@
 //
 // Holds (a place event's `hold`, owner decision "Hold wins") copy with their
 // events in both modes; they are relative to the event, so they need no
-// re-alignment.
+// re-alignment. So do a placement's semitone ticks (`transpose_st`).
 //
 // When the target is shorter the pattern is cut at its end. When it is
 // longer, pass p starts on target bar p × (source bar count), always a real
@@ -325,6 +325,9 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
       const ev = { type: 'place', voice: e.voice, pos, syllable };
       if (e.override && Object.keys(e.override).length) ev.override = structuredClone(e.override);
       if (e.hold !== undefined) ev.hold = e.hold;
+      // A placement's own semitone ticks copy with it in both modes, like an
+      // override (the syllable's default tick comes from the clip anyway).
+      if (e.transpose_st !== undefined) ev.transpose_st = e.transpose_st;
       out.push(ev);
     }
     if (emitted) usedPasses = pass + 1;

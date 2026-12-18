@@ -373,6 +373,107 @@ export function proposeCuts(mono, sampleRate, { expected = null } = {}) {
   };
 }
 
+/** Aligner cuts: the band envelope's minimum between two syllables' nuclei,
+ *  pulled towards the aligner's own boundary by this many dB per 10 ms away
+ *  from it. 0 = the deepest dip between the nuclei wherever it is; large =
+ *  the aligner's boundary as is. Measured on clip1 (truth.json) and the dev
+ *  set (tools/eval-align.mjs): 0.5. */
+const ALIGN_PULL_DB_PER_10MS = 0.5;
+/** ...searched no closer than this to either nucleus. */
+const ALIGN_NUCLEUS_PAD_S = 0.02;
+/** The first and last aligned letters extend the speech extent by at most this. */
+const ALIGN_EDGE_REACH_S = 0.1;
+
+/**
+ * Syllable cuts from a forced alignment of the transcript (speech/align):
+ * the aligner-driven counterpart of proposeCuts, with one slice per
+ * transcript syllable by construction.
+ *
+ * The aligner times letters to a 20 ms frame and its letter spikes sit late
+ * in their sounds, so its boundaries are a guide, not the cut: each cut goes
+ * to the 1 ms band envelope's minimum between the two syllables' nuclei
+ * (their vowel letters), pulled towards the aligner's boundary (the midpoint
+ * between the last letter of one syllable and the first of the next), then
+ * moves to just before the next syllable when a pause lies between them,
+ * as proposeCuts' cuts do. The speech extent walks out from the first and
+ * last nuclei as in proposeCuts.
+ *
+ * Pure and synchronous: the alignment itself (a model in a Worker) happens
+ * elsewhere, so a caller without one falls back to proposeCuts.
+ * @param {Float32Array} mono
+ * @param {number} sampleRate
+ * @param {{ syllables: Array<{ label?: string, start: number, end: number, nucleus: number, confidence?: number }> }} aligned
+ *   per transcript syllable, in clip seconds: its first letter's start, last
+ *   letter's end and its vowel's time (alignTranscript() in speech/align).
+ * @param {{ pullDbPer10ms?: number, refine?: boolean }} [opts] refine: false
+ *   keeps the aligner's boundaries (no acoustic refinement).
+ * @returns {{ cuts: number[], speech: {start: number, end: number}, onsets: number[], mismatch: number,
+ *   detected: number[], added: number[], merged: number[], slices: Array<{start: number, end: number}>,
+ *   labels: string[], confidence: number[], aligned: number[], source: 'aligner' }}
+ *   proposeCuts' shape (detected/added/merged empty, mismatch 0) plus
+ *   `labels` and `confidence` (0..1, the aligner's mean letter probability)
+ *   per slice, and `aligned`: the unrefined aligner boundary behind each cut.
+ */
+export function cutsFromAlignment(mono, sampleRate, aligned, { pullDbPer10ms = ALIGN_PULL_DB_PER_10MS, refine = true } = {}) {
+  const ctx = clipContext(mono, sampleRate);
+  const duration = mono.length / sampleRate;
+  const syl = (aligned?.syllables ?? []).filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end));
+  const base = { detected: [], added: [], merged: [], mismatch: 0, source: 'aligner' };
+  if (!syl.length) {
+    return { ...base, cuts: [], speech: { start: 0, end: duration }, onsets: [], slices: [{ start: 0, end: duration }], labels: [], confidence: [], aligned: [] };
+  }
+  const E = ctx.env;
+  const nu = syl.map((s) => Math.max(s.start, Math.min(s.end, Number.isFinite(s.nucleus) ? s.nucleus : (s.start + s.end) / 2)));
+  const coarse = [];
+  for (let i = 0; i + 1 < syl.length; i++) coarse.push((syl[i].end + syl[i + 1].start) / 2);
+  const cuts = [];
+  for (let i = 0; i < coarse.length; i++) {
+    const c = coarse[i];
+    let cut = c;
+    const lo = nu[i] + ALIGN_NUCLEUS_PAD_S, hi = nu[i + 1] - ALIGN_NUCLEUS_PAD_S;
+    if (refine && hi > lo) {
+      const k0 = Math.max(0, Math.round(lo / E.hop)), k1 = Math.min(E.frames - 1, Math.round(hi / E.hop));
+      let best = -1, bv = Infinity;
+      for (let k = k0; k <= k1; k++) {
+        const v = E.db[k] + pullDbPer10ms * Math.abs(k * E.hop - c) / 0.01;
+        if (v < bv) { bv = v; best = k; }
+      }
+      if (best >= 0) cut = hugNextOnset(mono, sampleRate, best * E.hop, nu[i], nu[i + 1]);
+    }
+    // Cuts stay in order and leave every slice at least 10 ms.
+    const prev = cuts.length ? cuts[cuts.length - 1] : -Infinity;
+    cuts.push(Math.min(duration, Math.max(cut, prev + 0.01)));
+  }
+  const { hop } = onsetEnvelope(ctx);
+  const n = onsetEnvelope(ctx).db.length;
+  const frameOf = (t) => Math.max(0, Math.min(n - 1, Math.floor(t / hop)));
+  const speech = speechExtent(mono, sampleRate, frameOf(nu[0]), frameOf(nu[nu.length - 1]), hop, duration);
+  // The first and last letters may reach a little past the walk (a weak
+  // onset consonant), never far: a letter far outside it is a misalignment.
+  speech.start = Math.min(speech.start, Math.max(syl[0].start, speech.start - ALIGN_EDGE_REACH_S));
+  speech.end = Math.max(speech.end, Math.min(syl[syl.length - 1].end, speech.end + ALIGN_EDGE_REACH_S));
+  if (cuts.length) {
+    speech.start = Math.min(speech.start, cuts[0] - 0.01);
+    speech.end = Math.max(speech.end, cuts[cuts.length - 1] + 0.01);
+  }
+  speech.start = Math.max(0, speech.start);
+  speech.end = Math.min(duration, speech.end);
+  const slices = [];
+  let s = speech.start;
+  for (const c of cuts) { slices.push({ start: s, end: c }); s = c; }
+  slices.push({ start: s, end: speech.end });
+  return {
+    ...base,
+    cuts,
+    speech,
+    onsets: nu,
+    slices,
+    labels: syl.map((x) => x.label ?? ''),
+    confidence: syl.map((x) => x.confidence ?? null),
+    aligned: coarse,
+  };
+}
+
 /** A cut with a pause after it moves to just before the sound resumes. Any
  *  minimum inside silence is as deep as any other, but where it lands
  *  matters downstream: everything between a slice's start and its anchor is

@@ -69,6 +69,27 @@ export function syllabify(text) {
 }
 
 /**
+ * syllabify() plus where each syllable sits in its word: `start` and `end`
+ * are UTF-16 offsets into `words[word]` (the cleaned word, dots removed), so
+ * a forced aligner that times each letter of the word can time each
+ * syllable. A word's labels concatenate to the word, so the spans tile it.
+ * @param {string} text
+ * @returns {{ words: string[], syllables: Array<{ label: string, word: number, start: number, end: number }> }}
+ */
+export function syllableSpans(text) {
+  const { words, syllables } = syllabify(text);
+  const at = new Array(words.length).fill(0);
+  return {
+    words,
+    syllables: syllables.map((s) => {
+      const start = at[s.word];
+      at[s.word] += s.label.length;
+      return { label: s.label, word: s.word, start, end: at[s.word] };
+    }),
+  };
+}
+
+/**
  * Strips punctuation from one whitespace token. Returns its dot-separated
  * pieces (one piece when there is no internal dot), or null when nothing
  * word-like is left.

@@ -3,18 +3,21 @@
 // With a placement selected it shows what the render plan made of it (target
 // note, stretch, how its body ends, warnings) and its per-placement
 // overrides: pitch mode, semitones and cents, length mode, fill, formant
-// preservation, plus a syllable swap menu and Delete. With a rest selected:
+// preservation, plus a syllable swap menu and Delete. The Ticks field moves
+// the placement up or down a semitone (▲/▼, Alt+↑/↓) on top of whatever
+// pitch target is active and of the syllable's own default tick, which it
+// shows read-only beside the value. With a rest selected:
 // hard or soft, and Delete. With nothing selected it shows what Space would
 // do next. Built once; update() only rewrites values.
 
 import { h, fill } from '../../dom.js';
 import { formatPosition, stepLabel } from '../../../core/positions.js';
 import { midiName, nameToPc, keyPrefersFlats } from '../../../core/music.js';
-import { effectiveSettings } from '../../../core/project.js';
+import { effectiveSettings, transposeSt } from '../../../core/project.js';
 import { pitchTarget } from '../../../core/pitchTarget.js';
 import { fmtTime } from '../../dom.js';
 import { melodySource, MELODY_LABEL, MELODY_TITLE, previewTargetArgs, offsetPlaceholders } from './selection.js';
-import { clampNumber, capBadge, holdText, warningList } from './rules.js';
+import { clampNumber, capBadge, holdText, warningList, tickTag } from './rules.js';
 
 const PITCH_LABEL = { chord: 'Chord', keysnap: 'Key-snap', melody: 'Melody', manual: 'Manual', natural: 'Natural' };
 const USED_LABEL = {
@@ -34,7 +37,8 @@ function signed(x, digits = 1) {
 export class Inspector {
   /**
    * @param {{ onOverride: (patch: object) => void, onSwap: (sid: string) => void,
-   *   onDelete: () => void, onHard: (hard: boolean) => void, onDeselect: () => void }} handlers
+   *   onDelete: () => void, onHard: (hard: boolean) => void, onDeselect: () => void,
+   *   onTick?: (delta: number) => void }} handlers
    */
   constructor(handlers) {
     this.on = handlers;
@@ -67,6 +71,16 @@ export class Inspector {
       hard: h('input.in-hard', { type: 'checkbox' }),
     };
     this.f.hard.addEventListener('change', () => { this.on.onHard(this.f.hard.checked); this.f.hard.blur(); });
+    // Semitone ticks: the syllable's default (syl ▼ value ▲) and this placement's (▼ value ▲).
+    const tickBtn = (cls, text, delta, title) => h(`button.btn.small.ghost.${cls}`, { type: 'button', title, onclick: () => this.on.onTick?.(delta) }, text);
+    this.f.tickDown = tickBtn('in-tick-down', '▼', -1, 'One semitone down for this placement (Alt+↓)');
+    this.f.tickUp = tickBtn('in-tick-up', '▲', 1, 'One semitone up for this placement (Alt+↑)');
+    this.f.tickVal = h('output.in-tick.num', { title: 'This placement\'s semitone ticks, added on top of its pitch target' }, '0');
+    // The syllable's default: syl ▼ value ▲ (applies to every placement of the syllable).
+    const sylBtn = (cls, text, delta, title) => h(`button.btn.small.ghost.${cls}`, { type: 'button', title, onclick: () => this.on.onSylTick?.(delta) }, text);
+    this.f.tickSyl = h('span.in-tick-syl.muted');
+    this.f.tickSylDown = sylBtn('in-tick-syl-down', '▼', -1, 'One semitone down for every placement of this syllable (Alt+Shift+↓)');
+    this.f.tickSylUp = sylBtn('in-tick-syl-up', '▲', 1, 'One semitone up for every placement of this syllable (Alt+Shift+↑)');
 
     this.title = h('div.insp-title');
     this.facts = h('dl.insp-facts');
@@ -80,12 +94,15 @@ export class Inspector {
       field('Length', 'Length mode for this placement', this.f.length),
       field('Fill %', 'Stretch fill: the share of the slot the body fills', this.f.fill),
       field('Formants', 'Formant preservation for this placement', this.f.formant));
+    // In the head row, beside Delete, so a selection still fits the dock at 768 px.
+    this.ticks = h('span.insp-ticks', { title: 'Semitone ticks: added on top of whatever pitch target is active (Alt+↑ / Alt+↓)' },
+      this.f.tickSylDown, this.f.tickSyl, this.f.tickSylUp, h('span.in-tick-sep'), this.f.tickDown, this.f.tickVal, this.f.tickUp);
     this.restForm = h('div.insp-form', null, h('label.insp-check', null, this.f.hard, 'Hard rest (silences what still rings in the voice)'));
     this.del = h('button.btn.small.danger.insp-delete', { type: 'button', title: 'Delete (Delete key)', onclick: () => this.on.onDelete() }, 'Delete');
     this.desel = h('button.btn.small.ghost.insp-desel', { type: 'button', title: 'Deselect (Esc)', onclick: () => this.on.onDeselect() }, '×');
     this.buttons = h('div.insp-buttons', null, this.del, this.desel);
     this.el = h('section.ed-inspector', { 'aria-label': 'Placement' },
-      h('div.insp-head', null, this.title, this.buttons),
+      h('div.insp-head', null, this.title, this.ticks, this.buttons),
       this.facts, this.warnings, this.placeForm, this.restForm);
     this._swapKey = '';
   }
@@ -137,6 +154,7 @@ export class Inspector {
     this.placeForm.hidden = !(event && event.type === 'place');
     this.restForm.hidden = !(event && event.type === 'rest');
     this.buttons.hidden = !event;
+    this.ticks.hidden = !(event && event.type === 'place');
 
     if (!event) {
       const loop = state.loop;
@@ -158,7 +176,9 @@ export class Inspector {
         ['Cursor', loop ? at(loop.cursor) : '—', 'num'],
         ['Step', loop ? stepLabel(loop.step, loop.triplet) : '—'],
         syl && ['Spoken', Number.isFinite(syl.f0_hz) ? `${note(target?.sourceMidi)}${syl.f0_confident === false ? ' (low confidence)' : ''}` : 'unvoiced'],
-        target && !target.skipped && ['Lands on', `${note(target.targetMidi)} (${signed(target.shift)} st, ${this._used(target.usedMode)})`, 'num'],
+        target && !target.skipped && ['Lands on', target.ticksOnly
+          ? `${target.targetMidi != null ? `${note(target.targetMidi)} ` : ''}(${signed(target.shift)} st, ticks only)`
+          : `${note(target.targetMidi)} (${signed(target.shift)} st, ${this._used(target.usedMode)})`, 'num'],
         ci < 0 && ['', 'No active clip'],
       ]);
       fill(this.warnings);
@@ -178,9 +198,11 @@ export class Inspector {
     const o = event.override || {};
     const set = effectiveSettings(state.project, event);
     const p = entry?.pitch;
+    const ticks = p?.transposeSt ? `, ticks ${tickTag(p.transposeSt)}` : '';
     const pitchText = !entry ? '—' : entry.missing ? 'syllable missing'
       : p?.skipped ? `no shift (${p.reason || 'skipped'})`
-        : `${note(p?.sourceMidi)} → ${note(p?.targetMidi)} (${signed(p?.shift ?? 0)} st, ${this._used(p?.usedMode)})`;
+        : p?.ticksOnly ? `${p.sourceMidi != null ? `${note(p.sourceMidi)} → ${note(p.targetMidi)} ` : ''}(${signed(p.shift)} st, ticks only: ${p.reason || 'no target'})`
+          : `${note(p?.sourceMidi)} → ${note(p?.targetMidi)} (${signed(p?.shift ?? 0)} st, ${this._used(p?.usedMode)}${ticks})`;
     const endKey = entry && !entry.missing ? (entry.endReason === 'natural' && entry.lengthMode === 'overlap' ? 'natural' : entry.endReason) : null;
     const cut = entry?.truncateAt != null ? ' (cut)' : '';
     const ends = endKey ? `${END_LABEL[endKey] || endKey}${cut}` : '';
@@ -232,6 +254,12 @@ export class Inspector {
     this.f.fill.placeholder = String(Math.round((state.project.defaults.fill ?? 1) * 100));
     if (document.activeElement !== this.f.formant) this.f.formant.value = o.formant_preserve == null ? '' : o.formant_preserve ? 'on' : 'off';
     if (document.activeElement !== this.f.swap) this.f.swap.value = event.syllable;
+    const own = transposeSt(event.transpose_st), def = transposeSt(syl?.transpose_st);
+    this.f.tickVal.textContent = tickTag(own) || '0';
+    this.f.tickVal.dataset.value = String(own);
+    this.f.tickSyl.textContent = `syl ${tickTag(def) || '0'}`;
+    this.f.tickSyl.dataset.value = String(def);
+    this.f.tickSyl.title = `The syllable's default tick (${tickTag(def) || '0'} st): adds to every placement of it (Alt+Shift+↑ / ↓)`;
   }
 }
 

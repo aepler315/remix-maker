@@ -26,6 +26,21 @@ export function shiftWarning(shift) {
   return `shift ${shift > 0 ? '+' : '-'}${text} st`;
 }
 
+/**
+ * The engine's tested pitch range (engine/rubberband.js: the pitch-scale snap
+ * error is measured over ±36 semitones; it is not a hard limit, and the
+ * Manual st field allows ±48). A shift past it, which ticks on top of a
+ * Manual offset can reach, still renders but gets its own badge. The engine's
+ * real limit, the stretch cap, already reads the total shift (capWarning).
+ */
+export const SHIFT_LIMIT_SEMITONES = 36;
+
+/** `'shift past the engine's tested ±36 st'` when |shift| > 36, else null. */
+export function shiftLimitWarning(shift) {
+  if (!Number.isFinite(shift) || Math.abs(shift) <= SHIFT_LIMIT_SEMITONES + EPS) return null;
+  return `shift past the engine's tested ±${SHIFT_LIMIT_SEMITONES} st`;
+}
+
 /** `'stretch 8×'` / `'stretch 0.2×'` when the ratio is outside [0.25, 4], else null. */
 export function stretchWarning(ratio) {
   if (!Number.isFinite(ratio)) return null;
@@ -158,8 +173,12 @@ export function planWarnings(plan) {
     }
     if (e.pitch && !e.pitch.skipped) {
       const s = shiftWarning(e.pitch.shift);
-      if (s) w.push(s);
+      // Say when the semitone ticks are part of it: the mode alone may be fine.
+      if (s) w.push(e.pitch.transposeSt ? `${s} (ticks ${e.pitch.transposeSt > 0 ? '+' : '-'}${Math.abs(e.pitch.transposeSt)})` : s);
+      const lim = shiftLimitWarning(e.pitch.shift);
+      if (lim) w.push(lim);
     }
+    // A skipped syllable with ticks is no longer skipped (pitchTarget: ticks only), so it lands above.
     const r = stretchWarning(e.stretch);
     if (r) w.push(r);
     const c = capWarning({

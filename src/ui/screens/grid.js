@@ -25,7 +25,7 @@ import { h, fill, Disposer, toast, loadCss, fmtTime, rafThrottle } from '../dom.
 import { TimelineView } from '../canvas/timeline.js';
 import { peaksOf } from '../canvas/peaks.js';
 import { BeatGrid, canonicalPos } from '../../core/grid.js';
-import { clipIdOf } from '../../core/project.js';
+import { clipIdOf, holdEnd } from '../../core/project.js';
 import { countInClicks } from '../../audio/countIn.js';
 import {
   shiftGrid, halveTempo, doubleTempo, setDownbeat, dragBeat, nudgeBeat as nudgeOne, replaceRegion, inferMeter, snapSpans,
@@ -96,11 +96,6 @@ export function checkSpots(grid, meter) {
     if (!bar.pickup && bar.meter !== meter) out.push({ kind: 'bar', from: bar.startPos, to: bar.endPos, note: `bar ${bar.number} has ${bar.meter} beats` });
   }
   return out.sort((x, y) => x.from - y.from);
-}
-
-/** The identity test AppState.applyGridEdit applies (four sample positions). */
-function probeIdentity(map) {
-  return [0, 1.5, 7.25, 100].every((p) => Math.abs(map(p) - p) < 1e-9);
 }
 
 /** q such that f(q) = target, for an increasing f defined on all reals. */
@@ -340,36 +335,17 @@ export default function create(state, app) {
   // ---- applying edits ------------------------------------------------------------------
 
   /**
-   * Install new beats with a position map through AppState.applyGridEdit.
-   * The map is canonicalised (applyGridEdit stores what it returns). When
-   * applyGridEdit's four-point identity probe would take a real map for the
-   * identity (a re-indexed tap region past beat 100 maps 0, 1.5, 7.25 and 100
-   * onto themselves), the positions are moved here instead: events and the
-   * cursor through state.edit first (the loop rebuild that follows drops that
-   * undo step, so the editor never undoes half a grid edit), then the beats,
-   * then the song's spans.
+   * Install new beats with a position map through AppState.applyGridEdit,
+   * which moves every position the map moves: events (remapEvent, so a hold
+   * keeps its musical end), the cursor, sections, chords, melody and key
+   * regions. The map is canonicalised (applyGridEdit stores what it returns).
+   * applyGridEdit probes every stored position for the identity, so a
+   * re-indexed tap region past beat 100 is remapped there too; the screen
+   * no longer moves positions itself.
    */
   function remapWith(beats, rawMap, reason) {
     const map = rawMap ? (p) => canonicalPos(rawMap(p)) : null;
-    if (map && !probeIdentity(map)) { state.applyGridEdit({ beats, mapPos: map }, reason); return; }
-    const s = state.song;
-    const moves = map && (
-      state.project.events.some((e) => Math.abs(map(e.pos) - e.pos) > 1e-9)
-      || [s.sections, s.chords, s.melody || [], s.key_regions || []].some((list) => list.some((o) => Math.abs(map(o.start_beat) - o.start_beat) > 1e-9 || Math.abs(map(o.end_beat) - o.end_beat) > 1e-9))
-      || Math.abs(map(state.project.session?.cursor ?? 0) - (state.project.session?.cursor ?? 0)) > 1e-9);
-    if (!moves) { state.applyGridEdit({ beats, mapPos: null }, reason); return; }
-    const span = (o) => ({ ...o, start_beat: map(o.start_beat), end_beat: map(o.end_beat) });
-    const sections = s.sections.map(span), chords = s.chords.map(span), melody = (s.melody || []).map(span);
-    const keyRegions = s.key_regions ? s.key_regions.map(span) : null;
-    state.edit('grid remap', (project, loop) => {
-      project.events = project.events.map((e) => ({ ...e, pos: map(e.pos) }));
-      loop.cursor = map(loop.cursor);
-    });
-    state.applyGridEdit({ beats, mapPos: null }, reason);
-    state.setSongField('sections', sections);
-    state.setSongField('chords', chords);
-    state.setSongField('melody', melody);
-    if (keyRegions) state.setSongField('key_regions', keyRegions);
+    state.applyGridEdit({ beats, mapPos: map }, reason);
   }
 
   /** Inverse of a forward map: exact for every value the forward map produced from the project as it is now. */
@@ -380,7 +356,7 @@ export default function create(state, app) {
     const note = (p) => { if (Number.isFinite(p)) back.set(map(p), p); };
     const s = state.song;
     for (const list of [s.sections, s.chords, s.melody || [], s.key_regions || []]) for (const o of list) { note(o.start_beat); note(o.end_beat); }
-    for (const e of state.project.events) note(e.pos);
+    for (const e of state.project.events) { note(e.pos); const end = holdEnd(e); if (end !== null) note(end); }
     note(state.project.session?.cursor ?? 0);
     return (q) => (back.has(q) ? back.get(q) : invertMonotonic(rawMap, q));
   }
@@ -532,9 +508,7 @@ export default function create(state, app) {
     if (state.song.beats !== e.afterBeats || spansMoved(e.spansAfter)) { staleHistory(); return; }
     undoStack.pop();
     applyState({ beats: e.beforeBeats, map: e.inverse, linear: e.linear && { a: 1 / e.linear.a, b: -e.linear.b / e.linear.a }, pins: e.pinsBefore, bpm: e.bpmBefore, verified: e.verifiedBefore, reason: 'grid:undo', spans: e.spansBefore });
-    // The arrays the undo left (equal in content to spansBefore), so redo's
-    // identity check sees exactly what this step installed.
-    if (e.spansBefore) e.spansBefore = readSpans();
+    if (e.spansBefore) adoptSpans(e.spansBefore);
     redoStack.push(e);
     flash(`Undid ${e.label}`);
     renderUi();
@@ -548,10 +522,33 @@ export default function create(state, app) {
     // The forward map again: the inverse put every position back exactly, so
     // this lands on the same values the edit produced the first time.
     applyState({ beats: e.afterBeats, map: e.map, linear: e.linear, pins: e.pinsAfter, bpm: e.bpmAfter, verified: e.verifiedAfter, reason: 'grid:redo', spans: e.spansAfter });
-    if (e.spansAfter) e.spansAfter = readSpans();
+    if (e.spansAfter) adoptSpans(e.spansAfter);
     undoStack.push(e);
     flash(`Redid ${e.label}`);
     renderUi();
+  }
+
+  /**
+   * After an undo or redo installed a snapshot of the spans (content-equal
+   * to `expected`, but new arrays: the remap and setSpans build them), every
+   * history entry that recorded one of `expected`'s arrays now refers to the
+   * array that replaced it. Entries are matched by identity, not content, so
+   * an entry that recorded arrays another screen replaced in between keeps
+   * them and still reads as stale. Without this, the entry left on top of
+   * the other stack (or below a run of span-less entries such as pins and
+   * nudges) keeps the pre-remap arrays, and its undo or redo wrongly reports
+   * the grid as changed elsewhere.
+   */
+  function adoptSpans(expected) {
+    const now = readSpans();
+    for (const f of ['sections', 'chords', 'key_regions']) {
+      const old = expected[f] ?? null, cur = now[f] ?? null;
+      if (old === cur || old === null) continue;
+      for (const entry of [...undoStack, ...redoStack]) {
+        for (const sp of [entry.spansBefore, entry.spansAfter]) if (sp && (sp[f] ?? null) === old) sp[f] = cur;
+      }
+      expected[f] = cur;
+    }
   }
 
   // Undo feedback goes in the bar's readout, not a toast: a run of Ctrl+Z

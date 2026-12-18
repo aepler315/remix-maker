@@ -36,7 +36,8 @@ import { proposeCuts, activityEnvelope } from '../../speech/cuts.js';
 import { buildClip } from '../../speech/clip.js';
 import { F0_MIN_HZ, F0_MAX_HZ } from '../../speech/measure.js';
 import { hzToMidi, midiToHz, midiName, nameToPc, keyPrefersFlats } from '../../core/music.js';
-import { clipIdOf, findEvent, putEvent, removeEvent } from '../../core/project.js';
+import { clipIdOf, findEvent, putEvent, removeEvent, transposeSt, TRANSPOSE_MAX_ST } from '../../core/project.js';
+import { MODELS, DEFAULT_MODEL } from '../../speech/align/models.js';
 import { decodeFile } from '../../audio/decode.js';
 
 // Guarded so node:test can import the pure helpers below.
@@ -125,6 +126,11 @@ export function sliceInput(s) {
   if (kind === 'region') o.label = s.label || 'region';
   if (s.f0_manual) { o.f0_manual = true; o.f0_hz = s.f0_hz; }
   if (s.anchor_manual) { o.anchor_manual = true; o.anchor = s.anchor; }
+  // The syllable's default semitone ticks (owner decision 2026-12-18): a cut
+  // edit rebuilds the clip from these inputs, so dropping them here would
+  // silently reset every tick.
+  const st = transposeSt(s.transpose_st);
+  if (st) o.transpose_st = st;
   return o;
 }
 
@@ -148,14 +154,20 @@ export function handlesOf(words) {
   return out;
 }
 
-/** Manual pitch and anchors survive a re-cut: each goes to the new slice
- *  holding the old slice's middle (pitch) or the anchor itself. */
+/** Manual pitch, semitone ticks and anchors survive a re-cut: each goes to
+ *  the new slice holding the old slice's middle (pitch, ticks) or the anchor
+ *  itself. */
 export function carryManual(oldWords, newWords) {
   const at = (t) => newWords.find((w) => t >= w.start && t < w.end);
   for (const o of oldWords) {
     if (o.f0_manual) {
       const w = at((o.start + o.end) / 2);
       if (w && !w.f0_manual) { w.f0_manual = true; w.f0_hz = o.f0_hz; }
+    }
+    const st = transposeSt(o.transpose_st);
+    if (st) {
+      const w = at((o.start + o.end) / 2);
+      if (w && !transposeSt(w.transpose_st)) w.transpose_st = st;
     }
     if (o.anchor_manual && Number.isFinite(o.anchor)) {
       const w = at(o.anchor);
@@ -465,6 +477,256 @@ export function countChipState(labels, slices, reviewed = 0) {
   };
 }
 
+// ---- aligner and ticks (owner decisions 2026-12-18) ---------------------------
+
+/** The aligner's per-syllable confidence (the model's probability for the
+ *  syllable's letters) under this is flagged. It is not a boundary check:
+ *  the aligner track measured correct "of"/"a" on clip1 at 0.01 and misplaced
+ *  syllables at 0.07-0.32 (src/speech/align/index.js), so the flag only says
+ *  "listen to this one". */
+export const LOW_CONF = 0.05;
+
+/** A hand cut is kept by a re-align when a handle is this close to it after
+ *  the rebuild (zero-crossing trims move edges by well under a millisecond). */
+export const HAND_EPS_S = 0.002;
+
+/** '+2', '−1', '0': a syllable's default ticks as the slice table shows them. */
+export function tickText(st) {
+  const v = transposeSt(st);
+  return v > 0 ? `+${v}` : v < 0 ? `−${-v}` : '0';
+}
+
+/** Is a confidence value low enough to flag? Unknown (null) is not low. */
+export function isLowConf(c) {
+  return Number.isFinite(c) && c < LOW_CONF;
+}
+
+/**
+ * Hand cuts kept through a re-align. `bounds` are the proposal's slice edges
+ * in order (speech start, the cuts, speech end). `hand` entries are a time
+ * (a moved cut inside the speech) or { t, edge: 'start'|'end'|null, added }
+ * (edge: an outer edge the user dragged; added: a cut the user clicked in).
+ *
+ * A hand outer edge replaces the proposed speech start or end. A moved hand
+ * cut only ever replaces a proposed interior cut (the nearest free one,
+ * pairs taken closest first), so the slice count holds while there are
+ * enough; further moved cuts are added as extra cuts. An added hand cut is
+ * an extra slice the user asked for: it replaces no proposed cut. A hand cut never moves the
+ * speech start or end, so no audio is cut off. A hand cut outside the
+ * (possibly hand-set) speech span or within minGap of its ends cannot be a
+ * cut there: it is dropped and counted in `dropped`, never silently. A
+ * proposed cut closer than minGap to a hand one goes.
+ * @returns {{ bounds: number[], kept: number, dropped: number }}
+ */
+export function mergeKeptCuts(bounds, hand, { minGap = MIN_SLICE_S } = {}) {
+  if (bounds.length < 2) return { bounds: bounds.slice(), kept: 0, dropped: 0 };
+  let start = bounds[0], end = bounds[bounds.length - 1];
+  let kept = 0, dropped = 0;
+  const cuts = [];
+  for (const raw of hand) {
+    const h = typeof raw === 'number' ? { t: raw, edge: null } : raw;
+    if (!h || !Number.isFinite(h.t)) continue;
+    if (h.edge === 'start') { start = h.t; kept++; } else if (h.edge === 'end') { end = h.t; kept++; } else cuts.push(h);
+  }
+  cuts.sort((a, b) => a.t - b.t);
+  const inner = [];
+  for (const h of cuts) {
+    if (h.t - start < minGap || end - h.t < minGap) dropped++;
+    else { inner.push(h); kept++; }
+  }
+  // Interior proposed cuts still inside the span; each moved hand cut takes
+  // the nearest free one (closest pairs first). An added one takes none.
+  const prop = bounds.slice(1, -1).filter((t) => t - start >= minGap && end - t >= minGap);
+  const pairs = [];
+  inner.forEach((h, i) => { if (!h.added) prop.forEach((p, j) => pairs.push({ i, j, d: Math.abs(h.t - p) })); });
+  pairs.sort((a, b) => a.d - b.d);
+  const usedH = new Set(), usedP = new Set();
+  for (const p of pairs) {
+    if (usedH.has(p.i) || usedP.has(p.j)) continue;
+    usedH.add(p.i); usedP.add(p.j);
+  }
+  const pts = [
+    ...inner.map((h) => ({ t: h.t, hand: true })),
+    ...prop.filter((_, j) => !usedP.has(j)).map((t) => ({ t, hand: false })),
+  ].sort((a, b) => a.t - b.t);
+  const res = [];
+  for (const b of pts) {
+    const prev = res[res.length - 1];
+    if (prev && b.t - prev.t < minGap) {
+      if (b.hand && !prev.hand) res[res.length - 1] = b;
+      else if (b.hand && prev.hand) res.push(b); // two hand cuts: the user's call
+      continue;
+    }
+    res.push(b);
+  }
+  return { bounds: [start, ...res.map((b) => b.t), end], kept, dropped };
+}
+
+/**
+ * Hand times -> mergeKeptCuts entries: a time at the clip's first handle
+ * (speech start) or last (speech end, both kind 'edge') is that outer edge,
+ * any other is an interior cut.
+ */
+export function handEntryKinds(times, handles, eps = HAND_EPS_S) {
+  const first = handles[0], last = handles[handles.length - 1];
+  return times.map((t) => {
+    if (first?.kind === 'edge' && first.left < 0 && Math.abs(first.t - t) <= eps) return { t, edge: 'start' };
+    if (last?.kind === 'edge' && last.right < 0 && Math.abs(last.t - t) <= eps) return { t, edge: 'end' };
+    return { t, edge: null };
+  });
+}
+
+/**
+ * Semitone ticks from the clip json in use (`from`) onto a json being
+ * restored (`to`, an undo snapshot), so a tick set while the snapshot sat in
+ * the history (in the Editor, say) is not undone by a cut undo. A restored
+ * slice takes the tick of the current slice with the same edges, else of its
+ * best-overlapping current slice of the same kind when that pairing is
+ * one-to-one (a merge undo restores each half's own tick). Returns `to`
+ * itself when nothing changes, else a copy.
+ */
+export function carryTicks(from, to) {
+  const cur = from?.syllables || [], old = to?.syllables || [];
+  if (!cur.length || !old.length) return to;
+  const kindOf = (s) => s.kind ?? 'word';
+  const byKey = new Map(cur.map((s) => [`${kindOf(s)}|${sliceKey(s)}`, s]));
+  const best = old.map((o) => {
+    const same = byKey.get(`${kindOf(o)}|${sliceKey(o)}`);
+    if (same) return { s: same, exact: true };
+    let b = null, score = 0;
+    for (const n of cur) {
+      if (kindOf(n) !== kindOf(o)) continue;
+      const inter = Math.min(o.end, n.end) - Math.max(o.start, n.start);
+      if (inter <= 0) continue;
+      const sc = inter / (Math.max(o.end, n.end) - Math.min(o.start, n.start));
+      if (sc > score) { score = sc; b = n; }
+    }
+    return b ? { s: b, exact: false } : null;
+  });
+  const uses = new Map();
+  for (const m of best) if (m) uses.set(m.s, (uses.get(m.s) || 0) + 1);
+  let changed = false;
+  const syllables = old.map((o, i) => {
+    const m = best[i];
+    if (!m || (!m.exact && uses.get(m.s) > 1)) return o;
+    const want = transposeSt(m.s.transpose_st);
+    if (want === transposeSt(o.transpose_st) && (want !== 0 || o.transpose_st === undefined)) return o;
+    changed = true;
+    const x = { ...o };
+    if (want) x.transpose_st = want; else delete x.transpose_st;
+    return x;
+  });
+  return changed ? { ...to, syllables } : to;
+}
+
+/**
+ * How the Clips screen's Ctrl+Z (dir -1) or Ctrl+Y (dir 1) handles a tick
+ * entry `e` ({ from, to, edEntry }: edEntry = the Editor history entry
+ * setSyllableTranspose made). 'shared': the Editor's matching stack has
+ * that entry on top, so pop it there (state.act undo/redo) and both
+ * histories agree. 'skip': the value is already where this step would put
+ * it (undone or redone in the Editor): pass over the entry. 'set': the
+ * Editor history no longer holds it (rebuilt): set the value directly.
+ */
+export function tickStepAction(e, dir, { valueNow, loopTop }) {
+  if (e?.edEntry && loopTop === e.edEntry) return 'shared';
+  const target = dir < 0 ? e.from : e.to;
+  if (valueNow === null || valueNow === undefined || valueNow === target) return 'skip';
+  return 'set';
+}
+
+/** Does a 'clips' event mean the screen's undo snapshots no longer apply?
+ *  A tick edits the json in place (reason 'transpose'): the snapshots stand. */
+export function historyInvalidated(detail, json, ownJson) {
+  if (!json || detail?.reason === 'transpose') return false;
+  return json !== ownJson;
+}
+
+/**
+ * The cut-source chip: which method made the current cuts and why.
+ * info: { source: 'aligner'|'envelope', fallbackReason, token, model, backend,
+ *   transcript (the one aligned), low (low-confidence count), kept }.
+ * @returns {{ text: string, cls: ''|'good'|'warn', title: string, stale: boolean }|null}
+ */
+export function cutSourceState(info, transcriptNow = '') {
+  if (!info?.source) return null;
+  const stale = (info.transcript ?? '') !== (transcriptNow ?? '');
+  const staleNote = stale ? ' The transcript changed since: press Re-align to align it again (your cuts stay until you do).' : '';
+  if (info.source === 'aligner') {
+    const model = MODELS[info.model]?.label || info.model || 'speech model';
+    const low = info.low ? ` · ${info.low} low` : '';
+    return {
+      text: `Cuts: aligner${low}${info.dropped ? ` · ${info.dropped} hand dropped` : ''}${stale ? ' · transcript changed' : ''}`,
+      cls: stale || info.dropped ? 'warn' : '',
+      title: `Cuts from word recognition against the transcript (${model}${info.backend ? `, ${info.backend}` : ''}).${info.kept ? ` ${info.kept} cut${info.kept === 1 ? '' : 's'} you placed or moved by hand kept.` : ''}${droppedText(info)}${info.low ? ` ${info.low} syllable${info.low === 1 ? '' : 's'} with low letter confidence: listen to ${info.low === 1 ? 'it' : 'them'}.` : ''}${staleNote}`,
+      stale,
+    };
+  }
+  if (info.aligning) {
+    return { text: 'Cuts: envelope (aligning…)', cls: '', title: 'Envelope cuts for now: the aligner is loading or running for this clip and replaces them when it finishes (unless you edit the cuts first).', stale };
+  }
+  const why = info.fallbackReason || 'no aligner';
+  if (why === NOT_ALIGNED) {
+    return { text: `Cuts: envelope (not aligned yet)${stale ? ' · transcript changed' : ''}`, cls: 'warn', title: 'Envelope cuts: this clip has not been aligned to its transcript yet. Press Re-align.', stale };
+  }
+  const short = fallbackShort(why, info.token);
+  return {
+    text: `Cuts: envelope (${short})${stale ? ' · transcript changed' : ''}`,
+    cls: 'warn',
+    title: `Cuts from the loudness envelope, not word recognition: ${why}.${info.token ? ` Retype "${info.token}" (numbers as words, letters A-Z) and press Re-align.` : ''}${/cannot hold|too short for/i.test(why) ? ' The transcript has more letters than the clip has time for: shorten it to what this clip says.' : ''}${info.kept ? ` ${info.kept} cut${info.kept === 1 ? '' : 's'} you placed or moved by hand kept.` : ''}${droppedText(info)}${staleNote}`,
+    stale,
+  };
+}
+
+/** Must Propose ask before replacing a clip's cuts? Yes when the clip has
+ *  cuts (two or more word slices) that no proposal of this session made
+ *  (`known` = the screen has cut-source info for it): their hand-placed
+ *  ones are not recorded in the clip json, so a reload forgot them. */
+export function savedCutsUnknown(json, known) {
+  if (known) return false;
+  return (json?.syllables || []).filter((s) => (s.kind ?? 'word') === 'word').length >= 2;
+}
+
+/** Longest word the chip names in full; a longer one is cut with '…' so
+ *  the rest of the chip ('· transcript changed') stays visible. */
+export const CHIP_TOKEN_MAX = 14;
+
+/** The chip's short cause for an envelope fallback reason. */
+export function fallbackShort(why, token = null) {
+  if (token) {
+    const s = String(token);
+    return `cannot spell "${s.length > CHIP_TOKEN_MAX ? `${s.slice(0, CHIP_TOKEN_MAX - 1)}…` : s}"`;
+  }
+  if (/no transcript|no words to align/i.test(why)) return 'no transcript';
+  if (/cancel/i.test(why)) return 'aligner cancelled';
+  if (/did not answer/i.test(why)) return 'aligner timed out';
+  if (/cannot hold|too short for/i.test(why)) return 'transcript too long';
+  if (/too short to align/i.test(why)) return 'clip too short to align';
+  return 'aligner unavailable';
+}
+
+function droppedText(info) {
+  const n = info?.dropped || 0;
+  return n ? ` ${n} hand cut${n === 1 ? '' : 's'} outside the proposed speech dropped (Ctrl+Z brings ${n === 1 ? 'it' : 'them'} back).` : '';
+}
+
+/** fallbackReason of a clip added while the aligner had not run on it yet. */
+export const NOT_ALIGNED = 'not aligned yet';
+
+/** The progress line while the aligner loads or runs. */
+export function alignProgressText(p, totalBytes = 0) {
+  if (!p) return '';
+  if (p.phase === 'download') {
+    const total = p.total || totalBytes;
+    if (p.cached) return `Aligner model from cache (${fmtBytes(total)})`;
+    return `Downloading aligner model ${fmtBytes(p.loaded || 0)} / ${fmtBytes(total)}`;
+  }
+  if (p.phase === 'compile') return 'Preparing the aligner model…';
+  if (p.phase === 'align') return p.chunks > 1 ? `Aligning… ${p.chunk}/${p.chunks}` : 'Aligning…';
+  if (p.phase === 'suggest') return 'Listening for words…';
+  return `Starting the aligner (${fmtBytes(totalBytes)} the first time)…`;
+}
+
 // ---- screen -----------------------------------------------------------------
 
 export default function create(state, app) {
@@ -480,7 +742,26 @@ export default function create(state, app) {
     'aria-label': 'Transcript',
   });
   const countChip = h('span.chip.count-chip');
-  const reproposeBtn = h('button.btn.small.repropose-btn', { onclick: () => repropose(), title: 'Propose cuts again from the loudness envelope, for the transcript\'s syllable count' }, 'Re-propose cuts');
+  const MODEL_BYTES = MODELS[DEFAULT_MODEL]?.bytes || 0;
+  const reproposeBtn = h('button.btn.small.repropose-btn', {
+    onclick: () => propose(),
+    title: `Propose cuts by recognising the transcript's words (a ${fmtBytes(MODEL_BYTES)} speech model, downloaded once and cached in the browser); without a transcript, or while the model is unavailable, from the loudness envelope`,
+  }, 'Propose cuts');
+  const sourceChip = h('span.chip.cut-source.hidden');
+  const suggestBtn = h('button.btn.small.suggest-btn.hidden', { onclick: () => suggest(), title: 'Let the speech model suggest a transcript for you to accept or edit' }, 'Suggest transcript');
+  const alignBar = h('progress.align-bar', { max: 1, value: 0 });
+  const alignText = h('span.align-text.small.muted');
+  const alignCancel = h('button.btn.small.ghost.align-cancel', { onclick: () => cancelAlign(), title: 'Stop loading or running the aligner (Esc)' }, 'Cancel');
+  const alignStatus = h('span.align-status.hidden', { role: 'status' }, alignBar, alignText, alignCancel);
+  const suggestInput = h('input.suggest-input', { type: 'text', spellcheck: false, 'aria-label': 'Suggested transcript' });
+  const suggestBar = h('div.suggest-bar.hidden', { role: 'status' },
+    h('span.small', null, 'Heard:'), suggestInput,
+    h('button.btn.small.primary.suggest-use', { onclick: () => useSuggestion(), title: 'Use this transcript (as edited here) and align the cuts to it' }, 'Use and align'),
+    h('button.btn.small.ghost.suggest-dismiss', { onclick: () => hideSuggestion() }, 'Dismiss'));
+  const pendingBar = h('div.pending-bar.hidden', { role: 'status' },
+    h('span.small.pending-text', null, ''),
+    h('button.btn.small.primary.pending-apply', { onclick: () => applyPending() }, 'Apply'),
+    h('button.btn.small.ghost.pending-drop', { onclick: () => dropPending() }, 'Drop'));
   const tapBtn = h('button.btn.small.tap-btn', { onclick: () => (tap?.running ? finishTap() : startTap()), title: 'Play the clip and tap any key on each syllable (T)' }, 'Tap to split');
   const speedBtns = [1, 0.5].map((r) => h('button.btn.small.speed-btn', { onclick: () => setSpeed(r), dataset: { rate: String(r) }, title: r === 1 ? 'Tap at normal speed' : 'Tap at half speed (tape: an octave lower)' }, r === 1 ? '1×' : '½×'));
   const snapBox = h('input.snap-box', { type: 'checkbox', checked: true, onchange: () => { snapTaps = snapBox.checked; } });
@@ -496,7 +777,9 @@ export default function create(state, app) {
     h('thead', null, h('tr', null,
       h('th.num', null, '#'), h('th', null, 'Label'), h('th.num', null, 'Start'), h('th.num', null, 'End'),
       h('th.num', null, 'Length'), h('th.num', null, 'Anchor'), h('th', null, 'Note'), h('th.num', null, 'Hz'),
-      h('th.num', null, 'Voiced'), h('th.num', { title: 'Loudness: RMS level of the slice in dBFS' }, 'Level'), h('th.num', null, 'Phrase'), h('th', null, ''))),
+      h('th.num', null, 'Voiced'), h('th.num', { title: 'Loudness: RMS level of the slice in dBFS' }, 'Level'), h('th.num', null, 'Phrase'),
+      h('th.tick-head', { title: 'Semitone ticks for every placement of this syllable, added on top of its pitch target (Chord, Key, Melody, Natural or Manual). Alt+↑/↓ on the selected slice. A placement can add its own ticks in the Editor.' }, 'Ticks'),
+      h('th', null, ''))),
     tbody);
   const tableWrap = h('div.slices-table-wrap', null, table);
   const empty = h('div.clips-empty.hidden', null, h('p.muted', null, 'This project has no speech clip yet.'));
@@ -529,15 +812,20 @@ export default function create(state, app) {
     empty,
     h('div.clips-tools', null,
       h('label.transcript-field', null, h('span.muted.small', null, 'Transcript'), transcript),
+      suggestBtn,
       countChip,
       h('span.tool-sep'),
       reproposeBtn,
+      sourceChip,
+      alignStatus,
       h('span.tap-group', null, tapBtn, ...speedBtns, h('label.snap-label.small.muted', { title: 'Move each tap to the quietest point just before it' }, snapBox, 'snap')),
       regionBtn,
       playBtn,
       h('span.tool-sep'),
       undoBtn, redoBtn),
     tapBanner,
+    suggestBar,
+    pendingBar,
     host,
     tableWrap,
     h('div.clips-hints.small.muted', null,
@@ -545,17 +833,19 @@ export default function create(state, app) {
         hint('Click wave', 'add cut'), hint('Drag line', 'move'), hint('× / Del', 'merge'),
         hint('Drag green knob', 'anchor', 'Drag knob'), hint('Drag empty wave', 'select', 'Drag wave'), hint('A', 'region'),
         hint('Click label strip', 'play slice', 'Click label'), hint('Space', 'play'), hint('T', 'tap to split'),
-        hint('Ctrl+Z / Ctrl+Y', 'undo / redo', 'Ctrl+Z / Y'), hint('Tab', 'next clip')),
+        hint('Alt+↑ / Alt+↓', 'semitone', null, 'hint-wide'), hint('Ctrl+Z / Ctrl+Y', 'undo / redo', 'Ctrl+Z / Y'), hint('Tab', 'next clip')),
       readout));
 
   // `short`: the key as shown on narrow screens (clips.css swaps it in under
   // 1500 px so the hints stay on one line at 1366x768); the full one stays the
   // tooltip.
-  function hint(k, what, short = null) {
+  // `cls` 'hint-wide': shown only on screens 1500 px and wider (the Ticks
+  // column header and buttons name the key on narrow ones).
+  function hint(k, what, short = null, cls = '') {
     const key = short
       ? h('kbd', { title: k }, h('span.hint-long', null, k), h('span.hint-short', null, short))
       : h('kbd', null, k);
-    return h('span.hint', null, key, ` ${what}`);
+    return h('span.hint', cls ? { class: `hint ${cls}` } : null, key, ` ${what}`);
   }
 
   // State ------------------------------------------------------------------
@@ -571,6 +861,22 @@ export default function create(state, app) {
   let lastAudition = null;
   let lastTapLag = null; // seconds taken off the last tap pass
   let ownJson = null; // the json this screen installed last (its own 'clips' events)
+  // clipId -> cut times the user placed by hand (click, drag, nudge): a
+  // re-align keeps them unless the user picks "Re-align all".
+  const handCuts = new Map();
+  const handOf = (id = clipId) => {
+    let x = handCuts.get(id);
+    if (!x) { x = []; handCuts.set(id, x); }
+    return x;
+  };
+  // clipId -> how the current cuts were proposed (cutSourceState's info),
+  // plus conf: Map sliceKey -> the aligner's confidence for that slice.
+  const alignInfo = new Map();
+  let alignJob = null; // { id, clipId, json, phase, cancelled, progress }
+  let alignSeq = 0;
+  let pending = null; // { clipId, result, keep, transcript }: an alignment that came back after the clip changed
+  const alignLog = []; // progress lines as shown (debug, e2e)
+  let alignerMod = null;
   const histories = new Map(); // clipId -> { undo: [], redo: [] }
   // clipId -> Set of sliceKey: word slices the user has heard (audition) or
   // made by hand (a cut added, moved or merged). Feeds the count chip's ✓.
@@ -648,11 +954,13 @@ export default function create(state, app) {
     const hx = hist(before.id);
     const last = hx.undo[hx.undo.length - 1];
     const now = performance.now();
+    const handBefore = handOf(before.id).slice();
     const { moves } = install(after, before);
+    pruneHand(before.id);
     if (coalesce && last && last.coalesce === coalesce && now - last.at < COALESCE_MS) {
       last.at = now;
       if (moves.length) last.moves = (last.moves || []).concat(moves);
-    } else hx.undo.push({ json: before, label, coalesce, at: now, moves, restore: [] });
+    } else hx.undo.push({ json: before, label, coalesce, at: now, moves, restore: [], hand: handBefore });
     hx.redo.length = 0;
     return after;
   }
@@ -711,28 +1019,121 @@ export default function create(state, app) {
     return { moves: replay ? [] : moves, removed: replay ? removed : [] };
   }
 
-  function undo() {
+  function undo() { step(-1); }
+  function redo() { step(1); }
+
+  /** Undo (dir -1) or redo (dir 1) one entry of the clip's history: a cut
+   *  edit (a json snapshot) or a syllable tick. */
+  function step(dir) {
     const c = current();
     const hx = c && hist();
-    const e = hx?.undo.pop();
-    if (!e) { toast('Nothing to undo'); return; }
-    const moves = e.moves || [];
-    const was = c.json; // install replaces c.json
-    const { removed } = install(e.json, was, { moves, dir: -1, restore: e.restore || [] });
-    hx.redo.push({ json: was, label: e.label, at: 0, moves, restore: removed });
-    flash(`Undo: ${e.label}`);
+    const from = dir < 0 ? hx?.undo : hx?.redo, to = dir < 0 ? hx?.redo : hx?.undo;
+    let e = from?.pop();
+    // A tick already undone (or redone) in the Editor is passed over: this
+    // Ctrl+Z goes on to the newest step still in effect.
+    const skipped = [];
+    while (e?.kind === 'tick' && tickStepAction(e, dir, { valueNow: tickNow(e), loopTop: loopTop(dir) }) === 'skip') {
+      to.push(e);
+      skipped.push(e.label);
+      e = from.pop();
+    }
+    if (!e) {
+      if (skipped.length) { flash(`${skipped.join(', ')}: already ${dir < 0 ? 'undone' : 'redone'} in the Editor`); updateTools(); } else toast(dir < 0 ? 'Nothing to undo' : 'Nothing to redo');
+      return;
+    }
+    if (e.kind === 'tick') {
+      if (tickStepAction(e, dir, { valueNow: tickNow(e), loopTop: loopTop(dir) }) === 'shared') {
+        // The Editor's own entry: pop it there, so both histories agree.
+        state.act(dir < 0 ? 'undo' : 'redo');
+      } else {
+        setTick(e.clipId, e.syllableId, dir < 0 ? e.from : e.to);
+        e.edEntry = loopTop(-1);
+      }
+      to.push(e);
+    } else {
+      const moves = e.moves || [];
+      const was = c.json; // install replaces c.json
+      const handNow = handOf(c.json.id).slice();
+      // Ticks set since the snapshot (here or in the Editor) stay.
+      const { removed } = install(carryTicks(was, e.json), was, { moves, dir, restore: e.restore || [] });
+      if (e.hand) handCuts.set(c.json.id, e.hand.slice());
+      to.push({ json: was, label: e.label, at: 0, moves, restore: removed, hand: handNow });
+    }
+    flash(`${dir < 0 ? 'Undo' : 'Redo'}: ${e.label}`);
+    updateTools();
   }
 
-  function redo() {
+  /** The top of the Editor (placement loop) undo (dir -1) or redo stack. */
+  function loopTop(dir) {
+    const s = dir < 0 ? state.loop?._undo : state.loop?._redo;
+    return Array.isArray(s) && s.length ? s[s.length - 1] : null;
+  }
+
+  /** A tick entry's syllable value now, or null when the syllable is gone. */
+  function tickNow(e) {
+    const s = state.clipById(e.clipId)?.json.syllables?.find((x) => x.id === e.syllableId);
+    return s ? transposeSt(s.transpose_st) : null;
+  }
+
+  function setTick(cid, sid, st) {
+    try { return state.setSyllableTranspose(cid, sid, st); } catch (err) { toast(err.message, 'warn', 4000); return null; }
+  }
+
+  /** One semitone tick on a syllable's default (every placement of it). */
+  function tickSyllable(index, delta) {
     const c = current();
-    const hx = c && hist();
-    const e = hx?.redo.pop();
-    if (!e) { toast('Nothing to redo'); return; }
-    const moves = e.moves || [];
-    const was = c.json; // install replaces c.json
-    const { removed } = install(e.json, was, { moves, dir: 1, restore: e.restore || [] });
-    hx.undo.push({ json: was, label: e.label, at: 0, moves, restore: removed });
-    flash(`Redo: ${e.label}`);
+    const s = c?.json.syllables[index];
+    if (!s) return;
+    const from = transposeSt(s.transpose_st), want = transposeSt(from + delta);
+    if (want === from) { flash(`Ticks stop at ±${TRANSPOSE_MAX_ST} st`); return; }
+    const r = setTick(c.json.id, s.id, want);
+    if (!r) return;
+    const hx = hist(c.json.id);
+    const label = `${s.label || s.id} ${tickText(r.to)} st`;
+    hx.undo.push({ kind: 'tick', clipId: c.json.id, syllableId: s.id, from: r.from, to: r.to, label, at: performance.now(), edEntry: loopTop(-1) });
+    hx.redo.length = 0;
+    select({ type: 'syl', id: s.id });
+    flash(`${label}${r.placements ? ` · ${r.placements} placement${r.placements === 1 ? '' : 's'}` : ''}`);
+    audition(index);
+    updateTools();
+  }
+
+  // ---- hand cuts ------------------------------------------------------------
+
+  /**
+   * The hand-cut list after a cut at `removeT` went away and/or one was set
+   * at `addT`. Entries are { t, added }: `added` = a cut the user clicked in
+   * (an extra slice), kept when that cut is moved later; otherwise a moved
+   * proposed cut (a correction of one).
+   */
+  function setHand(id, removeT = null, addT = null, { added = false } = {}) {
+    const old = handOf(id);
+    const gone = removeT == null ? [] : old.filter((x) => Math.abs(x.t - removeT) <= HAND_EPS_S);
+    let list = old.filter((x) => !gone.includes(x));
+    if (addT != null) {
+      const hd = nearestHandle(addT, HAND_EPS_S);
+      const t = hd ? hd.t : addT;
+      list = list.filter((x) => Math.abs(x.t - t) > HAND_EPS_S);
+      list.push({ t, added: added || gone.some((x) => x.added) });
+    }
+    handCuts.set(id, list.sort((a, b) => a.t - b.t));
+  }
+
+  /** The clip's hand cuts for mergeKeptCuts: one at the current speech start
+   *  or end is that outer edge, any other an interior cut. */
+  function handEntries(id) {
+    const list = handOf(id);
+    if (!list.length) return [];
+    const kinds = id === clipId ? handEntryKinds(list.map((x) => x.t), geometry().handles) : list.map((x) => ({ t: x.t, edge: null }));
+    return kinds.map((k, i) => ({ ...k, added: !k.edge && !!list[i].added }));
+  }
+
+  /** Hand cuts that are no longer handles of the clip are dropped. */
+  function pruneHand(id) {
+    const hs = geometry().handles;
+    const list = handOf(id);
+    if (!list.length) return;
+    handCuts.set(id, list.filter((x) => hs.some((hd) => Math.abs(hd.t - x.t) <= HAND_EPS_S)));
   }
 
   const wordList = (items) => items.filter((s) => s.kind === 'word').sort((a, b) => a.start - b.start);
@@ -751,11 +1152,12 @@ export default function create(state, app) {
       it.end = t;
       // Manual fields stay with the piece holding the manual anchor (else the left one).
       if (it.anchor_manual && it.anchor >= t) {
-        Object.assign(right, pick(it, ['anchor', 'anchor_manual', 'f0_hz', 'f0_manual']));
-        for (const k of ['anchor', 'anchor_manual', 'f0_hz', 'f0_manual']) delete it[k];
+        Object.assign(right, pick(it, ['anchor', 'anchor_manual', 'f0_hz', 'f0_manual', 'transpose_st']));
+        for (const k of ['anchor', 'anchor_manual', 'f0_hz', 'f0_manual', 'transpose_st']) delete it[k];
       }
       items.push(right);
     });
+    setHand(c.json.id, null, t, { added: true });
     selection = { type: 'cut', t };
   }
 
@@ -772,10 +1174,13 @@ export default function create(state, app) {
       const b = words.find((s) => Math.abs(s.start - t1) < 1e-9);
       if (!a || !b || a === b) return false;
       a.end = Math.max(a.end, b.end);
-      // The left slice's manual fields win; the right one only fills a gap in pitch.
+      // The left slice's manual fields win; the right one only fills a gap
+      // in pitch and ticks.
       if (!a.f0_manual && b.f0_manual) { a.f0_manual = true; a.f0_hz = b.f0_hz; }
+      if (!transposeSt(a.transpose_st) && transposeSt(b.transpose_st)) a.transpose_st = transposeSt(b.transpose_st);
       items.splice(items.indexOf(b), 1);
     });
+    if (current()) setHand(current().json.id, handle.t, null);
     if (selection?.type === 'cut') selection = null;
   }
 
@@ -784,6 +1189,8 @@ export default function create(state, app) {
     const L = handle.left >= 0 ? g.words[handle.left] : null;
     const R = handle.right >= 0 ? g.words[handle.right] : null;
     const ls = L?.start, rs = R?.start;
+    // commit prunes hand cuts that are no longer handles: read the flag first.
+    const wasAdded = !!current() && handOf(current().json.id).some((x) => x.added && Math.abs(x.t - handle.t) <= HAND_EPS_S);
     commit(handle.kind === 'cut' ? 'Move cut' : 'Move edge', (items) => {
       const words = wordList(items);
       const a = L ? words.find((s) => Math.abs(s.start - ls) < 1e-9) : null;
@@ -791,6 +1198,7 @@ export default function create(state, app) {
       if (a) a.end = t;
       if (b) b.start = t;
     }, { coalesce: nudge ? `nudge:${handle.left}:${handle.right}` : null });
+    if (current()) setHand(current().json.id, handle.t, t, { added: wasAdded });
     if (handle.kind === 'cut') selection = { type: 'cut', t };
   }
 
@@ -880,24 +1288,256 @@ export default function create(state, app) {
     commit('Edit transcript', () => ({ transcript: text }), { coalesce: 'transcript' });
   }
 
-  function repropose() {
+  // ---- proposing cuts: the aligner, else the envelope ---------------------------
+
+  /**
+   * Propose cuts for the current clip: from the aligner when the transcript
+   * has syllables (the model loads on this first need), else from the
+   * loudness envelope. Cuts the user placed or moved by hand are kept unless
+   * they choose "Re-align all".
+   */
+  async function propose() {
     const c = current();
     if (!c) return;
-    const labels = syllabify(c.json.transcript || '').syllables.length;
-    let prop = null;
-    const after = commit('Re-propose cuts', (items) => {
-      prop = proposeCuts(c.mono, c.buffer.sampleRate, { expected: labels || null });
-      const old = wordList(items);
-      const fresh = carryManual(old, prop.slices.map((s) => ({ start: s.start, end: s.end, kind: 'word' })));
-      const regions = items.filter((s) => s.kind === 'region');
+    if (alignJob) { flash('The aligner is busy (Esc cancels)'); return; }
+    const n = handOf(c.json.id).length;
+    let keep = true;
+    if (n) {
+      const choice = await modal({
+        title: 'Propose cuts again',
+        body: h('p.muted', null, `${plural(n, 'cut')} in this clip ${n === 1 ? 'was' : 'were'} placed or moved by hand. Keep ${n === 1 ? 'it' : 'them'} and propose the rest, or replace every cut?${savedCutsUnknown(c.json, alignInfo.has(c.json.id)) ? ' The cuts saved with the project count as proposed: they are replaced either way (Ctrl+Z brings them back).' : ''}`),
+        actions: [{ label: 'Cancel', value: null }, { label: 'Re-align all', value: 'all' }, { label: `Keep my ${plural(n, 'cut')}`, value: 'keep', kind: 'primary' }],
+      });
+      if (!choice || !current() || current().json.id !== c.json.id) return;
+      keep = choice === 'keep';
+    } else if (savedCutsUnknown(c.json, alignInfo.has(c.json.id))) {
+      // Cuts from a saved project (or set from outside the screen): which of
+      // them were placed by hand is not recorded, so never replace them unasked.
+      const nCuts = Math.max(0, geometry().words.length - 1);
+      const choice = await modal({
+        title: 'Replace the saved cuts?',
+        body: h('p.muted', null, `This clip's ${plural(nCuts, 'cut')} ${nCuts === 1 ? 'was' : 'were'} not proposed in this session, so the screen cannot tell which you placed by hand. Proposing replaces every cut (Ctrl+Z brings them back).`),
+        actions: [{ label: 'Cancel', value: null }, { label: 'Replace all cuts', value: 'all', kind: 'primary' }],
+      });
+      if (!choice || !current() || current().json.id !== c.json.id) return;
+      keep = false;
+    }
+    if (!labelsOf(current().json).length) {
+      applyProposal(envelopeResult(current(), 'no transcript'), { keep, transcript: current().json.transcript ?? '' });
+      return;
+    }
+    await runAlign({ keep });
+  }
+
+  function envelopeResult(c, reason, token = null) {
+    const labels = labelsOf(c.json).length;
+    return { ...proposeCuts(c.mono, c.buffer.sampleRate, { expected: labels || null }), source: 'envelope', fallbackReason: reason, token };
+  }
+
+  async function alignModule() {
+    alignerMod ??= await import('../../speech/align/index.js');
+    return alignerMod;
+  }
+
+  /** The shared aligner (state.services.aligner), made on first need. */
+  function alignerClient(mod) {
+    state.services ||= {};
+    state.services.aligner ??= new mod.AlignerClient();
+    return state.services.aligner;
+  }
+
+  /** Loads the model (progress in the tools row). Throws on failure or cancel. */
+  async function loadAligner(job) {
+    const mod = await alignModule();
+    if (job.cancelled) throw new Error('cancelled');
+    const a = alignerClient(mod);
+    if (!a.ready) await a.load({ onProgress: (p) => showProgress(job, p) });
+    return a;
+  }
+
+  async function runAlign({ keep = true } = {}) {
+    const c = current();
+    if (!c || alignJob) return;
+    const job = { id: ++alignSeq, kind: 'align', clipId: c.json.id, json: c.json, transcript: c.json.transcript || '', keep, cancelled: false, progress: null };
+    alignJob = job;
+    showProgress(job, { phase: 'start' });
+    let result;
+    try {
+      const aligner = await loadAligner(job);
+      if (job.cancelled) return;
+      showProgress(job, { phase: 'align' });
+      result = await alignerMod.proposeCutsWithAligner(c.mono, c.buffer.sampleRate, job.transcript, {
+        aligner, clipKey: `${c.json.id}|${c.json.audio}`, onProgress: (p) => showProgress(job, p),
+      });
+    } catch (e) {
+      if (job.cancelled) return;
+      console.warn('aligner unavailable:', e);
+      result = envelopeResult(c, `aligner unavailable: ${e?.message || e}`);
+    }
+    if (job.cancelled) return;
+    endJob(job);
+    // A fallback after a timeout or a dispose in another screen still says why.
+    if (result.source !== 'aligner' && !result.fallbackReason) result.fallbackReason = 'the aligner was not ready';
+    deliver(job, result);
+  }
+
+  /** Apply a finished proposal, or hold it when the clip changed meanwhile. */
+  function deliver(job, result) {
+    const c = state.clipById(job.clipId);
+    if (!c) return;
+    if (c.json === job.json && clipId === job.clipId) { applyProposal(result, job); return; }
+    pending = { clipId: job.clipId, result, keep: job.keep, transcript: job.transcript, changed: c.json !== job.json };
+    updateTools();
+  }
+
+  function applyPending() {
+    const p = pending;
+    pending = null;
+    if (!p || p.clipId !== clipId || !current()) { updateTools(); return; }
+    applyProposal(p.result, p);
+  }
+
+  function dropPending() { pending = null; updateTools(); }
+
+  /**
+   * Proposed slices -> the clip, one undo step. Manual pitch, anchors and
+   * ticks carry over (carryManual); with `keep`, the hand cuts replace the
+   * proposed edges nearest them (mergeKeptCuts).
+   */
+  function applyProposal(result, { keep = true, transcript = null } = {}) {
+    const c = current();
+    if (!c || !result?.slices?.length) return;
+    const id = c.json.id;
+    const hand = keep ? handEntries(id) : [];
+    let kept = 0, dropped = 0;
+    const labels = labelsOf(c.json).length;
+    const after = commit(result.source === 'aligner' ? 'Align cuts' : 'Propose cuts', (items) => {
+      let fresh = result.slices.map((x) => ({ start: x.start, end: x.end, kind: 'word' }));
+      if (hand.length) {
+        const m = mergeKeptCuts([fresh[0].start, ...fresh.map((x) => x.end)], hand);
+        kept = m.kept;
+        dropped = m.dropped;
+        fresh = [];
+        for (let i = 0; i + 1 < m.bounds.length; i++) if (m.bounds[i + 1] - m.bounds[i] > 1e-6) fresh.push({ start: m.bounds[i], end: m.bounds[i + 1], kind: 'word' });
+      }
+      carryManual(wordList(items), fresh);
+      const regions = items.filter((x) => x.kind === 'region');
       items.length = 0;
       items.push(...fresh, ...regions);
     }, { review: false });
-    if (!prop) return;
-    const n = prop.slices.length;
-    if (!after) toast('The proposal matches the current cuts');
-    else if (labels && n !== labels) toast(`Proposed ${n} slices for ${labels} syllables: fix the cuts by hand`, 'warn', 4000);
-    else toast(`Proposed ${n} slices`);
+    if (!keep) handCuts.set(id, []);
+    else pruneHand(id);
+    const words = geometry().words;
+    const conf = new Map();
+    if (result.source === 'aligner' && Array.isArray(result.confidence) && result.confidence.length === words.length) {
+      words.forEach((w, i) => { if (Number.isFinite(result.confidence[i])) conf.set(sliceKey(w), result.confidence[i]); });
+    }
+    alignInfo.set(id, {
+      source: result.source, fallbackReason: result.fallbackReason ?? null, token: result.token ?? null,
+      model: result.model ?? null, backend: result.backend ?? null, ms: result.ms ?? null,
+      transcript: transcript ?? c.json.transcript ?? '', kept, dropped, conf,
+    });
+    const n = words.length;
+    const droppedNote = dropped ? ` ${plural(dropped, 'hand cut')} fell outside the proposed speech and ${dropped === 1 ? 'was' : 'were'} dropped (Ctrl+Z brings ${dropped === 1 ? 'it' : 'them'} back).` : '';
+    if (result.source === 'aligner') {
+      const low = [...conf.values()].filter(isLowConf).length;
+      toast(`${after ? 'Aligned' : 'Alignment matches the current cuts:'} ${plural(n, 'slice')} from the transcript${kept ? `, ${plural(kept, 'hand cut')} kept` : ''}${low ? ` · ${low} with low letter confidence: listen to ${low === 1 ? 'it' : 'them'}` : ''}.${droppedNote}`, dropped ? 'warn' : undefined, dropped ? 7000 : undefined);
+    } else {
+      const why = cutSourceState(alignInfo.get(id), c.json.transcript)?.title || '';
+      toast(`${after ? `Proposed ${plural(n, 'slice')}` : 'The proposal matches the current cuts'} from the loudness envelope. ${why}${labels && n !== labels ? ` ${n} slices for ${labels} syllables: fix the cuts by hand.` : ''}${droppedNote}`, 'warn', 6000);
+      if (result.token) selectToken(result.token);
+    }
+    refreshAll();
+  }
+
+  /** Select a word the model cannot spell in the transcript field. */
+  function selectToken(token) {
+    const v = transcript.value;
+    const i = v.toLowerCase().indexOf(String(token).toLowerCase());
+    if (i < 0) return;
+    transcript.focus();
+    try { transcript.setSelectionRange(i, i + String(token).length); } catch { /* not focusable */ }
+  }
+
+  function showProgress(job, p) {
+    if (alignJob !== job || job.cancelled) return;
+    job.progress = p;
+    alignStatus.classList.remove('hidden');
+    if (p.phase === 'download' && (p.total || MODEL_BYTES)) { alignBar.max = p.total || MODEL_BYTES; alignBar.value = p.cached ? alignBar.max : (p.loaded || 0); } else if (p.phase === 'align' && p.chunks > 1) { alignBar.max = p.chunks; alignBar.value = p.chunk; } else alignBar.removeAttribute('value');
+    const text = alignProgressText(p, MODEL_BYTES);
+    alignText.textContent = text;
+    alignStatus.title = text;
+    alignLog.push({ job: job.id, at: Math.round(performance.now()), phase: p.phase, loaded: p.loaded ?? null, total: p.total ?? null, cached: p.cached ?? null, text, shown: alignStatus.isConnected && !alignStatus.classList.contains('hidden') });
+    if (alignLog.length > 400) alignLog.splice(0, alignLog.length - 400);
+    updateTools();
+  }
+
+  function endJob(job) {
+    if (alignJob !== job) return;
+    alignJob = null;
+    alignStatus.classList.add('hidden');
+    updateTools();
+  }
+
+  /** Stops a load or alignment in progress: the worker is ended (the next
+   *  request loads the model again, from the browser cache when the download
+   *  finished) and the cuts stay as they are. */
+  function cancelAlign() {
+    const job = alignJob;
+    if (!job) return false;
+    job.cancelled = true;
+    alignJob = null;
+    alignStatus.classList.add('hidden');
+    try { state.services?.aligner?.dispose?.(); } catch (e) { console.warn(e); }
+    toast(job.kind === 'suggest' ? 'Suggestion cancelled' : 'Aligner cancelled: the cuts are unchanged');
+    updateTools();
+    return true;
+  }
+
+  // ---- suggested transcript -----------------------------------------------------
+
+  async function suggest() {
+    const c = current();
+    if (!c || alignJob) return;
+    const job = { id: ++alignSeq, kind: 'suggest', clipId: c.json.id, json: c.json, cancelled: false, progress: null };
+    alignJob = job;
+    showProgress(job, { phase: 'start' });
+    try {
+      const aligner = await loadAligner(job);
+      if (job.cancelled) return;
+      showProgress(job, { phase: 'suggest' });
+      const r = await aligner.suggest(c.mono, c.buffer.sampleRate, { clipKey: `${c.json.id}|${c.json.audio}`, onProgress: (p) => showProgress(job, p.phase === 'align' ? { ...p, phase: 'suggest' } : p) });
+      if (job.cancelled) return;
+      endJob(job);
+      const text = String(r?.text || '').trim().toLowerCase();
+      if (!text) { toast('The model heard no words in this clip', 'warn'); return; }
+      suggestion = { clipId: job.clipId, text };
+      suggestInput.value = text;
+      updateTools();
+      if (clipId === job.clipId) { suggestInput.focus(); suggestInput.select(); }
+    } catch (e) {
+      if (job.cancelled) return;
+      endJob(job);
+      toast(`No suggestion: ${e?.message || e}`, 'warn', 5000);
+    }
+  }
+
+  let suggestion = null; // { clipId, text }
+
+  function hideSuggestion() { suggestion = null; updateTools(); }
+
+  /** The suggestion (as edited in its field) becomes the transcript and is aligned. Never over typed text. */
+  function useSuggestion() {
+    const c = current();
+    const v = suggestInput.value.trim();
+    if (!c || !v || suggestion?.clipId !== c.json.id) return;
+    if ((c.json.transcript || '').trim()) { toast('This clip has a transcript now; the suggestion was not used', 'warn'); hideSuggestion(); return; }
+    suggestion = null;
+    commit('Use suggested transcript', () => ({ transcript: v }));
+    transcript.value = v;
+    refreshAll();
+    // Through propose(): hand cuts or saved cuts ask first, as Re-align does.
+    propose();
   }
 
   // ---- tap to split -------------------------------------------------------
@@ -1142,8 +1782,11 @@ export default function create(state, app) {
     const ctx = audioCtx();
     const buffer = ctx.createBuffer(1, samples.length, c.buffer.sampleRate);
     buffer.copyToChannel(samples, 0);
-    startPlayback(s.start, s.end, { kind: 'slice', buffer });
-    lastAudition = { id: s.id, start: s.start, end: s.end, via: 'local', duration: buffer.duration, at: performance.now() };
+    // The syllable's ticks, as the raw preview plays a shift (tape-style rate).
+    const st = transposeSt(s.transpose_st);
+    const rate = 2 ** (st / 12);
+    startPlayback(s.start, s.end, { kind: 'slice', buffer, rate });
+    lastAudition = { id: s.id, start: s.start, end: s.end, via: 'local', duration: buffer.duration / rate, transposeSt: st, rate, at: performance.now() };
     if ((s.kind ?? 'word') === 'word') {
       const seen = reviewedOf(c.json.id), k = sliceKey(s);
       if (!seen.has(k)) { seen.add(k); updateCount(); }
@@ -1243,10 +1886,18 @@ export default function create(state, app) {
       addZone.querySelector('.add-zone-text').textContent = 'Drop a speech clip here or click to choose (WAV, FLAC, MP3, Ogg, M4A)';
       addStatus.textContent = '';
       toggleAddPanel(false);
+      alignInfo.set(id, { source: 'envelope', fallbackReason: labels.length ? NOT_ALIGNED : 'no transcript', token: null, transcript: text, kept: 0, conf: new Map() });
       selectClip(id);
       const words = json.syllables.length;
-      if (labels.length && words !== labels.length) toast(`${words} slices proposed for ${labels.length} syllables: fix the cuts`, 'warn', 5000);
-      else toast(`Added ${fileName}: ${words} slices`);
+      if (labels.length) {
+        // Envelope cuts at once; the aligner replaces them when it is done
+        // (the model loads on this first need), unless the clip is edited first.
+        if (alignJob) toast(`Added ${fileName}: ${words} envelope slices. The aligner is busy with another clip: press Re-align here when it is done`, 'warn', 6000);
+        else {
+          toast(`Added ${fileName}: ${words} envelope slices for now; aligning to the transcript…`);
+          runAlign({ keep: true });
+        }
+      } else toast(`Added ${fileName}: ${words} slices. No transcript: type one, or let the model suggest one`);
     } catch (e) {
       console.warn('add clip failed:', e);
       addStatus.textContent = '';
@@ -1318,6 +1969,7 @@ export default function create(state, app) {
     undoBtn.title = hx?.undo.length ? `Undo: ${hx.undo[hx.undo.length - 1].label} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
     redoBtn.title = hx?.redo.length ? `Redo: ${hx.redo[hx.redo.length - 1].label} (Ctrl+Y)` : 'Redo (Ctrl+Y)';
     for (const b of [reproposeBtn, tapBtn, playBtn, transcript]) b.disabled = !c;
+    updateSource();
     regionBtn.disabled = !c || !range;
     const running = !!tap?.running;
     tapBtn.textContent = running ? '■ Stop (Esc)' : 'Tap to split';
@@ -1329,6 +1981,38 @@ export default function create(state, app) {
     }
     if (running) tapBanner.querySelector('.tap-count').textContent = String(tap.taps.length);
     for (const b of speedBtns) b.classList.toggle('active', Number(b.dataset.rate) === speed);
+  }
+
+  /** The cut-source chip, the Propose button's name, the suggestion and pending bars. */
+  function updateSource() {
+    const c = current();
+    const info = c ? alignInfo.get(c.json.id) : null;
+    let low = 0;
+    if (info?.conf?.size) for (const w of geometry().words) if (isLowConf(info.conf.get(sliceKey(w)))) low++;
+    const aligning = alignJob?.kind === 'align' && alignJob.clipId === c?.json.id;
+    const st = c && info ? cutSourceState({ ...info, low, aligning: aligning && info.source !== 'aligner' }, c.json.transcript || '') : null;
+    sourceChip.classList.toggle('hidden', !st);
+    if (st) {
+      sourceChip.textContent = st.text;
+      sourceChip.className = `chip cut-source${st.cls ? ` ${st.cls}` : ''}`;
+      sourceChip.title = st.title;
+      sourceChip.dataset.source = info.source;
+      sourceChip.dataset.stale = String(st.stale);
+      sourceChip.dataset.low = String(low);
+    }
+    const labels = c ? labelsOf(c.json).length : 0;
+    reproposeBtn.textContent = info?.source === 'aligner' || (info && labels) ? 'Re-align' : 'Propose cuts';
+    reproposeBtn.classList.toggle('attention', !!st?.stale);
+    reproposeBtn.disabled = !c || !!alignJob;
+    const busy = !!alignJob;
+    suggestBtn.classList.toggle('hidden', !c || !!labels || (suggestion?.clipId === c?.json.id));
+    suggestBtn.disabled = busy;
+    suggestBar.classList.toggle('hidden', !c || suggestion?.clipId !== c.json.id);
+    const pend = pending && c && pending.clipId === c.json.id;
+    pendingBar.classList.toggle('hidden', !pend);
+    if (pend) {
+      pendingBar.querySelector('.pending-text').textContent = `${pending.result.source === 'aligner' ? 'Aligned' : 'Proposed'} cuts are ready, but the clip changed while ${pending.result.source === 'aligner' ? 'aligning' : 'proposing'}${pending.transcript !== (c.json.transcript || '') ? ' (they follow the transcript as it was)' : ''}.`;
+    }
   }
 
   let flashTimer = 0;
@@ -1348,6 +2032,7 @@ export default function create(state, app) {
     const json = c.json;
     const fl = flats();
     const selId = selection?.type === 'syl' ? selection.id : null;
+    const conf = alignInfo.get(json.id)?.conf;
     let wordNo = 0;
     const rows = json.syllables.map((s, i) => {
       const region = s.kind === 'region';
@@ -1363,6 +2048,19 @@ export default function create(state, app) {
       const label = region
         ? h('input.region-label', { type: 'text', value: s.label, spellcheck: false, dataset: { field: 'label', id: s.id, index: String(i), value: s.label }, onchange: (e) => renameRegion(i, e.target.value) })
         : (s.label ? h('span.syl-label', null, s.label) : h('span.syl-label.warn-text', { title: 'More slices than transcript syllables' }, '?'));
+      const cf = region ? undefined : conf?.get(sliceKey(s));
+      const low = isLowConf(cf);
+      const confBadge = Number.isFinite(cf)
+        ? h('span.conf', {
+          class: `conf${low ? ' low' : ''}`, dataset: { conf: cf.toFixed(4) },
+          title: `Aligner letter confidence ${(cf * 100).toFixed(1)}%: the model's probability for this syllable's letters.${low ? ' Low: the model barely heard them, so listen to this slice.' : ''} It does not measure the cut itself (correct cuts can score low); a moved cut drops it.`,
+        }, `${cf < 0.005 ? '<1' : Math.round(cf * 100)}%${low ? ' !' : ''}`)
+        : null;
+      const st = transposeSt(s.transpose_st);
+      const tickCell = h('td.tick-cell', null,
+        h('button.btn.small.ghost.tick-down', { title: 'One semitone down for every placement of this syllable (Alt+↓)', disabled: st <= -TRANSPOSE_MAX_ST, onclick: () => tickSyllable(i, -1) }, '▼'),
+        h('span.tick-val.num', { class: `tick-val num${st ? ' set' : ''}`, dataset: { st: String(st) }, title: st ? `${tickText(st)} st on top of the pitch target` : 'No ticks' }, tickText(st)),
+        h('button.btn.small.ghost.tick-up', { title: 'One semitone up for every placement of this syllable (Alt+↑)', disabled: st >= TRANSPOSE_MAX_ST, onclick: () => tickSyllable(i, 1) }, '▲'));
       const anchorMs = Math.round((s.anchor - s.start) * 1000);
       const tr = h('tr', {
         class: `${region ? 'region-row' : 'word-row'}${s.id === selId ? ' selected' : ''}`,
@@ -1370,7 +2068,7 @@ export default function create(state, app) {
         onclick: (e) => { if (e.target.closest('input, button')) return; select({ type: 'syl', id: s.id }); audition(i); },
       },
       h('td.num', null, region ? h('span.region-tag', null, 'R') : String(wordNo)),
-      h('td.label-cell', null, label),
+      h('td.label-cell', null, label, confBadge),
       h('td.num', null, fmt3(s.start)),
       h('td.num', null, fmt3(s.end)),
       h('td.num', null, `${Math.round((s.end - s.start) * 1000)} ms`),
@@ -1381,6 +2079,7 @@ export default function create(state, app) {
       h('td.num', { class: `num${s.voiced < 0.2 ? ' warn-text' : ''}`, title: s.voiced < 0.2 ? 'Under 20% voiced: placed without a pitch shift' : '' }, `${Math.round((s.voiced || 0) * 100)}%`),
       h('td.num.level-cell', { title: 'RMS level of the slice (dBFS)' }, Number.isFinite(s.loudness_db) ? `${s.loudness_db.toFixed(1)} dB` : '–'),
       h('td.num', null, String((s.phrase ?? 0) + 1)),
+      tickCell,
       h('td.row-actions', null,
         h('button.btn.small.ghost.play-row', { title: 'Audition', onclick: () => { select({ type: 'syl', id: s.id }); audition(i); } }, '▶'),
         region ? h('button.btn.small.ghost.del-row', { title: 'Delete region', onclick: () => deleteRegion(i) }, '✕') : null));
@@ -1919,6 +2618,12 @@ export default function create(state, app) {
       if (k === 'y' || k === 'Y') { redo(); return true; }
       return false;
     }
+    if (e.altKey && (k === 'ArrowUp' || k === 'ArrowDown')) {
+      const i = selectedIndex();
+      if (i >= 0) tickSyllable(i, k === 'ArrowUp' ? 1 : -1);
+      else toast('Select a slice first (click it), then Alt+↑/↓ ticks it', 'warn');
+      return true;
+    }
     if (e.altKey) return false;
     switch (k) {
       case 'Delete': case 'Backspace': deleteSelection(); return true;
@@ -1944,6 +2649,7 @@ export default function create(state, app) {
         return true;
       }
       case 'Escape':
+        if (alignJob) { cancelAlign(); return true; }
         if (playing) stopPlayback();
         selection = null; range = null;
         view?.setSelection(null);
@@ -1962,7 +2668,9 @@ export default function create(state, app) {
     const id = detail?.clipId;
     const c = id ? state.clipById(id) : null;
     // Someone else replaced this clip's json: the snapshots no longer apply.
-    if (c && c.json !== ownJson) histories.delete(id);
+    // Someone else replaced the json: its cuts are not the ones the
+    // snapshots, hand cuts or cut-source note describe.
+    if (historyInvalidated(detail, c?.json, ownJson)) { histories.delete(id); handCuts.delete(id); alignInfo.delete(id); }
     if (!clipId || !state.clipById(clipId)) clipId = state.clips[0]?.json.id ?? null;
     colors = null;
     refreshSoon();
@@ -1975,7 +2683,11 @@ export default function create(state, app) {
       md = new Disposer();
       ensureView();
       md.add(state.subscribe('clips', onClips));
-      md.add(state.subscribe('loaded', () => { histories.clear(); reviewedSlices.clear(); ownJson = null; selectClip(state.clips[0]?.json.id ?? null); }));
+      md.add(state.subscribe('loaded', () => {
+        if (alignJob) cancelAlign();
+        histories.clear(); reviewedSlices.clear(); handCuts.clear(); alignInfo.clear(); pending = null; suggestion = null; ownJson = null;
+        selectClip(state.clips[0]?.json.id ?? null);
+      }));
       md.add(state.subscribe('events', () => updatePlaced()));
       // Escape in one of the screen's fields reverts it. Window capture runs
       // before the shell's document listener, which blurs (and so commits) it.
@@ -2015,6 +2727,16 @@ export default function create(state, app) {
         tap: tap ? { running: tap.running, taps: tap.taps.slice(), t0: tap.t0, t1: tap.t1, from: tap.from, to: tap.to, rate: tap.rate } : null,
         playing: playing ? { kind: playing.kind, offset: playing.offset, end: playing.end, rate: playing.rate } : null,
         clock: () => clipTimeAt(),
+        hand: clipId ? handOf().map((x) => x.t) : [],
+        handAdded: clipId ? handOf().filter((x) => x.added).map((x) => x.t) : [],
+        align: (() => {
+          const info = clipId ? alignInfo.get(clipId) : null;
+          return info ? { ...info, conf: Object.fromEntries(info.conf || []) } : null;
+        })(),
+        alignJob: alignJob ? { kind: alignJob.kind, clipId: alignJob.clipId, progress: alignJob.progress } : null,
+        alignLog: alignLog.slice(),
+        pending: pending ? { clipId: pending.clipId, source: pending.result.source, changed: pending.changed } : null,
+        suggestion: suggestion ? { ...suggestion } : null,
       };
     },
     selectClip,

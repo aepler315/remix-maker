@@ -10,6 +10,7 @@ This builds on `docs/spec.md` and `docs/ARCHITECTURE.md`. Everything here runs i
   - placement-loop actions: `act(name, ...args)`;
   - undoable event edits: `edit(label, fn)`;
   - song and project changes: `applyGridEdit`, `setSongField`, `setClipJson`, `addClip`, `setDefaults`, `setMelody`, `setMidi`, `setMix`, `setBed`;
+  - a syllable's default semitone tick: `setSyllableTranspose(clipId, syllableId, st)` (one Editor undo step; emits `clips` with `reason: 'transpose'`; ARCHITECTURE "Settled decisions", State);
   - persistence: `saveNow()`.
 - `src/ui/app.js`: the shell. It holds the screen registry, the top bar, global keyboard routing and service wiring.
 - `src/ui/styles.css`: design tokens and shared component classes.
@@ -55,6 +56,25 @@ Toasts stack at the top right, under the 44 px top bar, newest last. The two new
 - **Hints bar.** Below 1500 px width it uses short key names ('Drag knob', 'Drag wave', 'Click label', 'Ctrl+Z / Y'), with the full name as a tooltip, so it fits on one line at 1366×768.
 - **'Next: Setup →'** (primary button) sits at the end of the clips bar and opens the Setup tab.
 - Manual pitch entry warns outside 65–800 Hz (`F0_MIN_HZ`–`F0_MAX_HZ`).
+- **Propose cuts / Re-align** (owner decision 2026-12-18). With a transcript, cuts come from the forced aligner (`proposeCutsWithAligner`; the transcript's tokens are the units, and multi-syllable words split where the syllabifier splits them). The model (241.5 MB, `MODELS[DEFAULT_MODEL]`) loads on first need: the button, Suggest transcript, or adding a clip with a transcript. The aligner is `state.services.aligner`, created on first use. While it loads or runs, the tools row shows a progress bar and a line ('Downloading aligner model 120 MB / 241.5 MB', 'Preparing the aligner model…', 'Aligning…') with **Cancel** (Esc). Cancel ends the worker and leaves the cuts unchanged. Nothing waits on the model: a new clip gets envelope cuts at once, and the aligner replaces them when it finishes. If the clip changed meanwhile, the aligned cuts are held in a bar with **Apply** / **Drop** instead.
+- **Fallback.** With no transcript, a model that does not load, a word the model cannot spell, or a timeout, the cuts come from the envelope proposal (`proposeCuts`). Re-align asks the aligner again.
+- **Cut-source chip** (`.cut-source`, `data-source`, `data-stale`, `data-low`) says which method made the cuts:
+  - 'Cuts: aligner · 2 low', whose tooltip names the model and backend.
+  - 'Cuts: envelope (cannot spell "2")'. In this case the word is also selected in the transcript field.
+  - 'Cuts: envelope (transcript too long)' when the transcript has more letters than the clip has frames, and 'Cuts: envelope (clip too short to align)'.
+  - 'Cuts: envelope (aligner unavailable)' only when the model did not load or failed, with the reason in the tooltip.
+  - A word longer than 14 characters is shortened with '…' in the chip, so '· transcript changed' stays visible at 1366 px. The chip is at most 440 px wide.
+- **Transcript edits** only mark the cuts stale ('· transcript changed'; the button turns amber and reads 'Re-align'). Nothing is re-aligned until the user asks.
+- **Hand cuts.** Cuts the user clicked in, dragged or nudged are tracked per clip, in screen memory, as *added* (clicked in: an extra slice, still added after it is moved) or *moved* (a proposed cut corrected). When there are any, Propose asks whether to **Keep my N cuts** or to **Re-align all**. Keep (`mergeKeptCuts`):
+  - a dragged speech start or end replaces the proposed one;
+  - a moved cut replaces the nearest free proposed cut (closest pairs first), so the count holds; extra moved cuts are added;
+  - an added cut is kept as an extra slice and replaces no proposed cut;
+  - a hand cut never moves the speech start or end, so no audio is cut off. One that falls outside the proposed speech (or within 20 ms of its ends) is dropped, and the toast and chip ('· N hand dropped') say so; Ctrl+Z brings it back.
+  Tap passes and proposals are not hand cuts. Manual pitch, anchors and ticks carry over to the new slices (`carryManual`).
+- **Saved cuts.** Which cuts were placed by hand is not stored in the clip json, so after a reload (or a clip json set from outside the screen) the screen cannot tell. When a clip has cuts that no proposal of this session made (`savedCutsUnknown`), Propose first asks **Replace the saved cuts?** (Cancel / Replace all cuts). Once the clip has been proposed in the session it is not asked again.
+- **Confidence.** Each aligned row shows the aligner's letter confidence after its label (`.conf`). Under 5% (`LOW_CONF`) it is amber with '!' and counted in the chip. This is the model's probability for the letters, not a check of the cut: correct "of"/"a" on clip1 score 1%. The tooltip says to listen. A slice whose edges move loses its value.
+- **Suggest transcript** (shown when the transcript is empty) runs the model alone. Its text goes into an editable 'Heard:' bar with **Use and align** / **Dismiss**. It is never written over a typed transcript. Use and align goes through Propose, so hand cuts or saved cuts ask first.
+- **Ticks column.** ▼ value ▲ per row (`.tick-down`, `.tick-val[data-st]`, `.tick-up`; Alt+↑/↓ on the selected slice). It is the syllable's default semitone ticks (`transpose_st`, ±24), set through `state.setSyllableTranspose` and added on top of whatever pitch target is active for every placement of the syllable. A tick is one undo step in the clip's history and in the Editor's (`state.act('undo')`), and both stay in step (`tickStepAction`): Ctrl+Z / Ctrl+Y on a tick in Clips pops the Editor's own entry (`state.act('undo'/'redo')`) when it is on top there; a tick already undone or redone in the Editor is passed over, and the Ctrl+Z goes on to the newest step still in effect; when the Editor history no longer holds it (the loop was rebuilt), the value is set directly. The audition plays the slice at the ticked pitch (tape rate 2^(st/12), as the raw preview does). Cut edits, re-aligns and their undos keep the ticks (`sliceInput`, `carryTicks`). The Alt+↑/↓ hint shows only from 1500 px wide.
 
 ### Editor screen
 
@@ -62,6 +82,11 @@ Toasts stack at the top right, under the 44 px top bar, newest last. The two new
 - **Stretch cap.** A block whose slot is longer than the engine will stretch it (`renderer.cappedFor`) is darkened from where it goes silent to its end, with a red line at the cut. Its badge, 'capped at Nx, silent after X.XX s' (X measured from the syllable's audio start, lead-in included), is listed first in the inspector warnings and the block tooltip. The cap is listed once: when the badge shows, core's own 'capped at N×, …' line is dropped (`rules.warningList`). The fit status chip gains ' · k capped' (for example 'Fitted 8/8 · 1 capped') and sets `data-capped`.
 - **Melody source None.** When `project.melody.source` is null, or MIDI with no notes loaded, the melody overlay draws no notes. The melody button reads 'Melody (none)', the pitch option 'Melody (none: Chord)', and the inspector's used mode 'chord (no melody source)'. The 'next (Space)' preview uses the same target as the render (`pitchTarget` with `project`).
 - **Manual offset placeholders.** The inspector's st and ¢ fields show `project.defaults.semitones` / `cents` as placeholders, which is what a placement without its own offset renders with.
+- **Semitone ticks** (owner decision 2026-12-18). Ticks add ±1 st on top of whatever pitch target is active, at two levels that add: the placement's own (`transpose_st` on the event) and the syllable's default (clip json, every placement of the syllable). See ARCHITECTURE "core/pitchTarget.js".
+  - **Inspector head:** `syl ▼ N ▲` for the syllable default (`.in-tick-syl-down`, `.in-tick-syl` reading 'syl +2' or 'syl 0', `.in-tick-syl-up`), then `▼ N ▲` for the placement (`.in-tick-down`, `.in-tick`, `.in-tick-up`). They sit in the head row, not the form, so a selection with warnings still fits the dock at 1366×768; the syllable label keeps its width (up to 7em) and the kicker shrinks first, so the title is not truncated.
+  - **Keys:** Alt+↑ / Alt+↓ tick the selected placement; Alt+Shift+↑ / Alt+Shift+↓ tick the selected placement's syllable default (`syllableTickRequest`, then `state.setSyllableTranspose`), and the status line says how many placements moved. With nothing selected the keys are not claimed, and a rest is not changed. Each tick is one undo step.
+  - **Pitch line:** ', ticks ±N' is appended when ticks contribute. A syllable the modes skip (unvoiced, voiced < 20%) with ticks reads 'A4 → C5 (+3 st, ticks only: voiced<20%)', or '(+3 st, ticks only: unvoiced)' with no notes; the inspector's 'Lands on' preview of the next placement (nothing selected) reads '(+N st, ticks only)'.
+  - **Blocks:** a ticked placement draws a small tag ('+2', '−1', the total ticks) at its top right, left of the warning dot, and its tooltip adds '(ticks ±N)'. The over-12 st badge ends with '(ticks ±N)' when ticks contribute, and a shift past ±36 st gets its own badge.
 
 ## Services (`state.services`, created by `app.js`)
 
@@ -72,6 +97,7 @@ Toasts stack at the top right, under the 44 px top bar, newest last. The two new
 | `preview` | `src/audio/preview.js` | ARCHITECTURE.md `PreviewEngine` |
 | `renderer` | `src/audio/renderer.js` | See below |
 | `transport` | `src/audio/transport.js` | See below |
+| `aligner` | `src/speech/align/client.js` | ARCHITECTURE "speech/align/*" `AlignerClient`. Not created by `app.js`: the Clips screen creates it on first need (a lazy import of `src/speech/align/index.js`) and stores it here, so nothing downloads until a clip needs aligning |
 
 **Renderer** keeps a fitted buffer for every plan entry.
 
@@ -103,7 +129,7 @@ Toasts stack at the top right, under the 44 px top bar, newest last. The two new
 
 ## Keyboard (editor)
 
-All of these come from the spec. The shell routes keys to the active screen. Inputs, textareas and contenteditable elements keep their own keys.
+All of these come from the spec, except the semitone ticks (owner decision 2026-12-18). The shell routes keys to the active screen. Inputs, textareas and contenteditable elements keep their own keys.
 
 | Key | Action |
 | --- | --- |
@@ -125,6 +151,8 @@ All of these come from the spec. The shell routes keys to the active screen. Inp
 | Enter | Play / stop the visible two sections |
 | Esc | Leave beat zoom |
 | ← / → | Move the cursor by one step, or nudge the selected placement |
+| Alt+↑ / Alt+↓ | Semitone tick up / down on the selected placement |
+| Alt+Shift+↑ / Alt+Shift+↓ | Semitone tick up / down on the selected placement's syllable default (all its placements) |
 | Delete | Delete the selected placement |
 | PageDown / PageUp | Next / previous section |
 | Z | Toggle the whole-song zoom-out |

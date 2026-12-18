@@ -16,6 +16,7 @@
     "node": ">=22"
   },
   "devDependencies": {
+    "onnxruntime-web": "1.31.1",
     "playwright-core": "^1.66.1"
   }
 }

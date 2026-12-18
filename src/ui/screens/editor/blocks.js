@@ -13,12 +13,14 @@
 // (H) draws a sustain bar along the block's foot, from the anchor to where
 // the syllable goes silent, with a notch at the recorded hold's end. A
 // placement past the engine's stretch cap is darkened from where its render
-// goes silent (renderer.cappedFor) to the end of its slot.
+// goes silent (renderer.cappedFor) to the end of its slot. A placement with
+// semitone ticks (syllable default + its own, pitch.transposeSt) carries a
+// small '+2' / '−1' tag in its top right corner, left of the warning dot.
 //
 // The hit list lives in typed arrays that grow and are reused, so a redraw
 // per keypress allocates nothing per block.
 
-import { labelPlacement, holdBar } from './rules.js';
+import { labelPlacement, holdBar, tickTag } from './rules.js';
 
 const INIT_CAP = 256;
 /** A rest block shows the silence up to the next event in its voice, at most this many beats. */
@@ -32,7 +34,8 @@ export class BlockLayer {
     this.refs = [];
     /** Plan entries drawn in the last frame (what renderer.ensure keeps fitted). */
     this.visible = [];
-    this.stats = { blocks: 0, rests: 0, pending: 0, holds: 0, capped: 0, ms: 0 };
+    this.stats = { blocks: 0, rests: 0, pending: 0, holds: 0, capped: 0, ticks: 0, ms: 0 };
+    this._tagW = new Map();
     this._labelW = new Map();
     this._hatch = new Map();
     this._grow(INIT_CAP);
@@ -140,7 +143,7 @@ export class BlockLayer {
     const sel = o.selected;
     let selRect = null;
     let rests = 0;
-    let pendingN = 0, holdsN = 0, cappedN = 0;
+    let pendingN = 0, holdsN = 0, cappedN = 0, ticksN = 0;
     const fontFull = `600 11px ${colors.font}`, fontSmall = `600 9px ${colors.font}`;
     ctx.textBaseline = 'middle';
     ctx.font = fontFull;
@@ -292,6 +295,26 @@ export class BlockLayer {
         }
       }
       const warn = e.warnings && e.warnings.length > 0;
+      // Semitone ticks: a small tag at the top right, left of the warning dot.
+      const tag = tickTag(e.pitch?.transposeSt);
+      if (tag && hh >= 10) {
+        ctx.font = fontSmall;
+        let tw = this._tagW.get(tag);
+        if (tw === undefined) { tw = ctx.measureText(tag).width; this._tagW.set(tag, tw); }
+        const right = Math.min(x1, W) - (warn ? 11 : 2);
+        const tx = right - tw - 2;
+        if (tx >= Math.max(x0, xa) + 2) {
+          const th = Math.min(11, hh - 2);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = 'rgba(11, 13, 18, 0.78)';
+          ctx.fillRect(tx - 1, y + 1, tw + 4, th);
+          ctx.fillStyle = colors.text;
+          ctx.fillText(tag, tx + 1, y + 1 + th / 2 + 0.5);
+          ctx.globalAlpha = dim ? 0.35 : 1;
+          ticksN++;
+        }
+        ctx.font = fontFull;
+      }
       if (warn) {
         const cx = Math.min(x1, W) - 5 < x0 + 4 ? (x0 + x1) / 2 : Math.min(x1, W) - 5;
         const cy = y + Math.min(5, hh / 2);
@@ -319,6 +342,7 @@ export class BlockLayer {
     this.stats.pending = pendingN;
     this.stats.holds = holdsN;
     this.stats.capped = cappedN;
+    this.stats.ticks = ticksN;
     this.stats.ms = performance.now() - t;
   }
 }

@@ -6,7 +6,7 @@
 // derived and can be rebuilt from song.json, the clip files and this.
 //
 // Event shapes:
-//   { type: 'place', voice, pos, syllable, override?, hold? }
+//   { type: 'place', voice, pos, syllable, override?, hold?, transpose_st? }
 //   { type: 'rest',  voice, pos, hard }
 // `hold` (optional, beats > 0) records explicit H presses after a placement
 // (owner decision "Hold wins", 2026-12-18): the syllable keeps sounding
@@ -15,6 +15,15 @@
 // there). It is relative to the event's own pos, so a drag or a propagated
 // copy keeps it; a grid remap scales it (remapEvent). An older reader that
 // does not know the field just plays natural length, as before.
+//
+// `transpose_st` (optional, place events only, a whole number of semitones,
+// owner decision 2026-12-18 "per-syllable semitone ticks"): the placement's
+// own up/down ticks. It adds on top of whatever pitch target is active
+// (Chord, Key-snap, Melody, Natural, Manual) and on top of the syllable's
+// own default tick (clip json syllables[i].transpose_st). Stored only when
+// non-zero, clamped to ±TRANSPOSE_MAX_ST; a non-integer is rounded, and an
+// invalid value drops the field, never the event. Like `hold`, it travels
+// with its event through drags, swaps, grid remaps and propagation.
 //
 // mix levels (song_gain_db, vocal_gain_db, duck_db) are finite numbers.
 // parseProject coerces a hand-edited null or string level to the default and
@@ -25,6 +34,23 @@ import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 export const PROJECT_VERSION = 1;
 export const PITCH_MODES = Object.freeze(['chord', 'keysnap', 'melody', 'manual', 'natural']);
 export const LENGTH_MODES = Object.freeze(['stretch', 'overlap']);
+
+/** A tick field (placement or syllable) is clamped to ±this many semitones. */
+export const TRANSPOSE_MAX_ST = 24;
+
+/**
+ * A valid tick value: an integer in [−TRANSPOSE_MAX_ST, TRANSPOSE_MAX_ST]
+ * (a number or numeric string; a fraction rounds half away from zero, so
+ * ±1.5 → ±2 mirror each other; out of range clamps);
+ * 0 for anything else (null, '', NaN, objects). Used for both the
+ * placement's `transpose_st` and the clip syllable's `transpose_st`.
+ */
+export function transposeSt(v) {
+  const x = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  if (!Number.isFinite(x)) return 0;
+  const r = Math.max(-TRANSPOSE_MAX_ST, Math.min(TRANSPOSE_MAX_ST, Math.sign(x) * Math.round(Math.abs(x))));
+  return r === 0 ? 0 : r; // folds -0
+}
 
 export function defaultSettings() {
   // semitones/cents: the Manual default offset (Setup), used when an event's
@@ -78,6 +104,8 @@ export function normalizeEvent(e) {
     if (e.override && typeof e.override === 'object' && Object.keys(e.override).length) out.override = { ...e.override };
     const hold = holdBeats(e.hold);
     if (hold > 0) out.hold = hold;
+    const tr = transposeSt(e.transpose_st);
+    if (tr !== 0) out.transpose_st = tr;
   } else {
     out.hard = !!e.hard;
   }
@@ -230,6 +258,13 @@ export function validateProject(json) {
     if (!(Number.isInteger(e.voice) && e.voice >= 1)) errors.push(`event ${i}: voice must be an integer >= 1`);
     if (e.type === 'place' && !e.syllable) errors.push(`event ${i}: place without syllable`);
     if (e.hold !== undefined && (e.type !== 'place' || !(holdBeats(e.hold) > 0))) warnings.push(`event ${i}: hold ${JSON.stringify(e.hold)} ignored (a positive number of beats on a place event)`);
+    if (e.transpose_st !== undefined) {
+      const t = e.transpose_st;
+      if (e.type !== 'place') warnings.push(`event ${i}: transpose_st ignored (place events only)`);
+      else if (!(typeof t === 'number' && Number.isInteger(t) && Math.abs(t) <= TRANSPOSE_MAX_ST)) {
+        warnings.push(`event ${i}: transpose_st ${JSON.stringify(t)} is not a whole number of semitones within ±${TRANSPOSE_MAX_ST}: ${transposeSt(t)} is used`);
+      }
+    }
     const o = e.override || {};
     if (o.pitch_mode && !PITCH_MODES.includes(o.pitch_mode)) errors.push(`event ${i}: unknown pitch_mode ${o.pitch_mode}`);
     if (o.length_mode && !LENGTH_MODES.includes(o.length_mode)) errors.push(`event ${i}: unknown length_mode ${o.length_mode}`);

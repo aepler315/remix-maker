@@ -28,7 +28,7 @@
 // start, so the next lead-in is heard in full.
 
 import { BeatGrid, sectionIndexAt } from './grid.js';
-import { effectiveSettings, clipIdOf, holdBeats } from './project.js';
+import { effectiveSettings, clipIdOf, holdBeats, transposeSt } from './project.js';
 import { PitchContext, pitchTargetIn, DEFAULT_CONFIDENCE_THRESHOLD } from './pitchTarget.js';
 import { resolveMelodyNotes } from './melody.js';
 import { planWarnings } from './warnings.js';
@@ -105,7 +105,8 @@ export function renderLengths(entry, sampleRate) {
  *   key ("voice@pos"), voice, pos, syllableId, clipId, section (index into song.sections, -1 with none),
  *   anchorTime, leadIn, naturalBody, lengthMode, bodyOut, stretch, audioStart, audioEnd,
  *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold'), fadeInMs, fadeOutMs,
- *   truncateAt, pitch, formantPreserve, fill, warnings,
+ *   truncateAt, pitch (pitch.shift includes the semitone ticks; pitch.transposeSt = syllable default +
+ *   placement tick, pitch.baseShift = the mode's own shift), formantPreserve, fill, warnings,
  *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
  *     the body to render, crossfade tail included), tail (crossfade tail seconds), soundEnd (where it
  *     actually goes silent: truncateAt or audioEnd), missing (syllable id not found in any clip),
@@ -173,9 +174,12 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       fadeIn = sliceFade(syl.fade_in_ms);
       fadeOut = sliceFade(syl.fade_out_ms);
     }
+    // Semitone ticks (syllable default + the placement's transpose_st) add on
+    // top of the mode's target, so they reach the fit job's semitones and
+    // with them fitJobKey: a tick refits only the entries it changes.
     const pitch = missing
-      ? { sourceMidi: null, targetMidi: null, shift: 0, skipped: true, reason: 'missing syllable', usedMode: 'natural', tuningCents: 0 }
-      : pitchTargetIn(ctx, { mode: s.pitch_mode, syllable: syl, pos, manual: { semitones: s.semitones, cents: s.cents } });
+      ? { sourceMidi: null, targetMidi: null, shift: 0, skipped: true, reason: 'missing syllable', usedMode: 'natural', tuningCents: 0, transposeSt: transposeSt(e.transpose_st), baseShift: 0 }
+      : pitchTargetIn(ctx, { mode: s.pitch_mode, syllable: syl, pos, manual: { semitones: s.semitones, cents: s.cents }, transpose: e.transpose_st });
     const section = sec[i];
     const entry = {
       key: `${e.voice}@${pos}`,

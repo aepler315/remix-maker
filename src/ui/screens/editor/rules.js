@@ -220,3 +220,65 @@ export function holdText(event, entry, grid, fmtPos) {
 export function shouldOffer({ k, empty, hasCandidates, dismissed }) {
   return k >= 1 && empty && hasCandidates && !dismissed;
 }
+
+/**
+ * The small tag a transposed block shows (and the inspector's tick value):
+ * '+2', '−1' (U+2212), '' for 0. Cached per value, so a redraw allocates
+ * nothing per block.
+ * @param {number} st whole semitones
+ * @returns {string}
+ */
+export function tickTag(st) {
+  const n = Math.round(+st || 0);
+  if (!n) return '';
+  let s = TICK_TAGS.get(n);
+  if (s === undefined) { s = `${n > 0 ? '+' : '−'}${Math.abs(n)}`; TICK_TAGS.set(n, s); }
+  return s;
+}
+const TICK_TAGS = new Map();
+
+/**
+ * Add `delta` semitone ticks to the placement tick (`transpose_st`) of every
+ * selected place event, inside one loop edit (one undo step). Rests and
+ * missing events are skipped; each tick is clamped by `clamp` (core
+ * transposeSt: ±24) and 0 removes the field.
+ * @param {object} project mutated in place (call from state.edit)
+ * @param {Array<{voice: number, pos: number}>} sels the selection, one or many
+ * @param {number} delta +1 / −1
+ * @param {(v: number) => number} clamp core/project.js transposeSt
+ * @param {(project: object, voice: number, pos: number) => object|null} find core/project.js findEvent
+ * @returns {Array<{ voice: number, pos: number, from: number, to: number }>} the placements changed
+ */
+export function applyTicks(project, sels, delta, clamp, find) {
+  const out = [];
+  for (const s of sels || []) {
+    const e = s ? find(project, s.voice, s.pos) : null;
+    if (!e || e.type !== 'place') continue;
+    const from = clamp(e.transpose_st);
+    const to = clamp(from + delta);
+    if (to === from) continue;
+    if (to) e.transpose_st = to; else delete e.transpose_st;
+    out.push({ voice: e.voice, pos: e.pos, from, to });
+  }
+  return out;
+}
+
+/**
+ * The syllable-default tick request for a selected placement (Alt+Shift+↑/↓
+ * and the inspector's syl ▼/▲): which clip syllable to change and to what.
+ * The default (clip json syllables[i].transpose_st) applies to every
+ * placement of the syllable; state.setSyllableTranspose makes it one undo step.
+ * @param {object|null} event the selected event
+ * @param {object|null} syl its clip syllable (state.syllableById)
+ * @param {string|null} clipId the clip holding it (core clipIdOf)
+ * @param {number} delta +1 / −1
+ * @param {(v: number) => number} clamp core/project.js transposeSt
+ * @returns {{ clipId: string, syllableId: string, from: number, to: number }|null}
+ *   null for a rest, a missing syllable or a default already at its limit
+ */
+export function syllableTickRequest(event, syl, clipId, delta, clamp) {
+  if (!event || event.type !== 'place' || !syl || !clipId) return null;
+  const from = clamp(syl.transpose_st);
+  const to = clamp(from + delta);
+  return to === from ? null : { clipId, syllableId: event.syllable, from, to };
+}
