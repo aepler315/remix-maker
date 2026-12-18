@@ -140,7 +140,7 @@ const HYRULE = path.join(FIXTURES, 'hyrule_castle.flac');
 // not ground truth: our grid sits a steady ~40 ms earlier than it (librosa's
 // onset strength peaks late on soft orchestral attacks), so only its tempo,
 // shape and spread are compared, never its absolute phase.
-const HY_GRID = 'V:/Development/hyrule-nail-remixes/work/hy_grid.npy';
+const HY_GRID = `${process.env.REMIX_FIXTURE_SRC || 'V:/Development/hyrule-nail-remixes'}/work/hy_grid.npy`;
 const noHyrule = (!fs.existsSync(HYRULE) && 'fixtures/ missing (npm run fixtures)') || (!hasTool('ffmpeg') && 'ffmpeg not on PATH');
 
 test('fixture excerpt: 40 s of Hyrule Castle analyses at about 78 BPM, beats on a steady grid', { skip: noHyrule }, async () => {

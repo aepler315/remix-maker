@@ -4,7 +4,7 @@ Remix Maker places the syllables of a spoken clip onto the beats of a song, one 
 
 It is a static web app with no backend, built for desktop Chrome. Everything runs in the browser, including song analysis (beats, sections, chords, key, tuning) and Rubber Band time-stretching and pitch-shifting compiled to WebAssembly.
 
-**Status:** in development. The core modules (analysis, speech slicing, fitting, the placement loop and the engine) are built and tested. The UI screens are being built now.
+**Status:** in development. All seven screens (projects, new project, grid, slices, setup, editor, mix) and the core modules are built, with unit tests and Chrome end-to-end tests. Milestone acceptance and listening checks are in progress.
 
 ## Running it
 

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-const SRC = args.includes('--src') ? args[args.indexOf('--src') + 1] : 'V:/Development/hyrule-nail-remixes';
+const SRC = args.includes('--src') ? args[args.indexOf('--src') + 1] : (process.env.REMIX_FIXTURE_SRC || 'V:/Development/hyrule-nail-remixes');
 const OUT = path.join(ROOT, 'fixtures');
 fs.mkdirSync(OUT, { recursive: true });
 const ff = (...a) => execFileSync('ffmpeg', ['-v', 'error', '-y', ...a], { stdio: 'inherit' });
