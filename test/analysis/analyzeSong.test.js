@@ -10,10 +10,12 @@ import { BeatGrid } from '../../src/core/grid.js';
 import { nameToPc } from '../../src/core/music.js';
 
 installOfflineAudio();
-const { analyzeSong, analyzeSongWithReport, songFingerprint, sha256Hex } = await import('../../src/analysis/analyzeSong.js');
+const { analyzeSong, analyzeSongWithReport, songFingerprint, sha256Hex, fingerprintInputsStepped } = await import('../../src/analysis/analyzeSong.js');
+const { fingerprintInputs } = await import('../../vendor/midio-pixel/src/audio/SongFingerprint.js');
 const { decodeFile, toAudioBufferLike, hasTool } = await import('../../tools/lib/node-audio.mjs');
 const { parseNpy, compareBeats } = await import('../../tools/analyze.mjs');
 const { measureTuningCents } = await import('../../src/analysis/tuning.js');
+const { relockBeats } = await import('../../src/analysis/refine.js');
 
 const SR = 44100;
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../fixtures');
@@ -102,6 +104,21 @@ test('cooperative mode gives the same song.json; relock and refine can be switch
   assert.deepEqual(plain.chords.map((c) => [c.start_beat, c.root]), a.chords.map((c) => [c.start_beat, c.root]));
 });
 
+test('regression: a throwing onProgress never aborts the analysis, vendored phases included', async () => {
+  // The raw callback used to go to audioToTimeline, whose 'separate' calls
+  // rejected the whole analysis.
+  const phases = [];
+  const song = await analyzeSong(buffer, {
+    fingerprint: null, hash: 'ab',
+    onProgress: (p) => { phases.push(p.phase); throw new Error('UI bug in the progress bar'); },
+  });
+  new BeatGrid(song.beats);
+  for (const phase of ['fingerprint', 'timeline', 'separate', 'tuning', 'refine', 'done']) assert.ok(phases.includes(phase), `${phase} in ${phases}`);
+  // The vendored 'done' is the timeline's end; 'done' is reported once, last.
+  assert.equal(phases.filter((p) => p === 'done').length, 1);
+  assert.equal(phases.at(-1), 'done');
+});
+
 test('an aborted analysis rejects', async () => {
   const ac = new AbortController();
   ac.abort();
@@ -185,6 +202,24 @@ test('fixture: the whole of Hyrule Castle keeps a drift-free grid', {
   assert.ok(spread(after) <= 30, msg);
   assert.ok(after.f70AtBestOffset >= 0.98, msg);
   assert.ok(after.madOffsetMs <= 15, msg);
+  // Key confidence is the pitch-set margin (keyConfidence.js), the vendored
+  // one is kept as mode_confidence. The opening D minor region is
+  // unambiguous on both counts.
+  const k = JSON.stringify({ key: song.key, regions: song.key_regions });
+  for (const r of [song.key, ...song.key_regions]) {
+    assert.ok(r.confidence >= 0 && r.confidence <= 1 && r.mode_confidence >= 0 && r.mode_confidence <= 1, k);
+  }
+  assert.equal(`${song.key_regions[0].tonic} ${song.key_regions[0].scale}`, 'D minor', k);
+  assert.ok(song.key_regions[0].confidence >= 0.9 && song.key_regions[0].mode_confidence >= 0.9, k);
+  // The drift correction changes smoothly with midio's grid. Chrome's audio
+  // graph puts midio's beats up to 0.02 ms from Node's; with offsets on the
+  // 0.00625-beat grid, a 0.01 ms shift moved one window a whole step here
+  // (4.2 ms on beats 160-171).
+  const shifted = report.analysedBeats.times.map((t) => t + 1e-5);
+  const again = relockBeats(shifted, dec.channels, dec.sampleRate).times;
+  let worst = 0;
+  for (let i = 0; i < again.length; i++) worst = Math.max(worst, Math.abs(again[i] - 1e-5 - report.relock.times[i]) * 1000);
+  assert.ok(worst < 1, `a 0.01 ms shift of midio's grid moved the corrected grid by ${worst.toFixed(2)} ms`);
 });
 
 test('cooperative fingerprint: the same key as the synchronous one, without a timer per step', async () => {
@@ -204,5 +239,14 @@ test('cooperative fingerprint: the same key as the synchronous one, without a ti
   }
   assert.ok(sync && sync.startsWith('fp2_'));
   assert.equal(timers, 0);
-  assert.ok(yields >= 2, `${yields} yields`);
+  // Resampling and level measurement step too, not only the frames.
+  assert.ok(yields >= 50, `${yields} yields`);
+  // The stepped inputs are the vendored ones, bit for bit (the cache key
+  // depends on them), at 48 kHz stereo and at 8 kHz mono (returned as is).
+  const want = fingerprintInputs(buf), got = fingerprintInputsStepped(buf);
+  assert.deepEqual(got.signal, want.signal);
+  assert.equal(got.durationMs, want.durationMs);
+  for (let c = 0; c < 2; c++) assert.ok(got.signals[c].length === want.signals[c].length && got.signals[c].every((v, i) => v === want.signals[c][i]), `channel ${c}`);
+  const mono8k = toAudioBufferLike({ sampleRate: 8000, channels: [chans[0].subarray(0, 80000)] });
+  assert.deepEqual(fingerprintInputsStepped(mono8k), fingerprintInputs(mono8k));
 });

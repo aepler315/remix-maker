@@ -5,7 +5,7 @@
 // "song.json": a target's frequency is midiToHz(target + tuning_cents/100)),
 // so a syllable lands on the song's own pitch when the recording sits off
 // concert pitch.
-import { prepare, estimateTuning, WINDOW, RATE } from '../../vendor/songprint-fable/src/analyze.js';
+import { prepare, estimateTuning, WINDOW, HOP, RATE } from '../../vendor/songprint-fable/src/analyze.js';
 import { createFft, hann, resample } from '../../vendor/songprint-fable/src/dsp.js';
 
 /**
@@ -29,16 +29,63 @@ export function wrapCents(cents) {
  * @returns {number}
  */
 export function measureTuningCents(channels, sampleRate) {
-  const prepared = prepare(channels, sampleRate);
-  return centsOf(prepared?.signal);
+  return measureTuning(channels, sampleRate).cents;
+}
+
+/**
+ * measureTuningCents plus the signal it was measured on (songprint-fable's
+ * mono mix at `rate`), which the key evidence reuses (keyConfidence.js).
+ * @returns {{cents: number, signal: Float32Array|null, rate: number}}
+ */
+export function measureTuning(channels, sampleRate) {
+  const signal = prepare(channels, sampleRate)?.signal ?? null;
+  return { cents: centsOf(signal), signal, rate: RATE };
 }
 
 function centsOf(signal) {
   if (!signal || signal.length < WINDOW) return 0;
-  const semitones = estimateTuning(signal, createFft(WINDOW), hann(WINDOW));
-  // 0.01-cent precision is far below anything audible and keeps song.json
-  // tidy. Round first, then wrap, so 49.996 becomes -50 rather than 50.
-  return wrapCents(Math.round(10000 * semitones) / 100);
+  return toCents(estimateTuning(signal, createFft(WINDOW), hann(WINDOW)));
+}
+
+// 0.01-cent precision is far below anything audible and keeps song.json
+// tidy. Round first, then wrap, so 49.996 becomes -50 rather than 50.
+const toCents = (semitones) => wrapCents(Math.round(10000 * semitones) / 100);
+
+/**
+ * songprint-fable estimateTuning(signal, fft, win), a few frames per step.
+ * The vendored function is one ~0.15 s block on a 4-minute song and returns
+ * only the final angle, so its frames cannot be summed in separate calls;
+ * this is its loop, unchanged, with yields between frames. The sums run in
+ * the same order with the same operations, so the angle is bit-identical
+ * (test/analysis/tuning.test.js checks it against the vendored function).
+ * @returns {Generator<void, number>} semitones, as estimateTuning
+ */
+export function* estimateTuningSteps(signal, fft, win, { framesPerStep = 32 } = {}) {
+  const re = new Float64Array(WINDOW), im = new Float64Array(WINDOW);
+  const binHz = RATE / WINDOW;
+  const k0 = Math.ceil(100 / binHz), k1 = Math.floor(2000 / binHz);
+  const mag = new Float64Array(k1 + 2);
+  let sx = 0, sy = 0;
+  const frames = Math.floor((signal.length - WINDOW) / HOP) + 1;
+  for (let f = 0, done = 0; f < frames; f += 4) {
+    const off = f * HOP;
+    for (let i = 0; i < WINDOW; i++) { re[i] = signal[off + i] * win[i]; im[i] = 0; }
+    fft(re, im);
+    for (let k = k0 - 1; k <= k1 + 1; k++) mag[k] = re[k] * re[k] + im[k] * im[k];
+    for (let k = k0; k <= k1; k++) {
+      const b = mag[k];
+      if (b <= mag[k - 1] || b < mag[k + 1] || b <= 0) continue;
+      const la = Math.log(mag[k - 1] + 1e-30), lb = Math.log(b), lc = Math.log(mag[k + 1] + 1e-30);
+      const denom = la - 2 * lb + lc;
+      const delta = denom < 0 ? (0.5 * (la - lc)) / denom : 0;
+      const pitch = 12 * Math.log2(((k + delta) * binHz) / 440);
+      const dev = pitch - Math.round(pitch);
+      sx += b * Math.cos(2 * Math.PI * dev);
+      sy += b * Math.sin(2 * Math.PI * dev);
+    }
+    if (++done % framesPerStep === 0) yield;
+  }
+  return Math.atan2(sy, sx) / (2 * Math.PI);
 }
 
 function gcd(a, b) { while (b) { [a, b] = [b, a % b]; } return a; }
@@ -91,11 +138,14 @@ export function* prepareSignalSteps(channels, sampleRate, { outChunk = 1 << 18 }
 
 /**
  * measureTuningCents for a browser main thread: the same number, with the
- * preparation done in pieces through `maybeYield()`. The vendored estimate
- * itself (~0.14 s on a 4-minute song) runs as one block: it returns only an
- * angle, so it cannot be split and recombined exactly.
+ * preparation and the estimate done in pieces through `maybeYield()`.
  */
-export async function measureTuningCentsAsync(channels, sampleRate, { maybeYield = null, signal = null } = {}) {
+export async function measureTuningCentsAsync(channels, sampleRate, opts = {}) {
+  return (await measureTuningAsync(channels, sampleRate, opts)).cents;
+}
+
+/** measureTuning for a browser main thread (see measureTuningCentsAsync). */
+export async function measureTuningAsync(channels, sampleRate, { maybeYield = null, signal = null } = {}) {
   const it = prepareSignalSteps(channels, sampleRate);
   let step = it.next();
   while (!step.done) {
@@ -103,6 +153,17 @@ export async function measureTuningCentsAsync(channels, sampleRate, { maybeYield
     if (maybeYield) await maybeYield();
     step = it.next();
   }
-  if (maybeYield) await maybeYield();
-  return centsOf(step.value);
+  const prepared = step.value ?? null;
+  let cents = 0;
+  if (prepared && prepared.length >= WINDOW) {
+    const est = estimateTuningSteps(prepared, createFft(WINDOW), hann(WINDOW));
+    let e = est.next();
+    while (!e.done) {
+      if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
+      if (maybeYield) await maybeYield();
+      e = est.next();
+    }
+    cents = toCents(e.value);
+  }
+  return { cents, signal: prepared, rate: RATE };
 }

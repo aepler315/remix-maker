@@ -32,6 +32,47 @@ const r1 = (x) => Math.round(x * 10) / 10;
  * @property {boolean} [f0_manual]
  */
 
+/** Letters of a label or word as compared for word matching: case and punctuation (dots included) ignored. */
+const spelling = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
+
+/**
+ * Word-slice labels as {label, word}. Plain string labels carry no word
+ * index, so it is recovered from the transcript: first by spelling (labels
+ * that join up, in order, into the transcript's words belong to those
+ * words, whatever the split), then, when the spelling differs but the count
+ * matches the transcript's syllables, by position. Labels past the first
+ * spelling mismatch get null when neither works.
+ * @param {Array<{label: string, word: number|null}|string>|null} labels
+ * @param {{words: string[], syllables: Array<{label: string, word: number}>}} parsed
+ */
+function resolveLabels(labels, parsed) {
+  if (!labels) return parsed.syllables;
+  const out = labels.map((l) => (typeof l === 'string' ? { label: l, word: null } : l));
+  const loose = [];
+  labels.forEach((l, i) => { if (typeof l === 'string') loose.push(i); });
+  if (!loose.length) return out;
+  const words = parsed.words.map(spelling);
+  const byWord = new Array(labels.length).fill(null);
+  let w = 0, acc = '', pending = [], matched = 0, spelled = true;
+  for (let i = 0; i < labels.length; i++) {
+    const piece = spelling(typeof labels[i] === 'string' ? labels[i] : labels[i]?.label ?? '');
+    if (w >= words.length || !piece || !words[w].startsWith(acc + piece)) { spelled = false; break; }
+    acc += piece;
+    pending.push(i);
+    if (acc === words[w]) {
+      for (const j of pending) byWord[j] = w;
+      matched += pending.length;
+      w++; acc = ''; pending = [];
+    }
+  }
+  spelled = spelled && matched === labels.length && w === words.length;
+  const byPos = labels.length === parsed.syllables.length;
+  for (const i of loose) {
+    out[i].word = spelled || !byPos ? byWord[i] : parsed.syllables[i].word;
+  }
+  return out;
+}
+
 /**
  * Builds clip json from confirmed slices.
  * @param {Object} p
@@ -53,7 +94,7 @@ export function buildClip({
   id, audio, sampleRate, duration, transcript = '', slices = [], labels = null, mono = null, warnings = null,
 }) {
   const parsed = syllabify(transcript);
-  const labelList = (labels ?? parsed.syllables).map((l) => (typeof l === 'string' ? { label: l, word: null } : l));
+  const labelList = resolveLabels(labels, parsed);
   const durationS = duration ?? (mono ? mono.length / sampleRate : 0);
   const warn = (msg) => { if (Array.isArray(warnings)) warnings.push(msg); };
   const order = slices.map((s, i) => i).filter((i) => {

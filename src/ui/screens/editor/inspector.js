@@ -1,0 +1,210 @@
+// The small inspector beside the tray (spec "Editing placements", "Fitting").
+//
+// With a placement selected it shows what the render plan made of it (target
+// note, stretch, how its body ends, warnings) and its per-placement
+// overrides: pitch mode, semitones and cents, length mode, fill, formant
+// preservation, plus a syllable swap menu and Delete. With a rest selected:
+// hard or soft, and Delete. With nothing selected it shows what Space would
+// do next. Built once; update() only rewrites values.
+
+import { h, fill } from '../../dom.js';
+import { formatPosition, stepLabel } from '../../../core/positions.js';
+import { midiName, nameToPc, keyPrefersFlats } from '../../../core/music.js';
+import { effectiveSettings } from '../../../core/project.js';
+import { pitchTarget } from '../../../core/pitchTarget.js';
+import { fmtTime } from '../../dom.js';
+import { melodySource, MELODY_LABEL, MELODY_TITLE } from './selection.js';
+
+const PITCH_LABEL = { chord: 'Chord', keysnap: 'Key-snap', melody: 'Melody', manual: 'Manual', natural: 'Natural' };
+const USED_LABEL = {
+  chord: 'chord', 'key-tonic': 'key tonic (no chord)', keysnap: 'key-snap', melody: 'melody',
+  'chord-fallback': 'chord (no melody note)', manual: 'manual', natural: 'natural',
+};
+const END_LABEL = { next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)' };
+const MAX_WARNINGS = 2;
+
+function signed(x, digits = 1) {
+  const v = Number(x.toFixed(digits));
+  return `${v > 0 ? '+' : v < 0 ? '−' : '±'}${Math.abs(v)}`;
+}
+
+export class Inspector {
+  /**
+   * @param {{ onOverride: (patch: object) => void, onSwap: (sid: string) => void,
+   *   onDelete: () => void, onHard: (hard: boolean) => void, onDeselect: () => void }} handlers
+   */
+  constructor(handlers) {
+    this.on = handlers;
+    const sel = (cls, options, onchange) => {
+      const s = h(`select.${cls}`, null, options.map(([v, label]) => h('option', { value: v }, label)));
+      s.addEventListener('change', () => { onchange(s.value); s.blur(); });
+      return s;
+    };
+    const num = (cls, { min, max, step }, onchange) => {
+      const i = h(`input.${cls}.num`, { type: 'number', min, max, step });
+      i.addEventListener('change', () => { onchange(i.value); });
+      i.addEventListener('keydown', (e) => { if (e.key === 'Enter') i.blur(); });
+      return i;
+    };
+    const opt = (v) => (v === '' ? null : v);
+    this.f = {
+      pitch: sel('in-pitch', [['', 'Default'], ...Object.entries(PITCH_LABEL)], (v) => this.on.onOverride({ pitch_mode: opt(v) })),
+      semis: num('in-semis', { min: -48, max: 48, step: 1 }, (v) => this.on.onOverride({ semitones: v === '' ? null : Number(v) })),
+      cents: num('in-cents', { min: -100, max: 100, step: 1 }, (v) => this.on.onOverride({ cents: v === '' ? null : Number(v) })),
+      length: sel('in-length', [['', 'Default'], ['stretch', 'Stretch'], ['overlap', 'Overlap']], (v) => this.on.onOverride({ length_mode: opt(v) })),
+      fill: num('in-fill', { min: 5, max: 400, step: 5 }, (v) => this.on.onOverride({ fill: v === '' ? null : Number(v) / 100 })),
+      formant: sel('in-formant', [['', 'Default'], ['on', 'Preserve'], ['off', 'Off (chipmunk)']], (v) => this.on.onOverride({ formant_preserve: v === '' ? null : v === 'on' })),
+      swap: sel('in-swap', [], (v) => { if (v) this.on.onSwap(v); }),
+      hard: h('input.in-hard', { type: 'checkbox' }),
+    };
+    this.f.hard.addEventListener('change', () => { this.on.onHard(this.f.hard.checked); this.f.hard.blur(); });
+
+    this.title = h('div.insp-title');
+    this.facts = h('dl.insp-facts');
+    this.warnings = h('ul.insp-warnings');
+    // Two columns of compact fields so a selection fits the dock at 768 px tall.
+    const field = (label, title, ...ctl) => h('label.insp-field', { title }, h('span', null, label), ...ctl);
+    this.placeForm = h('div.insp-form', null,
+      field('Pitch', 'Pitch mode for this placement', this.f.pitch),
+      field('Syllable', 'Swap the syllable', this.f.swap),
+      h('div.insp-pair', null, field('st', 'Semitones (Manual pitch mode)', this.f.semis), field('¢', 'Cents (Manual pitch mode)', this.f.cents)),
+      field('Length', 'Length mode for this placement', this.f.length),
+      field('Fill %', 'Stretch fill: the share of the slot the body fills', this.f.fill),
+      field('Formants', 'Formant preservation for this placement', this.f.formant));
+    this.restForm = h('div.insp-form', null, h('label.insp-check', null, this.f.hard, 'Hard rest (silences what still rings in the voice)'));
+    this.del = h('button.btn.small.danger.insp-delete', { type: 'button', title: 'Delete (Delete key)', onclick: () => this.on.onDelete() }, 'Delete');
+    this.desel = h('button.btn.small.ghost.insp-desel', { type: 'button', title: 'Deselect (Esc)', onclick: () => this.on.onDeselect() }, '×');
+    this.buttons = h('div.insp-buttons', null, this.del, this.desel);
+    this.el = h('section.ed-inspector', { 'aria-label': 'Placement' },
+      h('div.insp-head', null, this.title, this.buttons),
+      this.facts, this.warnings, this.placeForm, this.restForm);
+    this._swapKey = '';
+  }
+
+  /** Fill the swap menu with every syllable (grouped by clip); rebuilt when clips change. */
+  setSyllables(clips) {
+    const key = clips.map((c) => `${c.json.id}:${(c.json.syllables || []).map((s) => `${s.id}=${s.label}`).join(',')}`).join('|');
+    if (key === this._swapKey) return;
+    this._swapKey = key;
+    fill(this.f.swap, clips.map((c) => h('optgroup', { label: c.json.id },
+      (c.json.syllables || []).map((s, i) => h('option', { value: s.id }, `${i + 1}. ${s.label}`)))));
+  }
+
+  _used(mode) {
+    const t = USED_LABEL[mode] || mode;
+    return mode === 'melody' && this._msrc === 'detected' ? `${t}, detected (rough)` : t;
+  }
+
+  _facts(rows) {
+    fill(this.facts, rows.filter(Boolean).map(([k, v, cls]) => [h('dt', null, k), h(`dd${cls ? `.${cls}` : ''}`, null, v)]));
+  }
+
+  /**
+   * @param {object} state AppState
+   * @param {{ type: 'place'|'rest', voice: number, pos: number }|null} selection
+   * @param {object|null} event the selected event (from the project)
+   * @param {object|null} entry its plan entry (places)
+   */
+  update(state, selection, event, entry) {
+    // Spec "Pitch": the Melody option names its source; detected notes are the rough one.
+    const msrc = melodySource(state);
+    if (this._msrc !== msrc) {
+      this._msrc = msrc;
+      const o = this.f.pitch.querySelector('option[value="melody"]');
+      if (o) { o.textContent = MELODY_LABEL[msrc]; o.title = MELODY_TITLE[msrc]; }
+    }
+    const song = state.song;
+    const flats = song?.key?.tonic ? keyPrefersFlats(safePc(song.key.tonic), song.key.scale) : false;
+    const note = (m) => (Number.isFinite(m) ? midiName(m, { flats }) : '–');
+    const at = (pos) => {
+      const g = state.grid;
+      if (!g) return formatPosition(pos);
+      const bar = g.barAt(pos);
+      return `${formatPosition(pos)} · bar ${bar.number}.${Math.floor(pos - bar.startPos + 1e-9) + 1} · ${fmtTime(g.timeAt(pos))}`;
+    };
+    this.el.classList.toggle('has-selection', !!event);
+    this.el.dataset.kind = event ? event.type : 'next';
+    this.placeForm.hidden = !(event && event.type === 'place');
+    this.restForm.hidden = !(event && event.type === 'rest');
+    this.buttons.hidden = !event;
+
+    if (!event) {
+      const loop = state.loop;
+      const syl = loop?.pointerSyllable();
+      const clip = loop?.activeClip;
+      const ci = state.clips.findIndex((c) => c.json.id === clip);
+      const n = state.clipById(clip)?.json.syllables?.length || 0;
+      fill(this.title, h('strong', null, syl ? syl.label : '—'), h('span.insp-kicker', null, 'next (Space)'));
+      let target = null;
+      if (syl && song) {
+        try {
+          const set = effectiveSettings(state.project, null);
+          target = pitchTarget({ mode: set.pitch_mode, syllable: syl, pos: loop.cursor, song, melodyNotes: state.melodyNotes, manual: set, confidenceThreshold: state.project?.melody?.confidence_threshold });
+        } catch { target = null; }
+      }
+      this._facts([
+        ['Clip', clip ? `${clip} · syllable ${(loop.pointers[clip] ?? 0) + 1} of ${n}` : '—'],
+        ['Voice', loop ? String(loop.activeVoice) : '—'],
+        ['Cursor', loop ? at(loop.cursor) : '—', 'num'],
+        ['Step', loop ? stepLabel(loop.step, loop.triplet) : '—'],
+        syl && ['Spoken', Number.isFinite(syl.f0_hz) ? `${note(target?.sourceMidi)}${syl.f0_confident === false ? ' (low confidence)' : ''}` : 'unvoiced'],
+        target && !target.skipped && ['Lands on', `${note(target.targetMidi)} (${signed(target.shift)} st, ${this._used(target.usedMode)})`, 'num'],
+        ci < 0 && ['', 'No active clip'],
+      ]);
+      fill(this.warnings);
+      return;
+    }
+
+    if (event.type === 'rest') {
+      fill(this.title, h('strong', null, event.hard ? 'Hard rest' : 'Rest'), h('span.insp-kicker', null, `voice ${event.voice}`));
+      this._facts([['Position', at(event.pos), 'num']]);
+      this.f.hard.checked = !!event.hard;
+      fill(this.warnings);
+      return;
+    }
+
+    const syl = state.syllableById(event.syllable);
+    fill(this.title, h('strong', null, syl?.label ?? event.syllable), h('span.insp-kicker', null, `voice ${event.voice} · ${event.syllable}`));
+    const o = event.override || {};
+    const set = effectiveSettings(state.project, event);
+    const p = entry?.pitch;
+    const pitchText = !entry ? '—' : entry.missing ? 'syllable missing'
+      : p?.skipped ? `no shift (${p.reason || 'skipped'})`
+        : `${note(p?.sourceMidi)} → ${note(p?.targetMidi)} (${signed(p?.shift ?? 0)} st, ${this._used(p?.usedMode)})`;
+    const ends = entry && !entry.missing
+      ? `${entry.endReason === 'natural' && entry.lengthMode === 'overlap' ? 'natural length' : END_LABEL[entry.endReason] || entry.endReason}${entry.truncateAt != null ? ' (cut)' : ''}`
+      : '';
+    const lengthText = !entry || entry.missing ? '—'
+      : `${entry.lengthMode} ${entry.stretch >= 10 ? entry.stretch.toFixed(0) : entry.stretch.toFixed(2)}× · ${Math.round((entry.bodyOut || 0) * 1000)} ms · ${ends}`;
+    this._facts([
+      ['Position', at(event.pos), 'num'],
+      ['Pitch', pitchText, 'num'],
+      ['Length', lengthText, 'num'],
+    ]);
+    this.facts.lastChild.title = lengthText;
+    // At most two lines; the full list is in the tooltip (and on the block's dot).
+    const ws = entry?.warnings || [];
+    fill(this.warnings, ws.slice(0, MAX_WARNINGS).map((w, i) => h('li', null, i === MAX_WARNINGS - 1 && ws.length > MAX_WARNINGS ? `${w} (+${ws.length - MAX_WARNINGS} more)` : w)));
+    this.warnings.title = ws.join('\n');
+    if (document.activeElement !== this.f.pitch) this.f.pitch.value = o.pitch_mode ?? '';
+    this.f.pitch.options[0].textContent = `Default (${PITCH_LABEL[state.project.defaults.pitch_mode] || state.project.defaults.pitch_mode})`;
+    if (document.activeElement !== this.f.semis) this.f.semis.value = o.semitones ?? '';
+    if (document.activeElement !== this.f.cents) this.f.cents.value = o.cents ?? '';
+    this.f.semis.placeholder = '0';
+    this.f.cents.placeholder = '0';
+    const manual = set.pitch_mode === 'manual';
+    this.f.semis.title = manual ? 'Semitones added to the spoken pitch' : 'Used when the pitch mode is Manual';
+    this.f.cents.title = this.f.semis.title;
+    this.el.classList.toggle('manual', manual);
+    if (document.activeElement !== this.f.length) this.f.length.value = o.length_mode ?? '';
+    this.f.length.options[0].textContent = `Default (${state.project.defaults.length_mode === 'overlap' ? 'Overlap' : 'Stretch'})`;
+    if (document.activeElement !== this.f.fill) this.f.fill.value = o.fill != null ? String(Math.round(o.fill * 100)) : '';
+    this.f.fill.placeholder = String(Math.round((state.project.defaults.fill ?? 1) * 100));
+    if (document.activeElement !== this.f.formant) this.f.formant.value = o.formant_preserve == null ? '' : o.formant_preserve ? 'on' : 'off';
+    if (document.activeElement !== this.f.swap) this.f.swap.value = event.syllable;
+  }
+}
+
+function safePc(name) {
+  try { return nameToPc(name); } catch { return 0; }
+}

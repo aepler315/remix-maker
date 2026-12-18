@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   FIXTURES, WASM_PATH, CLIP1_SYLLABLES, readWav, sliceSyllables, anchorProbe, probeAnchorErrMs,
-  probeShiftErrCents, onsetCrossing, MIN_ONSET_DEPTH_DB,
+  probeShiftErrCents, onsetCrossing, MIN_ONSET_DEPTH_DB, loadTrialSyllables, appJobs,
 } from '../../tools/engine-trial.mjs';
 import { loadRubberBand, renderFit } from '../../src/engine/rubberband.js';
 
@@ -61,6 +61,64 @@ test('clip1 syllables at +-7 st and 0.5x / 3x: exact length, anchor pinned, shif
         }
       }
     }
+    assert.deepEqual(lines.filter((l) => l.startsWith('RubberBand')), [], 'no engine warnings');
+  } finally {
+    console.log = realLog;
+    rb.dispose();
+  }
+});
+
+const C1 = path.join(FIXTURES, 'clip_c1.json');
+const SONG = path.join(FIXTURES, 'hyrule_castle.song.json');
+const skipC1 = skip || (fs.existsSync(C1) ? false : 'fixtures/clip_c1.json is missing');
+const skipApp = skipC1 || (fs.existsSync(SONG) ? false : 'fixtures/hyrule_castle.song.json is missing');
+
+test('the trial is driven by the app\'s hand-checked cuts (clip_c1.json) when present', { skip: skipC1 }, () => {
+  const t = loadTrialSyllables();
+  assert.equal(t.source, 'fixtures/clip_c1.json');
+  assert.deepEqual(t.syllables.map((s) => s.label), CLIP1_SYLLABLES.map((s) => s.label));
+  const c1 = JSON.parse(fs.readFileSync(C1, 'utf8'));
+  t.syllables.forEach((s, i) => {
+    assert.equal(s.anchor, c1.syllables[i].anchor);
+    assert.ok(s.start < s.anchor && s.anchor < s.end, s.label);
+    assert.equal(s.prior, CLIP1_SYLLABLES[i].anchor);
+  });
+  // The 37 ms "of" body the review found missing from the trial is in the table.
+  const of = t.syllables.find((s) => s.label === 'of');
+  assert.ok(of.end - of.anchor < 0.04);
+  // Without the file, the trial's own table.
+  assert.equal(loadTrialSyllables(path.join(FIXTURES, 'no-such-dir')).syllables, CLIP1_SYLLABLES);
+});
+
+test('app jobs (clip_c1 one beat each on Hyrule, and "of" held for a bar): exact, uncapped, sounding to the end', { skip: skipApp }, async () => {
+  const { sampleRate: sr, channels } = readWav(fs.readFileSync(CLIP));
+  const rb = await loadRubberBand(fs.readFileSync(WASM_PATH));
+  const lines = [];
+  const realLog = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  try {
+    const app = await appJobs(rb, channels[0], sr);
+    assert.deepEqual(app.map((a) => a.scenario), ['one-beat', 'of-held']);
+    assert.equal(app[0].jobs.length, 8);
+    for (const sc of app) {
+      for (const j of sc.jobs) {
+        const tag = `${sc.scenario} ${j.label} x${j.stretch}`;
+        assert.ok(j.lengthExact, `${tag}: length`);
+        assert.equal(j.capped, false, `${tag}: not capped`);
+        // Audible about as far as the uniformly stretched input. The slack (5 % of
+        // the body) covers fricative tails whose level the shift itself moves
+        // across the -20 dB line (bitch at 1x: 600 vs 630 ms); the old zero
+        // tail lost 24 % on "of" (550 of 723 ms).
+        const slack = Math.max(10, 0.05 * j.bodyOutMs);
+        assert.ok(j.audibleEndMs >= j.idealAudibleEndMs - slack, `${tag}: audible to ${j.audibleEndMs} ms, ideal ${j.idealAudibleEndMs}`);
+      }
+    }
+    const of1 = app[0].jobs.find((j) => j.label === 'of');
+    const of4 = app[1].jobs.find((j) => j.label === 'of');
+    assert.ok(of1.stretch > 15 && of4.stretch > 64, `of at ${of1.stretch}x and ${of4.stretch}x`);
+    // The same jobs with the old zero tail guard go quiet early (the check above would fail them).
+    assert.ok(of1.zeroTailAudibleEndMs < of1.idealAudibleEndMs - 0.05 * of1.bodyOutMs, `zero tail one beat: ${of1.zeroTailAudibleEndMs}`);
+    assert.ok(of4.zeroTailAudibleEndMs < of4.audibleEndMs - 100, `zero tail held: ${of4.zeroTailAudibleEndMs}`);
     assert.deepEqual(lines.filter((l) => l.startsWith('RubberBand')), [], 'no engine warnings');
   } finally {
     console.log = realLog;

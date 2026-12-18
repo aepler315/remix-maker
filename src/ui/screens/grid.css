@@ -1,0 +1,82 @@
+/* Grid verification screen (src/ui/screens/grid.js). Tokens come from styles.css. */
+
+.grid-screen {
+  height: 100%;
+  min-height: 560px;
+  display: grid;
+  grid-template-rows: auto auto minmax(220px, 1fr) auto auto;
+  gap: 8px;
+  padding: 10px 14px 8px;
+}
+
+/* ---- header: title, facts, confidence, verified toggle ---- */
+.grid-head { display: flex; align-items: center; gap: 18px; min-width: 0; }
+.grid-title { min-width: 0; flex: 0 1 auto; }
+.grid-title h1 { font-size: 18px; white-space: nowrap; }
+.grid-song { max-width: 26ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grid-facts { display: flex; gap: 16px; flex: none; }
+.grid-facts .kv > .v { font-size: 17px; }
+.grid-conf { display: grid; gap: 4px; min-width: 0; color: var(--text); }
+.grid-conf .conf-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grid-conf .row.wrap { flex-wrap: wrap; gap: 4px; white-space: normal; }
+.grid-conf .chip { font-size: 11px; padding: 1px 7px; }
+.grid-conf button.chip { border: 0; cursor: pointer; font: inherit; font-size: 11px; }
+.grid-conf button.chip:hover { filter: brightness(1.25); }
+
+.verify-toggle {
+  flex: none; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
+  padding: 7px 14px; border-radius: 999px; border: 1px solid var(--line-2); background: var(--panel-2);
+  color: var(--muted); font-weight: 600; white-space: nowrap;
+}
+.verify-toggle:hover { border-color: var(--muted); color: var(--text); }
+.verify-toggle input { accent-color: var(--good); width: 16px; height: 16px; margin: 0; }
+.verify-toggle.on { color: var(--good); border-color: rgba(90, 209, 154, .55); background: rgba(90, 209, 154, .10); }
+
+/* ---- transport bar ---- */
+.grid-bar { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.grid-bar .play-btn { min-width: 150px; }
+.grid-screen.is-playing:not(.is-tapping) .play-btn { background: var(--panel-2); border-color: var(--accent); color: var(--accent); }
+.grid-bar .check { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 13px; cursor: pointer; user-select: none; white-space: nowrap; }
+.grid-bar .check input { margin: 0; accent-color: var(--accent); }
+.grid-readout { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 34ch; }
+.grid-readout.flash { color: var(--accent); }
+.grid-bar .bar-sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 2px; }
+
+/* ---- timeline ---- */
+.grid-view { position: relative; min-height: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+
+/* ---- tools ---- */
+.grid-tools { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .8fr) minmax(0, 1.2fr) minmax(0, 1.35fr); gap: 8px; }
+.grid-tool { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.grid-tool h3 { font-size: 11px; }
+.grid-tool .row.wrap { flex-wrap: wrap; gap: 6px; }
+.grid-tool .small.muted { line-height: 1.35; }
+.grid-tool .nudge { min-width: 38px; font-variant-numeric: tabular-nums; }
+.ms-input { width: 64px; text-align: right; padding: 3px 6px; font-size: 13px; }
+.meter-input { width: 52px; padding: 3px 6px; font-size: 13px; }
+.scope-select { padding: 3px 6px; font-size: 12px; }
+.beat-info { min-height: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.beat-info .small-chip { font-size: 11px; padding: 0 6px; }
+.beat-info .pin-chip { background: rgba(90, 169, 255, .18); color: var(--accent); }
+.region-info { min-height: 18px; }
+.tap-btn.active { border-color: var(--cursor); color: var(--cursor); }
+.tap-pad { min-width: 64px; font-weight: 650; }
+.grid-screen.is-tapping .tap-pad:not(:disabled) { border-color: var(--cursor); color: var(--cursor); background: rgba(255, 224, 102, .08); }
+.tap-pad:active:not(:disabled) { background: rgba(255, 224, 102, .25); }
+.tap-info { display: grid; gap: 2px; min-height: 18px; }
+.tap-warn { color: var(--warn); display: grid; gap: 2px; }
+.tap-warn:empty { display: none; }
+
+.grid-help { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
+
+/* 1366 × 768 and other narrow windows: tighter header, tools stay in one row. */
+@media (max-width: 1500px) {
+  .grid-screen { padding: 8px 10px 6px; gap: 6px; }
+  .grid-head { gap: 12px; }
+  .grid-facts { gap: 12px; }
+  .grid-facts .kv > .v { font-size: 15px; }
+  .grid-song { max-width: 18ch; }
+  .grid-tool { padding: 7px 8px; gap: 5px; }
+  .grid-tools { gap: 6px; }
+  .grid-bar { gap: 8px; }
+}

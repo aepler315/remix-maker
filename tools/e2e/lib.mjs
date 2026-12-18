@@ -39,8 +39,9 @@ export async function openFixtureProject({ screen = 'editor', events = null, por
     const { state, app } = window.__app;
     const { createProject } = await import('/src/core/project.js');
     const get = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${url}: ${r.status}`); return r; };
-    const ac = new OfflineAudioContext(1, 1, 44100);
-    const decode = async (url) => ac.decodeAudioData(await (await get(url)).arrayBuffer());
+    // The app's own decoder, so fixtures get the same samples a user's files do.
+    const { decodeFile } = await import('/src/audio/decode.js');
+    const decode = async (url) => decodeFile(await (await get(url)).arrayBuffer(), { name: url });
     const [song, clip, songBuffer, clipBuffer] = await Promise.all([
       get('/fixtures/hyrule_castle.song.json').then((r) => r.json()),
       get('/fixtures/clip_c1.json').then((r) => r.json()),

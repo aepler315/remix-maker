@@ -228,3 +228,37 @@ test('splitPhrases and the pause hug still work with a noise floor 26 dB under t
   assert.deepEqual(splitPhrases(r.slices, x, SR), [0, 0, 0, 0, 0, 1, 1, 1]);
   assert.ok(ONSETS[5] - r.slices[5].start <= 0.04, `slice 6 lead-in ${((ONSETS[5] - r.slices[5].start) * 1000).toFixed(0)} ms`);
 });
+
+// ------------------------------------------------- regressions (review round 2)
+
+test('splitPhrases: a slice wholly inside a pause does not count the pause twice', () => {
+  // Vowels 0.2-0.5 and 1.2-1.5 s: one 700 ms pause. A silent region slice
+  // (or a breath under the silence threshold) inside it used to be its own
+  // phrase, because the quiet run was measured from both of its boundaries.
+  const x = new Float32Array(Math.round(2 * SR));
+  addVowel(x, SR, { t0: 0.2, t1: 0.5, f0: 220 });
+  addVowel(x, SR, { t0: 1.2, t1: 1.5, f0: 220 });
+  const A = { start: 0.15, end: 0.55 }, B = { start: 1.15, end: 1.55 };
+  assert.deepEqual(splitPhrases([A, { start: 0.55, end: 1.55 }], x, SR), [0, 1]);
+  for (const S of [{ start: 0.55, end: 1.15 }, { start: 0.7, end: 0.9 }, { start: 0.6, end: 1.2 }]) {
+    assert.deepEqual(splitPhrases([A, S, B], x, SR), [0, 1, 1], `region ${S.start}-${S.end}`);
+    assert.deepEqual(splitPhrases([B, S, A], x, SR), [1, 1, 0], 'input order');
+  }
+  // Two regions in the same pause: still one split.
+  assert.deepEqual(splitPhrases([A, { start: 0.55, end: 0.8 }, { start: 0.8, end: 1.15 }, B], x, SR), [0, 1, 1, 1]);
+  // A breath 35 dB under the vowels sits below the threshold: same pause.
+  const y = x.slice();
+  addNoise(y, SR, { t0: 0.75, t1: 0.95, amp: 0.19 * 10 ** (-40 / 20) * Math.sqrt(3), seed: 3 });
+  assert.deepEqual(splitPhrases([{ start: 0.15, end: 0.7 }, { start: 0.7, end: 1.0 }, { start: 1.0, end: 1.55 }], y, SR), [0, 1, 1]);
+  // Silent regions before the first word or after the last join the phrase
+  // next to them instead of making a phrase of silence.
+  assert.deepEqual(splitPhrases([{ start: 0, end: 0.15 }, A], x, SR), [0, 0]);
+  assert.deepEqual(splitPhrases([{ start: 0.55, end: 1.15 }, B], x, SR), [0, 0]);
+  assert.deepEqual(splitPhrases([A, { start: 0.55, end: 1.15 }], x, SR), [0, 0]);
+  assert.deepEqual(splitPhrases([B, { start: 1.55, end: 2 }], x, SR), [0, 0]);
+  assert.deepEqual(splitPhrases([A, { start: 0.55, end: 1.15 }, B, { start: 1.55, end: 2 }], x, SR), [0, 1, 1, 1]);
+  // Two separate pauses over 250 ms around an audible breath are two splits.
+  const z = x.slice();
+  addNoise(z, SR, { t0: 0.8, t1: 0.9, amp: 0.1, seed: 3 });
+  assert.deepEqual(splitPhrases([{ start: 0.15, end: 0.8 }, { start: 0.8, end: 0.9 }, { start: 0.9, end: 1.55 }], z, SR), [0, 1, 2]);
+});

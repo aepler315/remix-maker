@@ -1,0 +1,122 @@
+/* Mix screen: transport bar, timeline, then Melody | Bed + Levels | Export. */
+
+.mix-screen { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 14px; min-height: 100%; }
+
+/* ---- Transport ---- */
+.mix-transport { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+.mix-group { display: flex; align-items: center; gap: 6px; }
+.mix-group + .mix-group { padding-left: 10px; border-left: 1px solid var(--line); }
+.mix-transport .btn { padding: 5px 11px; }
+#mix-play-cursor { min-width: 118px; }
+#mix-play-section { min-width: 92px; }
+.mix-transport select { max-width: 230px; padding: 5px 8px; }
+.mix-screen .btn.toggle.active, .mix-screen #mix-loop.active { background: rgba(90, 169, 255, .14); }
+.mix-clock { display: flex; align-items: baseline; gap: 8px; }
+.mix-clock-time { font-size: 18px; font-weight: 650; min-width: 7ch; text-align: right; font-variant-numeric: tabular-nums; }
+.mix-clock-beat { min-width: 14ch; font-size: 12px; }
+.mix-cursor-read { min-width: 12ch; }
+.mix-screen.playing .mix-clock-time { color: var(--accent); }
+
+/* ---- Timeline ---- */
+.mix-timeline-wrap { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg); flex: none; }
+/* What the panels leave: about 170 px at 768 tall, 320 px at 1080. */
+.mix-timeline { height: clamp(150px, calc(100vh - 600px), 320px); }
+.mix-wave-label { position: absolute; right: 8px; top: 27px; padding: 2px 8px; background: rgba(15, 17, 22, .78); border-radius: 6px; color: var(--muted); pointer-events: none; max-width: 60%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mix-wave-label b { color: var(--text); font-weight: 600; }
+
+/* ---- Panels ---- */
+.mix-panels { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, .95fr); gap: 10px; align-items: start; }
+.mix-col { display: grid; gap: 10px; min-width: 0; }
+.mix-screen .panel { padding: 12px 14px; display: grid; gap: 10px; min-width: 0; }
+.mix-screen h2 { font-size: 15px; }
+.mix-panel-head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.mix-panel-head .chip { margin-left: auto; }
+.mix-label { color: var(--muted); font-size: 12px; }
+
+/* Segmented buttons (a radio group drawn as joined buttons). */
+.mix-seg { display: inline-flex; }
+.mix-seg .btn { border-radius: 0; }
+.mix-seg .btn:first-child { border-radius: var(--radius) 0 0 var(--radius); }
+.mix-seg .btn:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+.mix-seg .btn + .btn { margin-left: -1px; }
+.mix-seg .btn.active { position: relative; z-index: 1; background: rgba(90, 169, 255, .14); }
+
+.mix-drop { padding: 4px 12px; border-width: 1px; border-radius: var(--radius); font-size: 13px; color: var(--text); white-space: nowrap; flex: none; }
+
+/* ---- Melody ---- */
+.mix-form { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 8px 10px; align-items: center; }
+.mix-file-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mix-file-info { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+#mix-track { width: 100%; min-width: 0; }
+.mix-offset-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.mix-form input[type=text], .mix-form select { padding: 3px 8px; }
+.mix-offset-input { width: 92px; text-align: center; }
+.mix-nudge { min-width: 38px; }
+.mix-offset-read { margin-left: 6px; white-space: nowrap; }
+.mix-screen input.invalid { border-color: var(--bad); }
+.mix-scale-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mix-ratio-input { width: 86px; text-align: center; }
+.mix-tempo-hint { white-space: nowrap; }
+.mix-thr-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mix-thr-row input[type=range] { width: 150px; flex: none; }
+.mix-thr-read { min-width: 4ch; }
+.mix-thr-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mix-midi-off { margin: 0; }
+
+.mix-fit { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.mix-fit-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mix-fit-head .chip { font-size: 11.5px; }
+.mix-fit-count { white-space: nowrap; }
+.mix-sec-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.mix-sec-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel-2); font-size: 12px; cursor: pointer; }
+.mix-sec-chip:hover { border-color: var(--muted); }
+.mix-sec-chip.ok { border-color: rgba(90, 209, 154, .4); }
+.mix-sec-chip.ok .mix-sec-mark { color: var(--good); }
+.mix-sec-chip.warn { border-color: rgba(255, 179, 71, .6); background: rgba(255, 179, 71, .1); }
+.mix-sec-chip.warn .mix-sec-mark { color: var(--warn); }
+.mix-sec-chip.empty { color: var(--faint); border-style: dashed; }
+.mix-sec-label { font-weight: 600; }
+.mix-sec-cov { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.mix-usage:empty { display: none; }
+
+/* ---- Bed ---- */
+.mix-bed-options { display: flex; flex-direction: column; gap: 6px; }
+.mix-bed-options .radio { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mix-bed-row { display: flex; align-items: center; gap: 8px; }
+.mix-bed-note { margin: 0; }
+.mix-bed-stems { overflow-wrap: anywhere; }
+
+/* ---- Levels ---- */
+.mix-level { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+.mix-level input[type=range] { width: 100%; min-width: 0; }
+.mix-level input[type=range].beyond { opacity: .55; }
+.mix-level-val { display: inline-flex; align-items: center; gap: 4px; }
+.mix-level .mix-level-num { width: 62px; text-align: right; padding: 3px 6px; }
+.mix-levels p { margin: 0; }
+
+/* ---- Export ---- */
+.mix-export-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.mix-export-note { margin: 0; }
+.mix-progress { display: grid; gap: 6px; }
+.mix-export-done { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.mix-export-done .small { display: grid; gap: 2px; }
+.mix-export-warn summary { cursor: pointer; }
+.mix-export-warn ul { margin: 4px 0 0; padding-left: 18px; max-height: 120px; overflow: auto; }
+.mix-export-result a.btn { text-decoration: none; }
+
+@media (max-width: 1500px) {
+  .mix-transport { gap: 8px; }
+  .mix-group + .mix-group { padding-left: 8px; }
+  .mix-transport select { max-width: 160px; }
+  .mix-transport .btn { padding: 5px 9px; }
+  #mix-play-cursor { min-width: 108px; }
+  .mix-cursor-read { display: none; }
+  .mix-clock-beat { min-width: 12ch; }
+  .mix-panels { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr) minmax(0, .9fr); }
+  .mix-thr-row input[type=range] { width: 110px; }
+  .mix-sec-cov { display: none; }
+  .mix-sec-chip { padding: 2px 6px; }
+}
+
+/* The toast host ignores the pointer; the "restore previous alignment" action in a toast must not. */
+#toasts .mix-restore-align { pointer-events: auto; }

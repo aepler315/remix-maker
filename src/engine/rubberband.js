@@ -20,15 +20,27 @@
 //   segments of 2,048 samples or fewer the render stops at about n + 3,600
 //   samples (+7 st) or n + 5,500 (-7 st) whatever the requested length (a
 //   46 ms body at 3x came out 12,390 of 12,916 samples); 3,000+ was fine.
-//   When the segment after the anchor is shorter than TAIL_GUARD (4096, a
-//   margin), zeros are appended so it is TAIL_GUARD long; the whole
-//   segment, zeros included, keeps one ratio, so the real body still ends
-//   exactly at leadIn + bodyOut and the extra output is cut.
-//   (Padding with a second key frame at the end does not work: R3 then fails
-//   to reach large ratios inside the segment.)
-// - A segment is stretched at most MAX_SEGMENT_RATIO times; longer requests
-//   (only possible from a near-empty body) are rendered to that length and
-//   filled with silence after a short fade, so the length stays exact.
+//   And R3 fades out wherever its analysis windows run into the end of the
+//   input: a body that simply ends there goes quiet well before the end of
+//   its stretched length (a 37 ms body at 19x was audible for 550 of 725 ms,
+//   a 100 ms body at 8x ended at 80-85%). So the body is always followed by
+//   a tail extension of continuing signal (fillTail: a pitch period of its
+//   end looped, or a mirror where it is unvoiced), at least TAIL_EXTEND long and
+//   long enough that the stretched segment reaches TAIL_GUARD. The whole
+//   segment, extension included, keeps one ratio, so the real body still
+//   ends exactly at leadIn + bodyOut and the extra output is cut there.
+//   (Zeros in place of the extension fix the length but not the fade; a
+//   second key frame at the end makes R3 fail to reach large ratios inside
+//   the segment.)
+// - Cost follows the engine's output, extension included (about 75 ms of
+//   render per second of output), so it is capped on that, not on the
+//   stretch ratio, and a held syllable fills its slot: the engine renders up
+//   to MAX_TAIL_OVERHEAD x the requested output (at least ENGINE_FLOOR_SECONDS,
+//   at most MAX_ENGINE_SECONDS), and at most MAX_SEGMENT_RATIO (R3's own
+//   limit) times its input. Only a body under ~1,024 samples, a slot of tens
+//   of seconds or a stretch of hundreds of times reaches the cap; such a
+//   render stops there and is filled with silence after a short fade, so the
+//   length stays exact.
 // - rubberband_reset() clears the key-frame map, so every render sets ratio,
 //   scale, expected duration, max process size and map again. A reset R3
 //   stretcher renders bit-identically to a fresh one; a reset R2 stretcher
@@ -51,8 +63,31 @@ const RETRIEVE_CHUNK = 16384;
 const SHORTFALL_TOLERANCE = 32;
 /** Shortest stretched segment (samples at 48 kHz or below) R3 renders to full length; see the header. */
 const TAIL_GUARD = 4096;
-/** Largest stretch of the segment after the anchor (64x: a 50 ms vowel held for 3.2 s). */
-export const MAX_SEGMENT_RATIO = 64;
+/** Shortest tail extension (samples at 48 kHz or below). 1,024 recovers as much as 2,048 or 4,096 on 100-300 ms bodies at 3-19x (.smoke/engine/tail-extend.mjs). */
+export const TAIL_EXTEND = 1024;
+/** Shortest stretch of input the tail mirror reflects (ms); a shorter body borrows the end of its lead-in. */
+const MIRROR_MIN_MS = 20;
+/** Window (ms) at the end of the slice in which the tail loop looks for a pitch period. */
+const LOOP_WINDOW_MS = 30;
+/** Normalised autocorrelation a period needs before the tail loops it (else it is mirrored). */
+const LOOP_MIN_CORR = 0.5;
+/** Energy share of the loudest period a period needs to be looped (-3 dB; a period faded out linearly holds 1/3). */
+const LOOP_FULL = 0.5;
+/** Most engine output per render (seconds, extension included): ~4.5 s of render. */
+export const MAX_ENGINE_SECONDS = 60;
+/** Engine output always allowed (seconds): ~0.45 s of render, the old 64x cap on a 4,096-sample segment. */
+export const ENGINE_FLOOR_SECONDS = 6;
+/** Most engine output per sample of requested output, between the floor and MAX_ENGINE_SECONDS. */
+export const MAX_TAIL_OVERHEAD = 4;
+/**
+ * Largest stretch of the segment after the anchor, divided by the pitch scale
+ * when shifting up. R3's limits: its effective stretch (time ratio x pitch
+ * scale) cannot pass 512, where its input hop would drop below one sample
+ * ("Ratio yields ideal inhop < minimum, results may be suspect", seen at 450x
+ * +2.5 st), and it refuses a max process size (1024 x ratio here) over
+ * 524,288. So 500x unshifted, 250x at +12 st: a 37 ms body fills 18.5 s.
+ */
+export const MAX_SEGMENT_RATIO = 500;
 /** Fade (ms) before the silence that fills a capped stretch. */
 const CAP_FADE_MS = 5;
 
@@ -260,19 +295,27 @@ export function renderFit(rb, job) {
   // the even stretch is already the right map. (`pin: false` exists so the
   // trial can show what the map prevents.)
   const pin = cfg.pin !== false && leadIn > 0 && bodyIn > 0;
-  // The stretched segment: the body when pinned, else the whole clip. The
-  // engine renders at least MIN_ENGINE_BODY samples of it and at most
-  // MAX_SEGMENT_RATIO times its input; the result is trimmed or filled to
-  // exactly outLen below.
+  // The stretched segment: the body when pinned, else the whole clip. It and
+  // its tail extension render at one ratio; the engine is asked for at least
+  // MIN_ENGINE_BODY samples of it and at most the budget (header); the result
+  // is trimmed or filled to exactly outLen below.
+  const sr = job.sampleRate;
   const segStart = pin ? leadIn : 0;
   const segIn = n - segStart;
-  const segOut = Math.min(Math.max(outLen - segStart, MIN_ENGINE_BODY), segIn * MAX_SEGMENT_RATIO);
+  const srScale = Math.max(1, sr / 48000);
+  // tail: 'zero' (the old zero guard, no extension past it) exists only so the
+  // trial can show what the extension prevents.
+  const extend = cfg.tail !== 'zero';
+  let tail = 'zero';
+  const guard = Math.ceil(TAIL_GUARD * srScale);
+  const ext = extend ? Math.max(guard - segIn, Math.ceil((cfg.tailExtend ?? TAIL_EXTEND) * srScale)) : Math.max(0, guard - segIn);
+  const total = n + ext;
+  const want = Math.max(outLen - segStart, MIN_ENGINE_BODY);
+  const budget = Math.max(segIn + ext, Math.min(MAX_ENGINE_SECONDS * sr, Math.max(ENGINE_FLOOR_SECONDS * sr, MAX_TAIL_OVERHEAD * want)));
+  const segOut = Math.min(want, Math.floor((segIn * MAX_SEGMENT_RATIO) / Math.max(1, scale)), Math.floor((budget * segIn) / (segIn + ext)));
   const capped = outLen - segStart > segOut;
-  const guard = Math.ceil(TAIL_GUARD * Math.max(1, job.sampleRate / 48000));
-  const pad = segIn < guard ? guard - segIn : 0;
-  const total = n + pad;
   const segRatio = segOut / segIn;
-  const engineLen = segStart + Math.round((segIn + pad) * segRatio);
+  const engineLen = segStart + Math.round((segIn + ext) * segRatio);
   const ratio = engineLen / total;
   const localRatio = Math.max(1, ratio, segRatio);
   const block = Math.min(PROCESS_BLOCK, total);
@@ -283,7 +326,7 @@ export function renderFit(rb, job) {
   // the trial can demonstrate that.
   const reuse = cfg.reuse === 'always' || (cfg.reuse !== false && cfg.engine !== 'faster');
   const api = rb.api;
-  const slot = rb._acquire(job.sampleRate, options, reuse);
+  const slot = rb._acquire(sr, options, reuse);
   const state = slot.state;
   let ok = false;
   let inPtr = 0, inChan = 0, outPtr = 0, outChan = 0, fromPtr = 0, toPtr = 0;
@@ -299,8 +342,12 @@ export function renderFit(rb, job) {
     outPtr = api.malloc(RETRIEVE_CHUNK * 4);
     outChan = api.malloc(4);
     if (!inPtr || !inChan || !outPtr || !outChan) throw new Error('renderFit: wasm malloc failed');
-    api.memWrite(inPtr, samples);
-    if (pad) api.memWrite(inPtr + n * 4, new Float32Array(pad));
+    // Written straight into the heap (no staging copy); the view is valid
+    // until the next call into the engine, which may grow its memory.
+    const heapIn = api.memReadF32(inPtr, total);
+    heapIn.set(samples);
+    if (ext && extend) tail = fillTail(heapIn, n, Math.min(segStart, Math.max(0, n - Math.round((MIRROR_MIN_MS * sr) / 1000))), ext, sr);
+    else if (ext) heapIn.fill(0, n);
     api.memWritePtr(outChan, outPtr);
 
     for (let off = 0; off < total; off += block) {
@@ -352,7 +399,7 @@ export function renderFit(rb, job) {
     }
     if (capped) {
       // Silence after the capped stretch; fade the last rendered samples into it.
-      const fade = Math.min(written, Math.round((CAP_FADE_MS * job.sampleRate) / 1000));
+      const fade = Math.min(written, Math.round((CAP_FADE_MS * sr) / 1000));
       for (let k = 0; k < fade; k++) out[written - fade + k] *= Math.cos((Math.PI / 2) * ((k + 0.5) / fade));
     }
     ok = true;
@@ -363,10 +410,116 @@ export function renderFit(rb, job) {
   }
   rb.lastRender = {
     expected: engineLen, produced, fresh: slot.fresh, options, scale, pinned: pin,
-    block, maxProcess, engine: cfg.engine, window: cfg.window, pad, capped,
+    block, maxProcess, engine: cfg.engine, window: cfg.window, pad: ext, tail, capped, segOut,
   };
   return out;
 }
+
+/**
+ * Pitch period (samples, fractional) of the last LOOP_WINDOW_MS of
+ * x[0 .. n): the shortest lag between 2 and 15 ms (500-65 Hz, the speech
+ * pitch range) whose normalised autocorrelation is a local peak within 10 %
+ * of the best, or 0 when nothing reaches LOOP_MIN_CORR (unvoiced or too
+ * short). No allocation.
+ */
+function loopPeriod(x, n, sr) {
+  const win = Math.min(n, Math.round((LOOP_WINDOW_MS * sr) / 1000));
+  const minLag = Math.max(2, Math.floor(sr / 500));
+  const maxLag = Math.min(Math.ceil(sr / 65), (win >> 1) - 1);
+  if (maxLag <= minLag) return 0;
+  if (loopCorr.length < maxLag + 2) loopCorr = new Float64Array(maxLag + 2);
+  const r = loopCorr;
+  const a = n - win;
+  // Lags scale with the rate and so does the window: above 48 kHz the sums
+  // skip samples, so the cost stays that of 48 kHz (~1 ms) per render.
+  const step = Math.max(1, Math.floor(sr / 48000));
+  let best = 0;
+  for (let k = minLag - 1; k <= maxLag + 1; k++) {
+    let acc = 0, e0 = 0, e1 = 0;
+    for (let i = a + k; i < n; i += step) {
+      const u = x[i], v = x[i - k];
+      acc += u * v; e0 += u * u; e1 += v * v;
+    }
+    r[k] = e0 > 0 && e1 > 0 ? acc / Math.sqrt(e0 * e1) : 0;
+    if (k >= minLag && k <= maxLag && r[k] > best) best = r[k];
+  }
+  if (best < LOOP_MIN_CORR) return 0;
+  // The shortest qualifying peak: a multiple of the period would loop as
+  // well, but the shortest stays closest to the body's final waveform. The
+  // peak is refined to a fraction of a sample (parabola through it and its
+  // neighbours): looping a whole number of samples of a 220.5-sample period
+  // drifts by a sample every few periods.
+  for (let k = minLag; k <= maxLag; k++) {
+    if (r[k] >= 0.9 * best && r[k] >= r[k - 1] && r[k] >= r[k + 1]) {
+      const den = r[k - 1] - 2 * r[k] + r[k + 1];
+      return den < 0 ? k + (0.5 * (r[k - 1] - r[k + 1])) / den : k;
+    }
+  }
+  return 0;
+}
+/** Scratch for loopPeriod's correlations (grows to the largest lag seen). */
+let loopCorr = new Float64Array(1024);
+
+/**
+ * Fills x[n .. n + ext) with continuing signal for the engine's analysis
+ * windows to run into.
+ * - Voiced: the body continued as a forward loop of one pitch period at the
+ *   fractional period, so the phase keeps advancing as in the body (each
+ *   wrap jumps back a whole number of periods, rounded per wrap, so the
+ *   error never exceeds half a sample). A sample mirror instead reverses the
+ *   phase advance, and R3 then detunes the end of the body (100 ms body at
+ *   +7 st, 3-19x: the last 40 % off by 16-19 cents, worst 46; looped: about
+ *   as close as an unpadded render). The looped period is the one nearest
+ *   the end at no less than LOOP_FULL of the loudest in the window, so the
+ *   faded last periods of a body cut with an end ramp are not frozen, and
+ *   the first looped period rises from the body's final level, so the
+ *   extension starts without a step.
+ * - Unvoiced (no clear period) or too short: a back-and-forth mirror of
+ *   x[from .. n) (x[n-1], x[n-2], ..., x[from], x[from], x[from+1], ...),
+ *   which never jumps; noise has no phase to keep.
+ * @returns {'loop'|'mirror'|'zero'} what was written
+ */
+function fillTail(x, n, from, ext, sr) {
+  const Pf = loopPeriod(x, n, sr);
+  if (Pf) {
+    const P = Math.ceil(Pf);
+    const win = Math.min(n, Math.round((LOOP_WINDOW_MS * sr) / 1000));
+    const blocks = Math.min(loopEnergy.length, Math.max(1, Math.floor(win / P)));
+    let eMax = 0;
+    for (let b = 0; b < blocks; b++) {
+      let e = 0;
+      for (let i = n - (b + 1) * P; i < n - b * P; i++) e += x[i] * x[i];
+      loopEnergy[b] = e;
+      if (e > eMax) eMax = e;
+    }
+    let lo = 0;
+    while (loopEnergy[lo] < LOOP_FULL * eMax) lo++;
+    const q = Math.max(1, P >> 2);
+    let eEnd = 0;
+    for (let i = n - q; i < n; i++) eEnd += x[i] * x[i];
+    const g0 = Math.min(1, Math.sqrt((eEnd * P) / (q * loopEnergy[lo] + 1e-30)));
+    // Output sample n + k reads n + k - round(M * Pf), M whole periods back;
+    // M steps up whenever the read reaches the end of the looped period.
+    const limit = n - Math.round(lo * Pf);
+    let M = lo + 1, off = Math.round(M * Pf);
+    for (let k = 0; k < ext; k++) {
+      let src = n + k - off;
+      while (src >= limit) { M++; off = Math.round(M * Pf); src = n + k - off; }
+      const v = x[src < 0 ? 0 : src];
+      x[n + k] = k < P ? v * (g0 + ((1 - g0) * (k + 0.5)) / P) : v;
+    }
+    return 'loop';
+  }
+  const len = n - from;
+  if (len <= 0) { x.fill(0, n, n + ext); return 'zero'; }
+  for (let k = 0, j = 0, back = true; k < ext; k++) {
+    x[n + k] = back ? x[n - 1 - j] : x[from + j];
+    if (++j === len) { j = 0; back = !back; }
+  }
+  return 'mirror';
+}
+/** Per-period energies for fillTail (a 30 ms window holds at most 15 periods of >= 2 ms). */
+const loopEnergy = new Float64Array(16);
 
 /**
  * Applies boundary fades and an optional hard cut. Equal-power fades

@@ -1,0 +1,63 @@
+.new-page { max-width: 1240px; gap: 14px; }
+.new-head { display: flex; align-items: center; gap: 12px; }
+.new-head .back-btn { padding-left: 6px; color: var(--muted); }
+.new-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 14px; align-items: start; }
+.new-grid > .col { gap: 14px; }
+.step-panel { display: grid; gap: 10px; padding: 14px 16px; }
+.step-panel h3 { margin: 0; }
+.step-panel .optional { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--faint); margin-left: 4px; }
+.panel-note { margin: -4px 0 0; }
+.error-text { color: var(--bad); font-size: 12px; }
+
+.song-zone, .bed-zone, .clip-drop { position: relative; text-align: left; padding: 12px 14px; }
+.song-zone { min-height: 92px; display: grid; align-items: center; }
+.zone-empty { display: grid; gap: 4px; justify-items: center; text-align: center; padding: 10px 0; }
+.zone-empty.small-zone { padding: 2px 0; }
+.file-card { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+.file-card.compact { grid-template-columns: 32px minmax(0, 1fr); }
+.file-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-text { display: grid; gap: 1px; min-width: 0; }
+.file-icon { width: 40px; height: 40px; border-radius: 8px; background: var(--line); position: relative; }
+.file-card.compact .file-icon { width: 32px; height: 32px; }
+.file-icon::after { content: ''; position: absolute; inset: 30% 22%; background:
+  linear-gradient(var(--c, var(--accent)), var(--c, var(--accent))) 0 60% / 12% 40% no-repeat,
+  linear-gradient(var(--c, var(--accent)), var(--c, var(--accent))) 30% 50% / 12% 100% no-repeat,
+  linear-gradient(var(--c, var(--accent)), var(--c, var(--accent))) 60% 50% / 12% 70% no-repeat,
+  linear-gradient(var(--c, var(--accent)), var(--c, var(--accent))) 90% 60% / 12% 45% no-repeat; }
+.file-icon.bed { --c: var(--clip-3); }
+.file-icon.clip { --c: var(--clip-color, var(--clip-2)); }
+.replace { white-space: nowrap; }
+
+.stem-list { display: grid; gap: 4px; margin-bottom: 6px; }
+.stem-row { display: flex; align-items: center; gap: 10px; }
+.stem-row .file-icon { width: 26px; height: 26px; border-radius: 6px; }
+.stem-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remove { color: var(--muted); }
+.remove:hover { color: var(--bad); }
+
+.clip-list { display: grid; gap: 10px; }
+.clip-row { display: grid; gap: 8px; padding: 10px 12px 12px; border: 1px solid var(--line); border-left: 3px solid var(--clip-color, var(--clip-1)); border-radius: 8px; background: var(--panel-2); }
+.clip-row-head { display: flex; align-items: center; gap: 8px; }
+.clip-swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--clip-color, var(--clip-1)); }
+.clip-row .clip-drop { padding: 8px 12px; border-width: 1px; }
+.clip-row .transcript { font-size: 15px; }
+.syl-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 24px; }
+.syl-count { color: var(--muted); font-size: 12px; margin-right: 2px; }
+.syl-word { display: inline-flex; align-items: center; gap: 2px; }
+.syl { padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--clip-color, var(--clip-1)) 18%, transparent); color: var(--text); font-size: 13px; }
+.syl-dot { color: var(--faint); }
+
+.create-bar { display: flex; align-items: end; gap: 16px; padding: 12px 16px; }
+.name-field { flex: 1; max-width: 460px; }
+.create-side { display: flex; align-items: center; gap: 14px; margin-left: auto; }
+.create-hint { font-size: 13px; max-width: 560px; text-align: right; }
+.create-btn { padding: 10px 26px; font-size: 15px; font-weight: 650; }
+.create-progress { display: grid; gap: 10px; }
+.create-progress.failed .progress-label { color: var(--bad); }
+.big-progress { height: 10px; }
+.progress-label { font-weight: 600; }
+.new-screen.is-running .new-grid { opacity: .55; pointer-events: none; }
+
+@media (max-width: 1250px) {
+  .new-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}

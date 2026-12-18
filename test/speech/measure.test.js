@@ -72,6 +72,34 @@ test('findAnchor: a quiet click before the vowel does not steal the anchor', () 
   assert.ok(Math.abs(a - 0.3) < 0.006, `anchor ${a}`);
 });
 
+test('findAnchor: the plain steepest gated rise, even when a burst out-rises the vowel', () => {
+  // Spec step 4: "the steepest rise in the envelope". A loud burst 40 ms
+  // before a slow vowel attack is that rise; the slice editor's draggable
+  // anchor, not a heuristic here, moves it to the vowel (see findAnchor).
+  for (const sr of [44100, 16000, 48000]) {
+    const x = new Float32Array(sr);
+    addNoise(x, sr, { amp: 0.001 });
+    addNoise(x, sr, { t0: 0.26, t1: 0.268, amp: 0.3, seed: 3 });
+    addVowel(x, sr, { t0: 0.3, t1: 0.6, f0: 200, amp: 0.3, attackMs: 30 });
+    const a = findAnchor(x, sr, 0.2, 0.7);
+    assert.ok(Math.abs(a - 0.26) < 0.01, `${sr} Hz: anchor ${a}`);
+    assert.equal(measureSlice(x, sr, { start: 0.2, end: 0.7 }).anchor, a);
+  }
+});
+
+test('findAnchor: dragging a cut 100 ms or more from the anchor leaves it put', () => {
+  // The slice editor re-measures a slice on every drag of either of its
+  // cuts; the anchor must not depend on anything but the audio near its rise
+  // (a voicing check keyed to the slice's median pitch made it jump by up to
+  // 117 ms on clip1_raw, see fixtures.test.js).
+  const x = vowelClip(200, { t0: 0.3, t1: 0.6 });
+  addVowel(x, SR, { t0: 0.9, t1: 1.2, f0: 300, amp: 0.3 });
+  const a0 = findAnchor(x, SR, 0.2, 0.7);
+  assert.ok(Math.abs(a0 - 0.3) < 0.006, `anchor ${a0}`);
+  for (let e = 0.4; e <= 0.86; e += 0.001) assert.equal(findAnchor(x, SR, 0.2, e), a0, `end ${e}`);
+  for (let s = 0.1; s <= 0.2; s += 0.001) assert.equal(findAnchor(x, SR, s, 0.7), a0, `start ${s}`);
+});
+
 test('octaveGuard: folds by octaves toward the median, marks low confidence, skips manual and null', () => {
   const syl = [
     { f0_hz: 220, f0_confident: true },
@@ -181,4 +209,28 @@ test('measureSlice: frames that disagree by fifths and octaves are not confident
   assert.equal(m.f0_confident, false, `f0 ${m.f0_hz}, voiced ${m.voiced}`);
   // A steady vowel at the same level is confident.
   assert.equal(measureSlice(vowelClip(220), SR, { start: 0.2, end: 0.6 }).f0_confident, true);
+});
+
+test('measureSlice: low-frequency bleed under a fricative is not voicing', () => {
+  // A 117 Hz hum (three harmonics, all under 400 Hz) runs under a vowel and
+  // then under a noise fricative. The pitch signal (50-1000 Hz) is periodic
+  // all through, so the fricative used to read 100% voiced at 117 Hz (the
+  // example's /ch/: 25%, over the spec's 20% line). Its voice band is noise.
+  for (const [hum, fric] of [[0.01, 0.03], [0.02, 0.05], [0.05, 0.1]]) {
+    const x = new Float32Array(SR);
+    addNoise(x, SR, { amp: 0.001 });
+    for (let i = 0; i < SR; i++) {
+      const t = i / SR;
+      x[i] += hum * (Math.sin(2 * Math.PI * 117 * t) + 0.5 * Math.sin(2 * Math.PI * 234 * t) + 0.3 * Math.sin(2 * Math.PI * 351 * t));
+    }
+    addVowel(x, SR, { t0: 0.1, t1: 0.45, f0: 220, amp: 0.3 });
+    addNoise(x, SR, { t0: 0.5, t1: 0.8, amp: fric, seed: 5 });
+    const pitchOnly = voicedFrames(x, SR, 0.5, 0.8);
+    assert.ok(pitchOnly.voicedHz.length / pitchOnly.total > 0.9, `setup: hum ${hum} not periodic in the pitch signal`);
+    const f = measureSlice(x, SR, { start: 0.5, end: 0.8 });
+    assert.ok(f.voiced < 0.2, `hum ${hum} under fricative ${fric}: voiced ${f.voiced}`);
+    if (f.voiced === 0) assert.ok(f.f0_hz === null && f.f0_confident === false, `hum ${hum}: f0 ${f.f0_hz}`);
+    const v = measureSlice(x, SR, { start: 0.15, end: 0.4 });
+    assert.ok(v.voiced > 0.9 && Math.abs(v.f0_hz / 220 - 1) < 0.01, `vowel over hum ${hum}: voiced ${v.voiced}, f0 ${v.f0_hz}`);
+  }
 });

@@ -8,6 +8,25 @@
 // grid re-lock, the sub-beat refinement and any later grid edit by the user.
 // Melody notes are real audio times and are placed with posAt on the final
 // grid.
+//
+// Key confidences (a contract addition; keyConfidence.js has the why):
+//   key.confidence, key_regions[].confidence
+//       how sure the analysis is of the key's PITCH SET, the seven notes
+//       Key-snap snaps to: the margin of the better of the key and its
+//       relative key (same notes) over the best key with a different pitch
+//       set, on the vendored 0.08-score scale, 0..1.
+//   key.mode_confidence, key_regions[].mode_confidence
+//       the vendored Harmony confidence, unchanged: a region's key's margin
+//       over the best key outside its own signature (the key and its
+//       relative), the song key's that of its home region (a one-region
+//       song's also capped by the runner-up of all 24 keys). It is not a
+//       major-versus-relative-minor margin: the relative is excluded from
+//       its rivals, and the parallel key is not, so it falls with the pitch
+//       set's margin (Hyrule Castle's two regions: 0.983 and 0, against
+//       pitch-set 0.977 and 0).
+// Without pitch evidence (meta.keyConfidence absent) `confidence` falls back
+// to the vendored number too.
+
 import { Role } from '../../vendor/midio-pixel/src/core/NoteEvent.js';
 import { ANALYSIS_REVISION } from '../../vendor/midio-pixel/src/audio/AnalysisRevision.js';
 import { BeatGrid } from '../core/grid.js';
@@ -20,6 +39,8 @@ export const SONGPRINT_COMMIT = 'ae99887';
  *  local period; the tail after the last bar follows the same rule. */
 const LOCAL_TEMPO_FLOOR = 0.2;
 const FALLBACK_PERIOD_MS = 500;
+/** The spec's +/-30 ms beat refinement radius, in seconds. */
+const START_TOLERANCE_S = 0.03;
 
 const PRIMES = ['', '′', '″', '‴', '⁗'];
 
@@ -204,6 +225,54 @@ export function exportSections(structure, { lastPos, startBeatOf }) {
   return out;
 }
 
+/** Shortest detected melody note kept, in beats. */
+const MELODY_MIN_BEATS = 1 / 16;
+/** Onsets closer than this (beats) are one onset. */
+const MELODY_ONSET_BEATS = 1 / 32;
+
+/**
+ * The spec's correction step for the detected melody: midio's MELODY events
+ * become one monophonic line in beats. midio gives every note an estimated
+ * sustain (OnsetDetector estimateSustainMs, capped at 1.6 s), so on Hyrule
+ * Castle 1,099 of 1,201 notes overlap the previous one, up to 12 sound at
+ * once, and a "highest sounding note" lookup (core/melody noteAt) mostly
+ * returned a note from up to 1.6 s before instead of the current one. Here a
+ * note ends where the next one starts; of notes starting together the most
+ * confident (then the highest) is kept; notes start no earlier than beat 0;
+ * and anything shorter than 1/16 beat, before or after that, is dropped.
+ * Octaves are left alone: Melody mode uses only the pitch class.
+ */
+function correctMelody(timeline, grid) {
+  const raw = [];
+  for (const e of timeline) {
+    if (e.role !== Role.MELODY || !Number.isFinite(e.tMs) || !Number.isFinite(e.pitch)) continue;
+    const s = Math.max(0, grid.posAt(e.tMs / 1000)), en = grid.posAt((e.tMs + (e.durMs || 0)) / 1000);
+    if (!(en - s >= MELODY_MIN_BEATS)) continue;
+    raw.push({ s, en, midi: Math.round(e.pitch * 100) / 100, c: Number.isFinite(e.pitchConfidence) ? e.pitchConfidence : 0 });
+  }
+  raw.sort((a, b) => a.s - b.s || b.c - a.c || b.midi - a.midi);
+  // A cluster chains onsets each within 1/32 beat of the previous one (as
+  // midi.js does), over 1/8 beat at most.
+  const kept = [];
+  let lastStart = -Infinity;
+  for (const n of raw) {
+    const prev = kept[kept.length - 1];
+    const s = n.s;
+    if (prev && s - lastStart < MELODY_ONSET_BEATS && s - prev.s < 4 * MELODY_ONSET_BEATS) {
+      if (n.c > prev.c || (n.c === prev.c && n.midi > prev.midi)) { n.s = prev.s; kept[kept.length - 1] = n; }
+    } else kept.push(n);
+    lastStart = s;
+  }
+  const out = [];
+  for (let i = 0; i < kept.length; i++) {
+    const n = kept[i];
+    const end = i + 1 < kept.length ? Math.min(n.en, kept[i + 1].s) : n.en;
+    if (!(end - n.s >= MELODY_MIN_BEATS)) continue;
+    out.push({ start_beat: r4(n.s), end_beat: r4(end), midi: n.midi, confidence: conf(n.c) });
+  }
+  return out;
+}
+
 /**
  * song.json from an audioToTimeline result.
  * @param {object} result audioToTimeline result
@@ -217,11 +286,13 @@ export function exportSections(structure, { lastPos, startBeatOf }) {
  * @param {number[]} [meta.refinedBeatTimes] final beat times, aligned with
  *   beatsFromResult(result).times; they replace the analysed times
  * @param {object} [meta.gridFit] re-lock/refine summary for `analysis`
+ * @param {object} [meta.keyConfidence] keyConfidence.js keyConfidences(): the
+ *   pitch-set `confidence` of the key and of each region (see the top)
  * @returns {object} song.json
  */
 export function exportSongJson(result, {
   audio = null, hash = null, fingerprint = null, sampleRate, durationS, tuningCents = 0,
-  refinedBeatTimes = null, gridFit = null,
+  refinedBeatTimes = null, gridFit = null, keyConfidence = null,
 } = {}) {
   const durS = Number.isFinite(durationS) ? durationS : (result.durationMs || 0) / 1000;
   const beats = beatsFromResult(result, durS);
@@ -230,9 +301,15 @@ export function exportSongJson(result, {
   const refined = Array.isArray(refinedBeatTimes) && refinedBeatTimes.length === beats.times.length
     && refinedBeatTimes.every((t, i) => Number.isFinite(t) && (i === 0 || t > refinedBeatTimes[i - 1]));
   if (refined) times = refinedBeatTimes.map(r5);
-  // A fitted grid can slide its first beat before 0 s or its last past the
-  // end of the audio. Those beats are dropped (keeping two at least), and
-  // every bar-derived position shifts by the number dropped at the start.
+  // A fitted first beat less than the refinement radius before 0 s is the
+  // beat at the very start of the audio, moved there by the drift
+  // correction's offset for its whole window: it is kept, at 0 s. (A truth
+  // song starting on a beat lost that beat and its downbeat to -1.6 ms.)
+  if (refined && times[0] < 0 && times[0] > -START_TOLERANCE_S && beats.times[0] >= 0 && times.length > 1 && times[1] > 0) times[0] = 0;
+  // Beyond that, a fitted grid can slide its first beat before 0 s or its
+  // last past the end of the audio. Those beats are dropped (keeping two at
+  // least), and every bar-derived position shifts by the number dropped at
+  // the start.
   let lead = 0, end = times.length;
   while (lead < times.length - 2 && times[lead] < 0) lead++;
   while (end - lead > 2 && times[end - 1] >= durS) end--;
@@ -249,16 +326,31 @@ export function exportSongJson(result, {
 
   const harmony = result.harmony || {};
   const k = harmony.key || { tonic: result.analysis?.tonic ?? 0, mode: result.analysis?.mode ?? 'major', confidence: 0 };
-  const key = { tonic: keyName(k.tonic, k.mode), scale: k.mode === 'minor' ? 'minor' : 'major', confidence: conf(k.confidence) };
+  const kc = keyConfidence?.key ?? null;
+  const key = {
+    tonic: keyName(k.tonic, k.mode), scale: k.mode === 'minor' ? 'minor' : 'major',
+    confidence: conf(kc ? kc.confidence : k.confidence),
+    mode_confidence: conf(k.confidence),
+  };
 
-  const regions = (harmony.regions || []).map((r) => ({
-    start_beat: startBeatOf(r.tMs),
-    end_beat: endBeatOf(r.endMs),
-    tonic: keyName(r.tonic, r.mode),
-    scale: r.mode === 'minor' ? 'minor' : 'major',
-    confidence: conf(r.confidence),
-    tonicPc: mod12(r.tonic), mode: r.mode,
-  })).filter((r) => r.end_beat > r.start_beat && r.start_beat <= lastPos);
+  // Key regions end where the chords do: the nominal end of the bar holding
+  // the last beat, so a placement on the last beat is still in a region. A
+  // region's own end can lie further on, at the end of a bar whose beats
+  // fell past the audio.
+  let coverEnd = lastPos + 1;
+  for (const w of windows) if (w.startBeat <= lastPos && w.endBeat > coverEnd) coverEnd = w.endBeat;
+  const regions = (harmony.regions || []).map((r, i) => {
+    const rc = keyConfidence?.regions?.[i] ?? null;
+    return {
+      start_beat: startBeatOf(r.tMs),
+      end_beat: Math.min(endBeatOf(r.endMs), coverEnd),
+      tonic: keyName(r.tonic, r.mode),
+      scale: r.mode === 'minor' ? 'minor' : 'major',
+      confidence: conf(rc ? rc.confidence : r.confidence),
+      mode_confidence: conf(r.confidence),
+      tonicPc: mod12(r.tonic), mode: r.mode,
+    };
+  }).filter((r) => r.end_beat > r.start_beat && r.start_beat <= lastPos);
   const regionAt = (pos) => regions.find((r) => pos >= r.start_beat && pos < r.end_beat) || null;
 
   // Chords spell with the key region they sit in (a modulation to a flat
@@ -283,14 +375,7 @@ export function exportSongJson(result, {
     });
   }
 
-  const melody = [];
-  for (const e of result.timeline || []) {
-    if (e.role !== Role.MELODY || !Number.isFinite(e.tMs) || !Number.isFinite(e.pitch)) continue;
-    const s = grid.posAt(e.tMs / 1000), en = grid.posAt((e.tMs + (e.durMs || 0)) / 1000);
-    if (!(en > s)) continue;
-    melody.push({ start_beat: r4(s), end_beat: r4(en), midi: Math.round(e.pitch * 100) / 100, confidence: conf(e.pitchConfidence ?? 0) });
-  }
-  melody.sort((a, b) => a.start_beat - b.start_beat || a.midi - b.midi);
+  const melody = correctMelody(result.timeline || [], grid);
 
   const sections = exportSections(result.structure, { lastPos, startBeatOf });
   const hex = typeof hash === 'string' ? hash.replace(/^sha256:/, '') : null;

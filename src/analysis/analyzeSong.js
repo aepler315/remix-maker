@@ -2,19 +2,21 @@
 //
 // Runs the vendored midio-pixel audioToTimeline (its pitch and structure
 // passes already use their own workers in the browser), then the
-// songprint-fable tuning estimate, then fits the beat grid to the
-// recording's onsets (refine.js: a whole-grid phase re-lock, then the
-// spec's +/-30 ms per-beat refinement), then exports (songJson.js).
+// songprint-fable tuning estimate and the key's pitch-set confidence
+// (keyConfidence.js), then fits the beat grid to the recording's onsets
+// (refine.js: a whole-grid drift correction, then the spec's +/-30 ms
+// per-beat refinement), then exports (songJson.js).
 //
 // In Node, the caller must install the OfflineAudioContext stand-in first
 // (vendor/midio-pixel/tools/lib/offline-audio.mjs installOfflineAudio()):
 // the band renders need it. This module never installs it itself.
 import { audioToTimeline } from '../../vendor/midio-pixel/src/audio/AudioAdapter.js';
 import {
-  fingerprintBuffer, fingerprintInputs, fingerprintSignals, fingerprintResult, FP_HOP, FP_WINDOW,
+  fingerprintBuffer, fingerprintSignals, fingerprintResult, FP_HOP, FP_WINDOW, FP_RATE,
 } from '../../vendor/midio-pixel/src/audio/SongFingerprint.js';
-import { createYielder } from '../../vendor/midio-pixel/src/utils/yieldToMain.js';
-import { measureTuningCents, measureTuningCentsAsync } from './tuning.js';
+import { createAnalysisYielder } from './yielder.js';
+import { measureTuning, measureTuningAsync } from './tuning.js';
+import { keyFeatures, keyFeaturesAsync, keyConfidences } from './keyConfidence.js';
 import { relockBeats, relockBeatsAsync, refineBeats, refineBeatsAsync } from './refine.js';
 import { beatsFromResult, exportSongJson } from './songJson.js';
 
@@ -41,8 +43,70 @@ export async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** Frames per fingerprint piece in cooperative mode (~35 ms of work). */
-const FP_PIECE_FRAMES = 1024;
+/** Frames per fingerprint piece in cooperative mode (~15 ms of work). */
+const FP_PIECE_FRAMES = 512;
+
+/**
+ * The vendored SongFingerprint fingerprintInputs(buffer) (each channel
+ * resampled to 8 kHz, channel RMS, stereo cross power), as steps. The
+ * vendored generator behind it is private, and its async form waits on a
+ * setTimeout(0) after each of ~1,000 steps; run whole it is one ~0.15 s
+ * block. This is the same generator (without the worker-transfer copy):
+ * the same loops in the same order, so every value is bit-identical, which
+ * the cache key depends on (test/analysis/analyzeSong.test.js checks it
+ * against the vendored function).
+ */
+function* fingerprintInputSteps(buffer) {
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+  const signals = [];
+  for (const channel of channels) signals.push(yield* resampleSteps(channel, buffer.sampleRate, FP_RATE));
+  const channelRms = [];
+  for (const channel of channels) {
+    let power = 0;
+    for (let i = 0; i < channel.length; i++) {
+      const value = channel[i];
+      power += value * value;
+      if ((i + 1) % 65536 === 0) yield;
+    }
+    channelRms.push(Math.sqrt(power / Math.max(1, channel.length)));
+  }
+  let crossPower = 0;
+  if (channels.length > 1) {
+    for (let i = 0; i < buffer.length; i++) {
+      crossPower += channels[0][i] * channels[1][i];
+      if ((i + 1) % 65536 === 0) yield;
+    }
+  }
+  const signal = { sampleRate: buffer.sampleRate, length: buffer.length, channelRms, crossPower: crossPower / Math.max(1, buffer.length) };
+  return { signals, signal, durationMs: (buffer.duration || 0) * 1000 };
+}
+
+/** The vendored box-average resampler (SongFingerprint resampleSteps). */
+function* resampleSteps(mono, fromRate, toRate) {
+  if (!(fromRate > 0) || fromRate === toRate) return mono;
+  const ratio = fromRate / toRate;
+  const n = Math.floor(mono.length / ratio);
+  const out = new Float32Array(Math.max(0, n));
+  for (let i = 0; i < n; i++) {
+    const start = i * ratio;
+    const end = start + ratio;
+    const i0 = Math.floor(start);
+    const i1 = Math.min(mono.length, Math.ceil(end));
+    let sum = 0, count = 0;
+    for (let k = i0; k < i1; k++) { sum += mono[k]; count++; }
+    out[i] = count > 0 ? sum / count : 0;
+    if ((i + 1) % 8192 === 0) yield;
+  }
+  return out;
+}
+
+/** fingerprintInputSteps run whole (tests compare it with the vendored one). */
+export function fingerprintInputsStepped(buffer) {
+  const it = fingerprintInputSteps(buffer);
+  let step = it.next();
+  while (!step.done) step = it.next();
+  return step.value;
+}
 
 /**
  * The vendored SongFingerprint key for a decoded buffer: the cache key
@@ -51,16 +115,23 @@ const FP_PIECE_FRAMES = 1024;
  * Cooperative mode computes the same key in pieces. It does not use the
  * vendored async helpers, which wait on a setTimeout(0) after every step
  * (about 1,100 timer waits on a 4-minute song, several seconds of idle time
- * in a browser and far more in a background tab). Each fingerprint frame
+ * in a browser and far more in a background tab): the inputs come from
+ * fingerprintInputSteps, the frames in pieces of the signals. Each fingerprint frame
  * compares frame f's band energies with frame f-1's only, so pieces of the
  * resampled signals that overlap by one frame give exactly the whole-signal
  * frames.
  */
 export async function songFingerprint(buffer, { cooperative = false, signal = null, maybeYield = null } = {}) {
   if (!cooperative) return fingerprintBuffer(buffer).key;
-  const pause = maybeYield ?? createYielder(8);
-  // Resampling to 8 kHz and the level measurements: ~0.13 s, one block.
-  const inputs = fingerprintInputs(buffer);
+  const pause = maybeYield ?? createAnalysisYielder(8);
+  const steps = fingerprintInputSteps(buffer);
+  let step = steps.next();
+  while (!step.done) {
+    checkAbort(signal);
+    await pause();
+    step = steps.next();
+  }
+  const inputs = step.value;
   checkAbort(signal);
   const count = inputs.signals.length ? Math.max(0, Math.floor((inputs.signals[0].length - FP_WINDOW) / FP_HOP) + 1) : 0;
   if (count < 2) return fingerprintResult(fingerprintSignals(inputs.signals), inputs.signal, inputs.durationMs).key;
@@ -101,7 +172,7 @@ export async function analyzeSongWithReport(buffer, {
 } = {}) {
   const timings = {};
   const progress = (phase, p) => { try { onProgress?.({ phase, progress: p }); } catch { /* a UI callback never breaks analysis */ } };
-  const maybeYield = cooperative ? createYielder(8) : null;
+  const maybeYield = cooperative ? createAnalysisYielder(8) : null;
   const channels = channelsOf(buffer);
   const durationS = buffer.length / buffer.sampleRate;
   let t = now();
@@ -116,15 +187,31 @@ export async function analyzeSongWithReport(buffer, {
 
   checkAbort(signal);
   progress('timeline', 0);
-  const result = await audioToTimeline(buffer, { onProgress, signal, cooperative });
+  // The vendored phases pass through the same guard. Its own 'done' is only
+  // the timeline's end, with tuning and the grid fit still to come.
+  const timelineProgress = onProgress
+    ? (p) => (p?.phase === 'done' ? progress('timeline', 1) : progress(p?.phase, p?.progress))
+    : null;
+  const result = await audioToTimeline(buffer, { onProgress: timelineProgress, signal, cooperative });
   lap('timeline');
 
   checkAbort(signal);
   progress('tuning', 0);
-  const tuningCents = cooperative
-    ? await measureTuningCentsAsync(channels, buffer.sampleRate, { maybeYield, signal })
-    : measureTuningCents(channels, buffer.sampleRate);
+  const tuning = cooperative
+    ? await measureTuningAsync(channels, buffer.sampleRate, { maybeYield, signal })
+    : measureTuning(channels, buffer.sampleRate);
+  const tuningCents = tuning.cents;
   lap('tuning');
+
+  // Pitch-set confidence of the key (keyConfidence.js), from the signal the
+  // tuning estimate already prepared.
+  checkAbort(signal);
+  progress('key', 0);
+  const features = cooperative
+    ? await keyFeaturesAsync(tuning.signal, tuning.rate, { abortSignal: signal, maybeYield })
+    : keyFeatures(tuning.signal, tuning.rate);
+  const keyConfidence = keyConfidences(features, result);
+  lap('key');
 
   const analysed = beatsFromResult(result, durationS);
   let times = analysed.times;
@@ -164,7 +251,7 @@ export async function analyzeSongWithReport(buffer, {
   };
   const song = exportSongJson(result, {
     audio: fileName, hash: hashHex, fingerprint: fp ?? null, sampleRate: buffer.sampleRate, durationS, tuningCents,
-    refinedBeatTimes: relockInfo || refineInfo ? times : null, gridFit,
+    refinedBeatTimes: relockInfo || refineInfo ? times : null, gridFit, keyConfidence,
   });
   lap('export');
   progress('done', 1);

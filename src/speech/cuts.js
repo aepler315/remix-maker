@@ -19,10 +19,18 @@
 // point of each boundary that survives.
 //
 // Tuned on a dev set of 44 hand-placed vowel onsets in 10 phrases of the same
-// speaker (outside fixtures/): with the expected count given, 7 cut edits fix
-// all 10 phrases; without it, 11 edits. ARCHITECTURE's rule (keep the
-// `expected` most prominent onsets, no merging otherwise) needed 11 and 28 on
-// the same set, and put 26 of 50 vowel onsets in the right slice against 32.
+// speaker (vox_full's phrases, outside fixtures/), on the separated stem / the
+// raw source: with the expected count given, 7 / 8 cut edits fix all 10
+// phrases and 32 / 29 of 50 vowel onsets land in their own slice; without it,
+// 11 / 15 edits. ARCHITECTURE's rule (keep the `expected` most prominent
+// onsets, no merging otherwise) needed 11 / 11 edits with the count, put
+// 26 / 23 onsets in their own slice, and 28 / 32 edits without it. On the
+// example clip each rule drops one of the two nuclei inside "fuck" (merge
+// 1.39 s, prominence 1.27 s); with the count both give the same cuts, and
+// with or without it one slice is within 40 ms of a hand slice at both
+// edges, none at its own index (without the count ARCHITECTURE's rule keeps
+// all 9 nuclei, the merge 7). The misses there are nuclei syllableOnsets
+// never finds ("er" of fucker, "a"), which neither rule can add.
 // A cut is the 1 ms envelope's minimum near the deepest dip of a boundary,
 // moved to just before the next onset when a pause lies between them.
 import { vocalActivity, syllableOnsets } from '../../vendor/midio-pixel/src/lyrics/StemAlign.js';
@@ -48,8 +56,24 @@ const CUT_REFINE_S = 0.02;
  *  syllable moves to PAUSE_PREROLL_S before the run's end. */
 const PAUSE_HUG_MIN_S = 0.1;
 const PAUSE_PREROLL_S = 0.03;
-/** Silence: this far below the clip's speech level, or 6 dB over its noise floor if higher. */
-const SILENCE_BELOW_SPEECH_DB = 35;
+/** Silence: this far below the clip's speech level (its 95th-percentile 20 ms
+ *  frame), power-summed with its noise floor (10th percentile), or just over
+ *  that floor if that is higher (see NOISE_MARGIN_MIN_DB below).
+ *  The speech term must be the one that usually binds. A word's decay tail
+ *  into a pause sits at the same level re the speech in every rendering of a
+ *  take, but the noise floor does not: a separated stem's floor is 7 dB under
+ *  the raw source's (vox_vocals vs vox_full), and with a 35 dB speech term the
+ *  threshold followed it down into the tails, so the stem's pauses read
+ *  80-150 ms shorter than the same pauses in the raw source and 5 of its 8
+ *  phrase breaks over 250 ms were lost. 27-28.5 dB give the same phrase
+ *  breaks on both renderings (all 8 on the raw source, where the noise floor
+ *  still binds; 7 on the stem, where the pause before "why", 257 ms raw,
+ *  measures 229 ms) and leave the dev-set cut edits unchanged (8 / 15 raw,
+ *  7 / 11 stem, with / without the count). At 26 dB the raw source splits at
+ *  its 238 ms near miss before "stupid"; at 29 dB the stem loses "bitch"
+ *  (258 ms raw, 247 ms stem). The price: speech more than 28 dB under the
+ *  clip's loud frames (a whisper after a shout) reads as a pause. */
+const SILENCE_BELOW_SPEECH_DB = 28;
 /** ...but never closer than this to the clip's loudest frames (its 99th
  *  percentile 20 ms frame, which a crop that keeps the words barely moves).
  *  The noise-floor estimate (10th percentile) is speech itself when a clip is
@@ -66,16 +90,37 @@ const SILENCE_BELOW_SPEECH_DB = 35;
  *  holds to 21.6 but leaves a tight crop of the dev set's "go in the fucking
  *  hole" 33 ms short of a false 250 ms pause, against 64 ms at -23). */
 const SILENCE_MAX_DB = -23;
+/** Noise robustness. Added noise used to move every pause: the noise-floor
+ *  term (q10 + 6) rose with it, so word tails counted as silence and pauses
+ *  read 50-115 ms long (white noise 40 dB under vox_full's loudest frame
+ *  turned its 238 ms near miss before "stupid" into a phrase break, 35 dB
+ *  added the 191 ms one before "go").
+ *  Now the speech term is (q95 - 28 dB) power-summed with the noise floor:
+ *  quiet means "the speech part is 28 dB down", which no noise floor shifts;
+ *  the noise term only needs to clear the noise's own wander, estimated as
+ *  q10 - q2 and held to 1-6 dB. On vox_full with white noise (seeds 3/7/11)
+ *  the clean split list now holds down to 30 dB under the loudest frame (was
+ *  45); clean vox_full, the stem, the dev-set cut edits and clip1 crops are
+ *  unchanged. Still open: from 27 dB the SILENCE_MAX_DB cap binds and splits
+ *  are lost (all from 25 dB). Relaxing the cap for a steady floor (spread
+ *  under 2 dB) kept 7 of 8 splits to 19 dB, but a tight crop of a steady
+ *  soft vowel also reads as steady and split there (cuts.test.js, "trimmed
+ *  tight"). Level-wandering noise (+-4 dB) still tips the 238 ms near miss
+ *  at 35-45 dB, as before. */
+const NOISE_MARGIN_MIN_DB = 1;
+const NOISE_MARGIN_MAX_DB = 6;
 /** Pause measurement: a 20 ms RMS window (vocalActivity's frame length) slid
  *  at 1 ms, so a pause's length no longer depends on where it falls against
  *  the 20 ms frame grid. */
 const FINE_HOP_S = 0.001;
 const FINE_WIN_S = 0.02;
-/** The zero-phase 250 Hz high-pass smears a hard edge by about 3 ms each way,
- *  so a run of quiet centres reads 6 ms short of the gap it stands for at
- *  every phase and sample rate tried (16, 44.1, 48 kHz); widening each run by
- *  this much makes synthetic gaps measure true. */
-const HP_SPREAD_S = 0.003;
+/** The zero-phase 250 Hz high-pass rings past a hard edge, so a run of quiet
+ *  centres reads short of the gap it stands for. How far depends on how deep
+ *  the threshold sits under the voice: about 1 ms each way 28 dB down (3 ms
+ *  at the former 35). Widening each run by this much makes hard-edged
+ *  synthetic gaps measure within 1 ms at every phase, sample rate (16, 44.1,
+ *  48 kHz) and noise floor tried; real speech decays far more slowly. */
+const HP_SPREAD_S = 0.001;
 
 // ------------------------------------------------------------- envelopes
 
@@ -108,7 +153,7 @@ function onsetEnvelope(ctx) {
  * `fine` is the same 20 ms RMS slid at a 1 ms hop (frame k is centred on
  * k ms), and `quiet` lists its runs at or under the threshold as silent
  * intervals in seconds. A centre is quiet only when its whole window is, so a
- * run of quiet centres k0..k1 stands for the silence [k0 - 13 ms, k1 + 13 ms]
+ * run of quiet centres k0..k1 stands for the silence [k0 - 11 ms, k1 + 11 ms]
  * (half the window plus the high-pass's spread): on hard-edged synthetic gaps
  * that is the gap to within a millisecond whatever its phase (see
  * test/speech/cuts.test.js).
@@ -134,9 +179,13 @@ export function activityEnvelope(mono, sampleRate) {
     // no silence in it cannot pull the threshold into its own speech.
     const s = Float32Array.from(db).sort();
     const q = (f) => s[Math.min(s.length - 1, Math.floor(f * s.length))];
-    const threshold = s.length
-      ? Math.min(Math.max(q(0.1) + 6, q(0.95) - SILENCE_BELOW_SPEECH_DB), q(0.99) + SILENCE_MAX_DB)
-      : 0;
+    let threshold = 0;
+    if (s.length) {
+      const noise = q(0.1), spread = noise - q(0.02);
+      const margin = Math.min(NOISE_MARGIN_MAX_DB, Math.max(NOISE_MARGIN_MIN_DB, spread));
+      const speechTerm = 10 * Math.log10(10 ** ((q(0.95) - SILENCE_BELOW_SPEECH_DB) / 10) + 10 ** (noise / 10));
+      threshold = Math.min(Math.max(noise + margin, speechTerm), q(0.99) + SILENCE_MAX_DB);
+    }
     const fine = fineEnvelope(hp, sampleRate, peak);
     ctx._activityEnv = { db, hop: env.hopMs / 1000, threshold, fine, quiet: quietRuns(fine, threshold, mono.length / sampleRate) };
   }
@@ -368,8 +417,17 @@ function speechExtent(mono, sampleRate, firstFrame, lastFrame, hop, duration) {
  * loudest instants, not between slice edges, makes the result independent of
  * where the cut sits: a cut in the previous word's fading tail, one in the
  * middle of the pause, or one just into the next word all see the same
- * silence, and each silence belongs to exactly one boundary. A stop closure
- * (the "b" of "bitch", about 0.1 s) is far too short to split.
+ * silence. A stop closure (the "b" of "bitch", about 0.1 s) is far too short
+ * to split.
+ *
+ * A slice can lie wholly inside a pause (a silent region, or a breath quieter
+ * than the silence threshold); its loudest instant is then inside the quiet
+ * run, which both of its boundaries reach. Each run counts only at the first
+ * boundary that reaches it, so one pause is one split and the region joins
+ * the phrase after it. Silent slices before the first sound or after the
+ * last join the phrase next to them rather than making one of their own. A
+ * breath loud enough to break the pause into two runs makes two pauses, each
+ * judged on its own length.
  * @param {Array<{start: number, end: number}>} slices
  * @returns {number[]} phrase index per slice, in the order given
  */
@@ -391,18 +449,53 @@ export function splitPhrases(slices, mono, sampleRate, { pauseMs = 250 } = {}) {
   const pauseS = pauseMs / 1000;
   let phrase = 0;
   let from = peakOf(slices[order[0]]);
+  let claimed = -Infinity; // end of the last quiet run a boundary has measured
   for (let q = 1; q < order.length; q++) {
     // Overlapping slices can put a peak before the previous one; the max keeps
     // the measured stretches disjoint.
     const to = Math.max(from, peakOf(slices[order[q]]));
     let longest = 0;
-    for (let i = firstRunEndingAfter(quiet, from); i < quiet.length && quiet[i].start < to; i++) {
+    for (let i = firstRunEndingAfter(quiet, Math.max(from, claimed)); i < quiet.length && quiet[i].start < to; i++) {
       const len = quiet[i].end - quiet[i].start;
       if (len > longest) longest = len;
+      claimed = quiet[i].end;
     }
     if (longest > pauseS) phrase++;
     out[order[q]] = phrase;
     from = to;
   }
+  // A phrase of nothing but silent slices (a region over the silence before
+  // the first word or after the last) joins the nearest phrase with sound,
+  // the next one first.
+  const silent = order.map((i) => inQuiet(quiet, peakOf(slices[i])));
+  const firstQ = [];
+  for (let q = 0; q < order.length; q++) if (!q || out[order[q]] !== out[order[q - 1]]) firstQ.push(q);
+  firstQ.push(order.length);
+  const groups = firstQ.length - 1;
+  const quietOnly = new Array(groups);
+  for (let g = 0; g < groups; g++) {
+    quietOnly[g] = true;
+    for (let q = firstQ[g]; q < firstQ[g + 1]; q++) if (!silent[q]) { quietOnly[g] = false; break; }
+  }
+  if (groups > 1 && quietOnly.includes(true) && quietOnly.includes(false)) {
+    const into = new Array(groups);
+    for (let g = 0; g < groups; g++) {
+      if (!quietOnly[g]) { into[g] = g; continue; }
+      let h = g + 1;
+      while (h < groups && quietOnly[h]) h++;
+      if (h === groups) { h = g - 1; while (quietOnly[h]) h--; }
+      into[g] = h;
+    }
+    const rank = new Array(groups);
+    let next = 0;
+    for (let g = 0; g < groups; g++) if (!quietOnly[g]) rank[g] = next++;
+    for (let g = 0; g < groups; g++) for (let q = firstQ[g]; q < firstQ[g + 1]; q++) out[order[q]] = rank[into[g]];
+  }
   return out;
+}
+
+/** True when t lies inside one of the (time-ordered) quiet runs. */
+function inQuiet(runs, t) {
+  const i = firstRunEndingAfter(runs, t);
+  return i < runs.length && runs[i].start <= t;
 }

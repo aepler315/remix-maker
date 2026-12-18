@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { measureTuningCents, measureTuningCentsAsync, prepareSignalSteps, wrapCents } from '../../src/analysis/tuning.js';
-import { prepare } from '../../vendor/songprint-fable/src/analyze.js';
+import { measureTuningCents, measureTuningCentsAsync, prepareSignalSteps, estimateTuningSteps, wrapCents } from '../../src/analysis/tuning.js';
+import { prepare, estimateTuning, WINDOW } from '../../vendor/songprint-fable/src/analyze.js';
+import { createFft, hann } from '../../vendor/songprint-fable/src/dsp.js';
 
 const SR = 44100;
 
@@ -76,6 +77,21 @@ test('the cooperative preparation is bit-identical to songprint-fable prepare()'
       assert.ok(step.value.every((v, i) => v === want[i]), `${sr} Hz x${nch}: samples differ`);
       if (sr !== 22050) assert.ok(pieces >= 4, `${sr} Hz: ${pieces} pieces`);
     }
+  }
+});
+
+test('the stepped tuning estimate is bit-identical to the vendored one', () => {
+  // A copy of the vendored loop with yields in it (tuning.js): it must keep
+  // the vendored sums exactly, or the cooperative cents would drift from the
+  // synchronous ones.
+  for (const cents of [-31, 0, 12.5, 44]) {
+    const sig = prepare(tones(cents, { seconds: 12, stereo: true }), SR).signal;
+    const want = estimateTuning(sig, createFft(WINDOW), hann(WINDOW));
+    const it = estimateTuningSteps(sig, createFft(WINDOW), hann(WINDOW), { framesPerStep: 3 });
+    let step = it.next(), steps = 0;
+    while (!step.done) { steps++; step = it.next(); }
+    assert.equal(step.value, want, `${cents} cents`);
+    assert.ok(steps >= 5, `${steps} steps`);
   }
 });
 

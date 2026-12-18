@@ -398,3 +398,34 @@ These override anything above that disagrees.
 - **Speech pitch range.** It is 65–500 Hz (`F0_MAX_HZ` in `speech/measure.js`), because the example voice sits near 430 Hz.
 - **Invalid events.** `normalizeEvent` returns null for an event it cannot place: a non-finite position, a voice below 1, or a place without a syllable. `normalizeEvents` and `parseProject` drop such events, and `putEvent` throws on them.
 - **`node --test test/<dir>/`** (the directory form) fails on Node 25 on Windows. Use a glob, `node --test "test/<dir>/*.test.js"`, or `npm test`.
+
+## Settled decisions (after the UI build round)
+
+These also override anything above that disagrees.
+
+**song.json**
+- `key.confidence` and `key_regions[].confidence` are the pitch-set margin (`analysis/keyConfidence.js`). The vendored Harmony margin, which is 0 whenever a key ties with its relative mode, is kept as `mode_confidence`.
+- `melody` is corrected, not copied: monophonic, no overlaps, every note at least 1/16 beat, nothing before beat 0.
+- `key_regions` end at the nominal end of the bar holding the last beat, like chords.
+- `grid_pins` (beat indices) holds the grid screen's pinned beats. `grid_verified` is cleared by any grid correction made after it was set.
+
+**Decoding**
+- `decodeFile` puts 16-bit WAV and FLAC on the k/32768 scale (`rescalePcm16`). Chrome divides positive samples by 32767, and that 0.6 LSB difference was enough to lose a section in the analysis and make exports differ from the Node render. The correction runs only when the samples show the 32767 pattern. The e2e fixture loader decodes through `decodeFile` too.
+
+**Speech**
+- `proposeCuts` merges nuclei by boundary strength; it does not keep the top-k onsets. Merging was better or equal on every measure on clip1 and the dev phrases. Its result also carries `speech`, `onsets`, `detected`, `added`, `merged` and `slices`.
+- The default anchor stays the gated steepest rise. On clip1, 'son' and 'bitch' land 56 and 44 ms before the vowel onset that the spec's Anchor section asks for (a plosive or noise burst wins). The voicing-check variants tried so far were worse on the dev set. This is open.
+- Syllable ids are renumbered in clip order by `buildClip`. The clips screen moves placements to the new id they overlap most, matching only slices of the same kind.
+
+**State and project.json**
+- `AppState.setViewSection(i)` sets `view.section` and emits `view`, so the renderer re-prioritises the current and next section at once.
+- `applyGridEdit` treats a map as the identity only if it moves none of the positions it could move (events, cursor, span ends), or if `map.identity === true`.
+- `setMidi` drops a replaced MIDI from the project folder.
+- `mix.bed_files` lists every stem summed into the bed; `mix.bed_file` names the first.
+- Grid undo lives in the grid screen, and slice undo in the clips screen. `applyGridEdit` and syllable-renumbering clip edits rebuild the loop and drop its history.
+
+**Audio**
+- `PreviewEngine` owns the one scheduler (`setPlan`, `playFrom`, `updateItem`). `Transport` is the policy layer with the API that UI.md describes.
+- The preview has a master limiter (a DynamicsCompressor). It peaks about −0.6 dBFS where the export's limiter gives −1.0, so preview and export match closely but not sample for sample.
+- `exportMix` returns a WAV Blob carrying `frames`, `sampleRate`, `peak`, `peakDb`, `vocalPeak`, `offsetSec` and `warnings`. `exportFileName(state, kind)` names it.
+- Known gaps: `preview.audition()` gives no way to stop an audition, so the clips screen plays slice auditions on its own node, which skips the vocal gain and limiter. A `clips` event (clip audio replaced under the same id and slice times) does not evict FitClient results, because `sourceKey` carries no audio identity.

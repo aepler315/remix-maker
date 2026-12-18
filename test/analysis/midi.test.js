@@ -164,6 +164,22 @@ test('regression: a zero-length note neither sounds nor cuts the note under it',
   for (const pick of ['lowest', 'loudest']) assert.deepEqual(midiMelody(p, { chordPick: pick }).map((n) => [n.start_beat, n.end_beat]), [[0, 4]]);
 });
 
+test('regression: a rolled chord is one onset (each note within 1/32 beat of the previous)', () => {
+  // 0, 10, 20 ticks at 480 ppq: the top note is 20 ticks (> 15) after the
+  // first but 10 after the second. It used to start a new cluster and leave
+  // a 1/24-beat sliver of 64 on the chord's beat.
+  const p = parsed([[0, 480, 60], [10, 470, 64], [20, 460, 67]]);
+  assert.deepEqual(midiMelody(p).map((n) => [n.start_beat, n.end_beat, n.midi]), [[0, 1, 67]]);
+  assert.deepEqual(midiMelody(p, { chordPick: 'lowest' }).map((n) => [n.start_beat, n.midi]), [[0, 60]]);
+  // A fast run (16ths: 120 ticks apart) stays separate notes.
+  const run = parsed([[0, 120, 60], [120, 120, 62], [240, 120, 64], [360, 120, 65]]);
+  assert.deepEqual(midiMelody(run).map((n) => [n.start_beat, n.midi]), [[0, 60], [0.25, 62], [0.5, 64], [0.75, 65]]);
+  // A glissando 15 ticks a note is not folded into its first tick: clusters
+  // span 1/8 beat (60 ticks) at most.
+  const gliss = parsed(Array.from({ length: 12 }, (_, i) => [i * 15, 15, 60 + i]));
+  assert.ok(midiMelody(gliss).length >= 3, JSON.stringify(midiMelody(gliss)));
+});
+
 test('drums are left out by default; a channel narrows a format 0 track', () => {
   const p = parsed([[0, 480, 36, 100, 9], [0, 480, 60, 100, 0], [480, 480, 48, 100, 1]]);
   assert.deepEqual(midiMelody(p).map((n) => n.midi), [60, 48]);

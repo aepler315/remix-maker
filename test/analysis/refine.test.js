@@ -219,6 +219,35 @@ test('relock follows a drift away from the grid and back (Hyrule Castle\'s shape
   assert.ok(err < 10, `worst beat after relock ${err.toFixed(1)} ms off`);
 });
 
+test('relock carries the drift rate across a stretch with no onsets (a pad or a break)', () => {
+  // Steady beats with a 24-beat silent gap; the analysed grid runs 0.4%
+  // fast. Holding the offset through the gap (the old path) lets the grid
+  // drift ~57 ms by its end; the line between the windows either side
+  // (bridgeGaps) keeps the unheard beats where the music's tempo puts them.
+  const period = 0.6, count = 120, gap0 = 48, gap1 = 72;
+  const truth = Array.from({ length: count }, (_, i) => 0.4 + i * period);
+  const x = render('kick', truth.filter((_, i) => i < gap0 || i >= gap1), { seconds: 0.4 + count * period + 1 });
+  const grid = truth.map((_, i) => 0.4 + i * period * 0.996);
+  const gapErr = (times) => Math.max(...times.slice(gap0, gap1).map((t, i) => Math.abs(t - truth[gap0 + i]))) * 1000;
+  const held = relockBeats(grid, [x], SR, { bridgeEvidence: 0 });
+  const res = relockBeats(grid, [x], SR);
+  assert.ok(gapErr(held.times) > 30, `without bridging the gap drifts ${gapErr(held.times).toFixed(1)} ms`);
+  assert.ok(gapErr(res.times) < 8, `bridged gap error ${gapErr(res.times).toFixed(1)} ms`);
+  const heard = res.times.map((t, i) => (i < gap0 || i >= gap1 ? Math.abs(t - truth[i]) * 1000 : 0));
+  assert.ok(Math.max(...heard) < 25, `worst heard beat ${Math.max(...heard).toFixed(1)} ms`);
+});
+
+test('a gap does not let relock wander onto a louder swung off-beat when the music returns', () => {
+  // Through a silent window the path may drift freely; after it, the on-beat
+  // peak is still where midio's phase is, and the path must stay on it.
+  const { x, beats, period } = louderElsewhere(100, 160, 0.62);
+  const g0 = Math.round(beats[60] * SR), g1 = Math.round(beats[84] * SR);
+  x.fill(0, g0, g1);
+  const res = relockBeats(beats, [x], SR);
+  const worst = Math.max(...res.times.map((t, i) => Math.abs(t - beats[i]) / period));
+  assert.ok(worst < 0.02, `relock moved a beat by ${worst.toFixed(3)} beat`);
+});
+
 test('relock: the async form gives the same grid', async () => {
   const { x, beats } = louderElsewhere(120, 64, 0.5);
   const drifted = beats.map((t, i) => t + 0.002 * i);
@@ -261,3 +290,35 @@ test('the silence floor is one level for the whole song: faint noise after loud 
   const res = refineBeats(beats, [x], SR);
   assert.equal(res.stats.moved, 0, JSON.stringify(res.stats.reasons));
 });
+
+// Review finding: Chrome's decoder scales positive samples by 32768/32767,
+// and from that midio builds 80 bars instead of 81, re-anchoring its last
+// bar (four beats at 808 ms) just before the end. The relock could only
+// follow that by a jump the last windows never paid for, so the browser's
+// tail ended 78-103 ms late.
+{
+  const { default: fs } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { decodeFile, hasTool } = await import('../../tools/lib/node-audio.mjs');
+  const here = fileURLToPath(new URL('./', import.meta.url));
+  const flac = `${here}../../fixtures/hyrule_castle.flac`;
+  const skip = (!fs.existsSync(flac) && 'fixtures/ missing (npm run fixtures)') || (!hasTool('ffmpeg') && 'ffmpeg not on PATH');
+  test('relock follows a midio re-anchor at the end of the song (Hyrule Castle as Chrome decodes it)', { skip }, async () => {
+    const data = JSON.parse(fs.readFileSync(`${here}data/hyrule-chrome-grid.json`, 'utf8'));
+    const dec = await decodeFile(flac);
+    const ch = dec.channels.map((c) => c.map((v) => (v > 0 ? (v * 32768) / 32767 : v)));
+    const rl = relockBeats(data.times, ch, dec.sampleRate);
+    const rf = refineBeats(rl.times, ch, dec.sampleRate);
+    const ref = data.reference, lastRef = ref.at(-1);
+    const errs = [];
+    for (const t of rf.times) {
+      if (t < ref[0] - 0.1 || t > lastRef + 0.1) continue;
+      let best = Infinity;
+      for (const r of ref) if (Math.abs(t - r) < Math.abs(best)) best = t - r;
+      errs.push(Math.round(best * 1000));
+    }
+    assert.ok(errs.length >= ref.length - 1, `beats in the tail: ${errs.length}`);
+    assert.ok(errs.every((e) => Math.abs(e) <= 70), `tail errors (ms): ${errs.join(' ')}`);
+    assert.ok(Math.abs(rl.windows.at(-1).offsetBeats) < 0.06, `last window offset ${rl.windows.at(-1).offsetBeats}`);
+  });
+}

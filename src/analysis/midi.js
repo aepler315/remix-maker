@@ -162,7 +162,8 @@ function wins(a, b, pick) {
  * takes over from that tick, so a held note is not lost just because a
  * shorter, preferred note sat on top of it for a while. Starts within 1/32
  * beat are snapped to the earliest of them, so a sloppily played chord is one
- * onset rather than a run of slivers; a new note of the winner's own pitch
+ * onset rather than a run of slivers (each start within 1/32 beat of the
+ * previous one joins it); a new note of the winner's own pitch
  * re-attacks it (a new segment).
  * @param {ReturnType<typeof parseMidi>} parsed
  * @param {{track?: number, offsetBeats?: number, beatScale?: number,
@@ -184,10 +185,16 @@ export function midiMelody(parsed, {
     && !(excludeDrums && n.channel === 9) && n.durTicks > 0);
   src.sort((a, b) => a.tick - b.tick || b.midi - a.midi);
 
-  // Onset clusters snap to their first tick; ends stay where they were.
+  // Onset clusters snap to their first tick; ends stay where they were. A
+  // note joins the cluster when it starts within 1/32 beat of the previous
+  // note, not of the first: a rolled chord (0, 10, 20 ticks at 480 ppq) is
+  // one onset, where measuring from the first note split off its top note
+  // and left a sliver of a lower one on the chord's beat. A melody's own
+  // notes are never that close; a cluster still spans 1/8 beat at most, so
+  // a glissando of very short notes is not folded into its first note.
   const notes = new Array(src.length);
   for (let i = 0, c0 = 0; i < src.length; i++) {
-    if (src[i].tick - src[c0].tick > tol) c0 = i;
+    if (i > 0 && (src[i].tick - src[i - 1].tick > tol || src[i].tick - src[c0].tick > 4 * tol)) c0 = i;
     const n = src[i], start = src[c0].tick;
     notes[i] = { start, end: n.tick + n.durTicks, midi: n.midi, velocity: n.velocity };
   }

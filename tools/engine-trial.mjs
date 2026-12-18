@@ -4,11 +4,20 @@
 //   node tools/engine-trial.mjs                Node: criteria 2, 3 and 4 (Node half)
 //   node tools/engine-trial.mjs --browser      also criterion 1 and the Chrome worker matrix
 //   node tools/engine-trial.mjs --boundaries   only print the syllable-boundary evidence
+//   node tools/engine-trial.mjs --sheet        only the listening renders, app jobs and sheet
 //   options: --quick (fewer timing reps), --reps N, --port N (default 8131), --headed
 //
+// Syllables: fixtures/clip_c1.json (the app's hand-checked cuts) when present,
+// else the trial's own table CLIP1_SYLLABLES. "App jobs" are the fit jobs the
+// app sends for that clip placed one syllable per beat on the Hyrule Castle
+// grid (core/renderPlan + renderLengths, as ARCHITECTURE "Settled decisions"),
+// plus "of" held for a bar: stretches of 1-4x and 19x / 81x for the 37 ms "of",
+// which the 0.5-3x grid never reaches.
+//
 // Writes everything under out/engine/: one WAV per syllable x shift x stretch,
-// the listening sheet (WAV + MP3 + index), trial-results.json, browser-results.json
-// and trial-tables.md (the tables pasted into docs/engine-trial.md).
+// the app-job WAVs (app_*.wav), the listening sheet (WAV + MP3 + index),
+// trial-results.json (or listening-results.json with --sheet),
+// browser-results.json and trial-tables.md (the tables pasted into docs/engine-trial.md).
 //
 // Node-only helpers (WAV I/O, band envelope, vowel onset, autocorrelation f0)
 // are exported for test/engine/*. They are deliberately self-contained: the
@@ -91,6 +100,24 @@ export const CLIP1_SYLLABLES = Object.freeze([
       + '2.95-3.30 (raw spectrogram), clip ends 3.40.',
   },
 ]);
+
+/**
+ * The trial's syllable table: fixtures/clip_c1.json's syllables (the app's
+ * hand-checked cuts) when that file is present, else CLIP1_SYLLABLES. `prior`
+ * is the CLIP1_SYLLABLES anchor of the same syllable, for comparison.
+ * @returns {{source: string, syllables: object[]}}
+ */
+export function loadTrialSyllables(fixtures = FIXTURES) {
+  const file = path.join(fixtures, 'clip_c1.json');
+  if (!fs.existsSync(file)) return { source: 'CLIP1_SYLLABLES (tools/engine-trial.mjs)', syllables: CLIP1_SYLLABLES };
+  const clip = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const syllables = clip.syllables.map((s, i) => ({
+    id: s.id, label: s.label, start: s.start, end: s.end, anchor: s.anchor,
+    prior: CLIP1_SYLLABLES[i] && CLIP1_SYLLABLES[i].label === s.label ? CLIP1_SYLLABLES[i].anchor : null,
+    evidence: `fixtures/clip_c1.json ${s.id} (hand-checked cut)`,
+  }));
+  return { source: 'fixtures/clip_c1.json', syllables };
+}
 
 export const TRIAL_SHIFTS = Object.freeze([-7, 0, 7]);
 export const TRIAL_STRETCHES = Object.freeze([0.5, 1, 3]);
@@ -543,7 +570,10 @@ export function gridSummary(rows) {
   };
   const shifted = rows.filter((r) => r.shift !== 0);
   if (shifted.some((r) => 'probeShiftErrCents' in r)) {
-    out.probeShiftMaxAbsCents = round(Math.max(...shifted.map((r) => abs(r.probeShiftErrCents))), 1);
+    // A body under ~20 ms (clip_c1's 37 ms "of" at 0.5x) leaves no 15 ms f0 frame: not measurable, not an error.
+    const ps = shifted.map((r) => r.probeShiftErrCents).filter(fin);
+    out.probeShiftMeasured = ps.length;
+    out.probeShiftMaxAbsCents = ps.length ? round(Math.max(...ps.map(abs)), 1) : null;
     const meas = shifted.filter((r) => fin(r.shiftErrCents));
     out.realShiftMeasured = meas.length;
     out.realShiftOf = shifted.length;
@@ -554,7 +584,126 @@ export function gridSummary(rows) {
   return out;
 }
 
-function writeListeningSheet(slices, rows, sr) {
+/** Placements of the app-job scenarios: [beat position, syllable id or null for a rest]. */
+export const APP_SCENARIOS = Object.freeze({
+  'one-beat': { title: 'one syllable per beat, then a rest (Space x8, X)', events: [[0, 'c1s1'], [1, 'c1s2'], [2, 'c1s3'], [3, 'c1s4'], [4, 'c1s5'], [5, 'c1s6'], [6, 'c1s7'], [7, 'c1s8'], [8, null]] },
+  'of-held': { title: '"of" held for a bar (Space, Space, H, H, H, Space, X)', events: [[0, 'c1s5'], [1, 'c1s6'], [5, 'c1s7'], [6, null]] },
+});
+
+/** End of the audible part of y[from, from + len) in ms: the last 10 ms window within 20 dB of the loudest. */
+export function audibleEndMs(y, from, len, sr) {
+  const w = Math.max(1, Math.round(0.01 * sr));
+  let peak = 0, last = -1;
+  const rms = [];
+  for (let a = from; a + w <= from + len; a += w) {
+    let e = 0;
+    for (let i = a; i < a + w; i++) e += y[i] * y[i];
+    const v = Math.sqrt(e / w);
+    rms.push(v);
+    if (v > peak) peak = v;
+  }
+  rms.forEach((v, i) => { if (v >= peak * 0.1) last = i; });
+  return ((last + 1) * w * 1000) / sr;
+}
+
+/** Fraction of y[from, from + len) at which 90 % of its energy has gone by (40 bins). */
+export function energyT90(y, from, len) {
+  const k = 40, e = new Float64Array(k);
+  let tot = 0;
+  for (let b = 0; b < k; b++) {
+    for (let i = from + Math.floor((b * len) / k); i < from + Math.floor(((b + 1) * len) / k); i++) e[b] += y[i] * y[i];
+    tot += e[b];
+  }
+  let c = 0;
+  for (let b = 0; b < k; b++) { c += e[b]; if (c >= 0.9 * tot) return (b + 1) / k; }
+  return 1;
+}
+
+/**
+ * The fit jobs the app sends for fixtures/clip_c1.json placed on
+ * fixtures/hyrule_castle.song.json (Chord pitch mode, Stretch, fill 1), built
+ * with core/project + core/renderPlan + renderLengths exactly as the renderer
+ * does, rendered, measured and mixed into the vocal line each scenario makes.
+ * Core modules are imported here, not at the top, so the engine tests that
+ * import this file do not depend on them. Null when a fixture is missing.
+ */
+export async function appJobs(rb, mono, sr, { write = false } = {}) {
+  const songFile = path.join(FIXTURES, 'hyrule_castle.song.json');
+  const clipFile = path.join(FIXTURES, 'clip_c1.json');
+  if (!fs.existsSync(songFile) || !fs.existsSync(clipFile)) return null;
+  const [{ createProject, putEvent }, { BeatGrid }, { buildRenderPlan, renderLengths }] = await Promise.all([
+    import('../src/core/project.js'), import('../src/core/grid.js'), import('../src/core/renderPlan.js'),
+  ]);
+  const song = JSON.parse(fs.readFileSync(songFile, 'utf8'));
+  const clip = JSON.parse(fs.readFileSync(clipFile, 'utf8'));
+  const grid = new BeatGrid(song.beats);
+  const labelOf = (id) => (clip.syllables.find((x) => x.id === id) || {}).label || id;
+  const out = [];
+  for (const [name, sc] of Object.entries(APP_SCENARIOS)) {
+    const project = createProject({ clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+    for (const [pos, syl] of sc.events) putEvent(project, syl ? { type: 'place', voice: 1, pos, syllable: syl } : { type: 'rest', voice: 1, pos, hard: false });
+    const plan = buildRenderPlan({ project, song, clips: [clip], grid });
+    const t0 = Math.min(...plan.map((e) => e.audioStart));
+    const t1 = Math.max(...plan.map((e) => e.audioEnd));
+    const phrase = new Float32Array(Math.ceil((t1 - t0) * sr) + 1);
+    const jobs = [];
+    plan.forEach((e, k) => {
+      const { leadIn, bodyOut } = renderLengths(e, sr);
+      const samples = mono.slice(Math.round(e.sliceStart * sr), Math.round(e.sliceEnd * sr));
+      const job = { samples, sampleRate: sr, leadIn, bodyOut, semitones: e.pitch.shift, formantPreserve: e.formantPreserve, quality: 'preview', sourceKey: `${e.syllableId}@${e.sliceStart}-${e.sliceEnd}` };
+      const ts = performance.now();
+      const y = renderFit(rb, job);
+      const renderMs = performance.now() - ts;
+      const lr = rb.lastRender;
+      const bodyIn = samples.length - leadIn;
+      const r = bodyOut / bodyIn;
+      // The ideal: the input body stretched uniformly (sample and hold), for the envelope measures.
+      const ideal = new Float32Array(leadIn + bodyOut);
+      for (let i = 0; i < bodyOut; i++) ideal[leadIn + i] = samples[leadIn + Math.min(bodyIn - 1, Math.floor(i / r))];
+      const row = {
+        scenario: name, syllableId: e.syllableId, label: labelOf(e.syllableId), pos: e.pos, endReason: e.endReason,
+        bodyInMs: round(ms(bodyIn, sr)), bodyOutMs: round(ms(bodyOut, sr)), stretch: round(r, 2), shift: round(e.pitch.shift, 3),
+        lengthExact: y.length === leadIn + bodyOut && (!lr || lr.produced === lr.expected), capped: !!(lr && lr.capped),
+        renderMs: round(renderMs, 1), renderRatio: round(renderMs / ms(y.length, sr), 3),
+        audibleEndMs: round(audibleEndMs(y, leadIn, bodyOut, sr)), idealAudibleEndMs: round(audibleEndMs(ideal, leadIn, bodyOut, sr)),
+        t90: round(energyT90(y, leadIn, bodyOut), 3), idealT90: round(energyT90(ideal, leadIn, bodyOut), 3),
+        warnings: e.warnings,
+      };
+      // What the tail extension prevents, for the short body only.
+      if (bodyIn < 4096) {
+        const z = renderFit(rb, { ...job, engineConfig: { tail: 'zero' } });
+        row.zeroTailAudibleEndMs = round(audibleEndMs(z, leadIn, bodyOut, sr));
+        if (write) {
+          row.zeroTailFile = `app_${name}_${String(k + 1).padStart(2, '0')}_${row.label}_zero-tail.wav`;
+          fs.writeFileSync(path.join(OUT, row.zeroTailFile), encodeWav16(z, sr));
+          row.zeroTailSamples = z;
+        }
+      }
+      const shaped = shapeClip(y, {
+        fadeInMs: e.fadeInMs, fadeOutMs: e.fadeOutMs, sampleRate: sr,
+        truncateAtSample: e.truncateAt != null ? (e.truncateAt - e.audioStart) * sr : null,
+      });
+      const at = Math.round((e.audioStart - t0) * sr);
+      for (let i = 0; i < shaped.length && at + i < phrase.length; i++) phrase[at + i] += shaped[i];
+      if (write) {
+        row.file = `app_${name}_${String(k + 1).padStart(2, '0')}_${row.label}.wav`;
+        fs.writeFileSync(path.join(OUT, row.file), encodeWav16(y, sr));
+        row.samples = y;
+      }
+      jobs.push(row);
+    });
+    const entry = { scenario: name, title: sc.title, startSec: round(t0, 3), seconds: round(phrase.length / sr, 2), jobs };
+    if (write) {
+      entry.file = `app_${name}_phrase.wav`;
+      fs.writeFileSync(path.join(OUT, entry.file), encodeWav16(phrase, sr));
+      entry.samples = phrase;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function writeListeningSheet(slices, rows, sr, app = null, source = 'fixtures/clip1.wav') {
   const fadeMs = 4;
   const gap = new Float32Array(Math.round(GAP_SEC * sr));
   const parts = [];
@@ -565,6 +714,18 @@ function writeListeningSheet(slices, rows, sr) {
     parts.push(samples, gap);
     t += (samples.length + gap.length) / sr;
   };
+  // App jobs first: the vocal line as the app places it, then each fitted syllable.
+  for (const sc of app || []) {
+    push(sc.samples, `APP ${sc.scenario}: ${sc.title}, the vocal line as placed on Hyrule Castle (no backing)  ${sc.file}`);
+    for (const j of sc.jobs) {
+      push(shapeClip(j.samples, { fadeInMs: fadeMs, fadeOutMs: fadeMs, sampleRate: sr }),
+        `APP ${sc.scenario} ${j.syllableId} ${j.label}  body ${j.bodyInMs} -> ${j.bodyOutMs} ms (${j.stretch}x), shift ${j.shift > 0 ? '+' : ''}${j.shift} st  ${j.file}`);
+      if (j.zeroTailSamples) {
+        push(shapeClip(j.zeroTailSamples, { fadeInMs: fadeMs, fadeOutMs: fadeMs, sampleRate: sr }),
+          `APP ${sc.scenario} ${j.syllableId} ${j.label}  same job with the old zero tail guard, for comparison (goes quiet at ${j.zeroTailAudibleEndMs} of ${j.bodyOutMs} ms)  ${j.zeroTailFile}`);
+      }
+    }
+  }
   for (const s of slices) {
     push(shapeClip(s.samples, { fadeInMs: fadeMs, fadeOutMs: fadeMs, sampleRate: sr }),
       `#${s.index} ${s.label}  RAW slice ${s.start.toFixed(3)}-${s.end.toFixed(3)} s (${Math.round(s.durMs)} ms, lead-in ${Math.round(ms(s.leadIn, sr))} ms)`);
@@ -584,8 +745,9 @@ function writeListeningSheet(slices, rows, sr) {
   fs.writeFileSync(wavPath, encodeWav16(sheet, sr));
   const header = [
     'Remix Maker engine trial - listening sheet (criterion 3, a human gate)',
-    `Source: fixtures/clip1.wav. Engine: Rubber Band 3.3.0 WASM, R3 (EngineFiner), formants preserved, anchor pinned.`,
-    `Order: syllable by syllable; for each, the raw slice, then shifts -7, 0, +7 semitones, each at stretch 0.5x, 1x, 3x (body only; the lead-in keeps its length).`,
+    `Source: fixtures/clip1.wav, syllables from ${source}. Engine: Rubber Band 3.3.0 WASM, R3 (EngineFiner), formants preserved, anchor pinned, tail extended (pitch-period loop, or a mirror where unvoiced).`,
+    ...(app && app.length ? ['First the app jobs: the fit jobs the app sends for these syllables placed on Hyrule Castle (core/renderPlan, Chord mode, Stretch), each scenario as a vocal line, then each render; for "of" also the old zero tail guard.'] : []),
+    `Then syllable by syllable; for each, the raw slice, then shifts -7, 0, +7 semitones, each at stretch 0.5x, 1x, 3x (body only; the lead-in keeps its length).`,
     `Gaps: ${GAP_SEC * 1000} ms. Edges: ${fadeMs} ms equal-power fades on every item (so slicing clicks are not blamed on the engine).`,
     `Total ${(total / sr).toFixed(2)} s.`,
     '',
@@ -707,11 +869,11 @@ function anchorGridFor(rb, slices, sr, cfg) {
   return { cfg, ...gridSummary(rows), rows };
 }
 
-async function runBrowser({ port, headed, nodeRows, reps, invalid }) {
+async function runBrowser({ port, headed, nodeRows, reps, invalid, syllables = CLIP1_SYLLABLES }) {
   const { openApp } = await import('./lib/browser.mjs');
   const config = {
     clip: '/fixtures/clip1.wav',
-    syllables: CLIP1_SYLLABLES.map(({ label, start, end, anchor }) => ({ label, start, end, anchor })),
+    syllables: syllables.map(({ label, start, end, anchor }) => ({ label, start, end, anchor })),
     shifts: TRIAL_SHIFTS, stretches: TRIAL_STRETCHES, reps, matrixShift: 7,
     matrix: matrixConfigs().map((c) => ({ ...c, invalid: c.cfg.reuse && invalid[c.cfg.engine] ? invalid[c.cfg.engine] : undefined })),
   };
@@ -760,13 +922,40 @@ function writeTables(results) {
     const g = gridSummary(rows);
     L.push(`| ${b.index} | ${b.label} | ${rows[0].onsetDepthDb} | ${g.lengthsExact}/${g.jobs} | ${g.probeMaxAbsMs} | ${g.realMaxAbsMs ?? 'not scored'} | ${g.probeShiftMaxAbsCents} | ${g.realShiftMeasured}/${g.realShiftOf}, ${g.realShiftMaxAbsCents ?? '-'} |`);
   }
+  if (results.appJobs) L.push('', ...appJobsTable(results.appJobs));
   L.push('', fmtMatrixTable(results.speedNode, 'Speed matrix, Node ' + process.version));
   if (results.browser && results.browser.matrix) L.push('', fmtMatrixTable(results.browser.matrix, 'Speed matrix, Chrome module worker (time inside the worker)'));
   fs.writeFileSync(path.join(OUT, 'trial-tables.md'), `${L.join('\n')}\n`);
 }
 
 function stripSamples(rows) {
-  return rows.map(({ samples, ...rest }) => rest);
+  return rows.map(({ samples, zeroTailSamples, ...rest }) => rest);
+}
+
+function stripApp(app) {
+  return app && app.map(({ samples, jobs, ...rest }) => ({ ...rest, jobs: stripSamples(jobs) }));
+}
+
+function appJobsTable(app) {
+  const L = ['### App jobs: clip_c1 on Hyrule Castle (core/renderPlan + renderLengths, preview quality)', '',
+    '| Scenario | Syllable | body in ms | body out ms | stretch | shift st | length exact | capped | render ms (ratio) | audible to ms (ideal) | zero tail: audible to ms | t90 % (ideal) |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'];
+  for (const sc of app) {
+    for (const j of sc.jobs) {
+      L.push(`| ${sc.scenario} | ${j.syllableId} ${j.label} | ${j.bodyInMs} | ${j.bodyOutMs} | ${j.stretch} | ${j.shift} | ${j.lengthExact ? 'yes' : 'NO'} | ${j.capped ? 'yes' : 'no'} | ${j.renderMs} (${j.renderRatio}) | ${j.audibleEndMs} (${j.idealAudibleEndMs}) | ${j.zeroTailAudibleEndMs ?? '-'} | ${Math.round(100 * j.t90)} (${Math.round(100 * j.idealT90)}) |`);
+    }
+  }
+  return L;
+}
+
+function logAppJobs(log, app) {
+  if (!app) { log('App jobs: skipped (fixtures/hyrule_castle.song.json or clip_c1.json missing)'); return; }
+  for (const sc of app) {
+    log(`App jobs, ${sc.scenario} (${sc.title}):`);
+    for (const j of sc.jobs) {
+      log(`  ${(j.syllableId + ' ' + j.label).padEnd(11)} body ${String(j.bodyInMs).padStart(5)} -> ${String(j.bodyOutMs).padStart(6)} ms (${String(j.stretch).padStart(5)}x, ${j.shift} st) length ${j.lengthExact ? 'exact' : 'WRONG'}${j.capped ? ' CAPPED' : ''}, ${j.renderMs} ms (${j.renderRatio}), audible to ${j.audibleEndMs} ms (ideal ${j.idealAudibleEndMs}${j.zeroTailAudibleEndMs != null ? `, zero tail ${j.zeroTailAudibleEndMs}` : ''})`);
+    }
+  }
 }
 
 async function main(argv) {
@@ -780,9 +969,10 @@ async function main(argv) {
   fs.mkdirSync(OUT, { recursive: true });
   const { sampleRate: sr, channels } = readWav(fs.readFileSync(clipPath));
   const mono = channels[0];
-  const slices = sliceSyllables(mono, sr);
+  const table = loadTrialSyllables();
+  const slices = sliceSyllables(mono, sr, table.syllables);
   const boundaries = boundaryReport(slices, sr);
-  console.log('Syllables (clip1.wav):');
+  console.log(`Syllables (clip1.wav, from ${table.source}):`);
   for (const b of boundaries) console.log(`  #${b.index} ${b.label.padEnd(6)} ${b.start.toFixed(3)}-${b.end.toFixed(3)} (${b.durMs} ms) anchor ${b.anchor.toFixed(3)} detector ${b.detectorAnchor.toFixed(3)} prior ${b.prior ?? '-'} f0 ${b.f0Hz} Hz`);
   if (has('--boundaries')) return;
 
@@ -800,8 +990,27 @@ async function main(argv) {
   const phase = (name, fn) => { const before = engineLog.length; const r = fn(); logByPhase[name] = engineLog.length - before; return r; };
   const grid = phase('export grid (R3 finer)', () => renderGrid(rb, slices, sr, { quality: 'export', write: true }));
   log(`Rendered ${grid.length} listening renders to ${path.relative(ROOT, OUT)}`);
-  const sheet = writeListeningSheet(slices, grid, sr);
+  const before = engineLog.length;
+  const app = await appJobs(rb, mono, sr, { write: true });
+  logByPhase['app jobs'] = engineLog.length - before;
+  logAppJobs(log, app);
+  const sheet = writeListeningSheet(slices, grid, sr, app, table.source);
   log(`Listening sheet: ${sheet.seconds.toFixed(1)} s, ${sheet.items} items, ${sheet.mp3}`);
+  if (has('--sheet')) {
+    // Listening material only: trial-results.json and trial-tables.md (the
+    // timing and anchor tables) are left as the last full run wrote them.
+    console.log = log;
+    const summary = gridSummary(grid);
+    const res = {
+      date: new Date().toISOString(), node: process.version, syllableSource: table.source, boundaries,
+      engineLogByPhase: logByPhase, summary, grid: stripSamples(grid), appJobs: stripApp(app), listeningSheet: sheet,
+    };
+    fs.writeFileSync(path.join(OUT, 'listening-results.json'), JSON.stringify(res, null, 2));
+    log(`Export grid: lengths exact ${summary.lengthsExact}/${summary.jobs}; probe anchor max ${summary.probeMaxAbsMs} ms; real anchor max ${summary.realMaxAbsMs} ms; probe shift max ${summary.probeShiftMaxAbsCents} cents; engine log lines ${JSON.stringify(logByPhase)}`);
+    log(`Wrote ${path.relative(ROOT, path.join(OUT, 'listening-results.json'))} in ${round((performance.now() - t0) / 1000, 1)} s`);
+    rb.dispose();
+    return;
+  }
   const anchors = {};
   for (const [name, cfg] of ANCHOR_CONFIGS) anchors[name] = phase(`anchor grid: ${name}`, () => anchorGridFor(rb, slices, sr, cfg));
   for (const [k, a] of Object.entries(anchors)) log(`Anchor error ${k}: probe max ${a.probeMaxAbsMs} ms (median ${a.probeMedianAbsMs}), real max ${a.realMaxAbsMs} ms`);
@@ -823,7 +1032,7 @@ async function main(argv) {
     engine: { compileMs: rb.timings.compileMs, instantiateMs: rb.timings.instantiateMs, pitchMaxTerm: PITCH_MAX_TERM, wasmMemoryBytes: { beforeMatrix: memBefore, afterMatrix: rb.memoryBytes } },
     engineLogLines: engineLog.length, engineLogByPhase: logByPhase,
     engineLogDistinct: [...new Set(engineLog)].slice(0, 20),
-    boundaries, grid: stripSamples(grid), listeningSheet: sheet,
+    syllableSource: table.source, boundaries, grid: stripSamples(grid), appJobs: stripApp(app), listeningSheet: sheet,
     anchorByEngine: Object.fromEntries(Object.entries(anchors).map(([k, a]) => [k, { ...a, rows: stripSamples(a.rows) }])),
     reuseCorrectness: reuse,
     speedNode,
@@ -834,7 +1043,7 @@ async function main(argv) {
 
   if (has('--browser')) {
     log('Running the Chrome worker trial...');
-    results.browser = await runBrowser({ port: Number(val('--port', 8131)), headed: has('--headed'), nodeRows: grid, reps, invalid });
+    results.browser = await runBrowser({ port: Number(val('--port', 8131)), headed: has('--headed'), nodeRows: grid, reps, invalid, syllables: table.syllables });
     fs.writeFileSync(path.join(OUT, 'browser-results.json'), JSON.stringify(results.browser, null, 2));
     const b = results.browser;
     log(`Chrome: ready ${JSON.stringify(b.ready && b.ready.map((r) => r.info ? { compileMs: round(r.info.compileMs, 1), readyMs: round(r.info.readyMs, 1), coi: r.info.crossOriginIsolated } : r))}`);

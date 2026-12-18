@@ -96,7 +96,8 @@ test('song.json shape: fields, rounding, hash prefix, source', () => {
 test('chords map by bar index to whole beats and spell with the key', () => {
   const song = exportSongJson(fakeResult(), { ...META, durationS: 21.29 });
   // F major prefers flats: pitch class 10 is Bb, not A#.
-  assert.deepEqual(song.key, { tonic: 'F', scale: 'major', confidence: 0.9 });
+  // No pitch evidence given: the vendored confidence in both fields.
+  assert.deepEqual(song.key, { tonic: 'F', scale: 'major', confidence: 0.9, mode_confidence: 0.9 });
   const [pick, b1, b2, b3] = song.chords;
   // The pickup window (0..1300 ms, two beats) gets its own chord.
   assert.deepEqual([pick.start_beat, pick.end_beat, pick.root, pick.quality], [0, 2, 'F', 'maj']);
@@ -228,6 +229,21 @@ test('beats a fitted grid pushes before 0 s or past the end are dropped, positio
   new BeatGrid(late.beats);
 });
 
+test('a first beat the fit moved a hair before 0 s is kept at 0 s, with its downbeat', () => {
+  const r = fakeResult({ firstBarMs: 0 });
+  const base = beatsFromResult(r, 21.29);
+  assert.equal(base.times[0], 0);
+  // The drift correction's window offset (-0.0016 beat at 60 BPM was -1.6 ms).
+  const moved = base.times.map((t) => t - 0.0016);
+  const song = exportSongJson(r, { ...META, durationS: 21.29, refinedBeatTimes: moved });
+  assert.equal(song.beats.length, base.times.length);
+  assert.deepEqual(song.beats[0], { t: 0, downbeat: true });
+  assert.equal(song.beats[1].t, Math.round((base.times[1] - 0.0016) * 1e5) / 1e5);
+  // Past the refinement radius it is still dropped.
+  const far = exportSongJson(r, { ...META, durationS: 21.29, refinedBeatTimes: base.times.map((t) => t - 0.04) });
+  assert.equal(far.beats.length, base.times.length - 1);
+});
+
 test('melody: Role.MELODY events become notes in beats on the final grid', () => {
   const melody = [
     { tMs: 1300, durMs: 500, pitch: 65, role: 'MELODY', pitchConfidence: 0.81234 },
@@ -240,4 +256,40 @@ test('melody: Role.MELODY events become notes in beats on the final grid', () =>
     { start_beat: 2, end_beat: 3, midi: 65, confidence: 0.812 },
     { start_beat: 3.5, end_beat: 4, midi: 67, confidence: 0.2 },
   ]);
+});
+
+test('melody correction: one line, a note ends where the next starts, no slivers, nothing before beat 0', () => {
+  // 120 BPM from 1.3 s (beat 2 at 1300 ms; 500 ms a beat). midio-style
+  // sustains: every note held for 1.6 s, so they overlap several deep.
+  const ev = (tMs, pitch, c = 0.8, durMs = 1600) => ({ tMs, durMs, pitch, role: 'MELODY', pitchConfidence: c });
+  const melody = [
+    ev(200, 60),          // starts before beat 0 (beat 0 is at 300 ms)
+    ev(1300, 62), ev(1300, 74, 0.5), ev(1310, 65, 0.9), // one onset, three notes: the most confident wins
+    ev(1800, 67),
+    ev(1815, 55, 0.3, 10), // a 10 ms blip: shorter than 1/16 beat
+    ev(2300, 69), ev(2310, 71), // 10 ms apart: one onset, equal confidence, the higher wins
+    ev(2800, 72, 0.8, 200),
+  ];
+  const song = exportSongJson(fakeResult({ melody }), { ...META, durationS: 21.29 });
+  const m = song.melody;
+  assert.deepEqual(m.map((n) => [n.start_beat, n.end_beat, n.midi]), [
+    [0, 2, 60], [2, 3, 65], [3, 4, 67], [4, 5, 71], [5, 5.4, 72],
+  ]);
+  for (let i = 1; i < m.length; i++) assert.ok(m[i].start_beat >= m[i - 1].end_beat, `note ${i} overlaps`);
+  for (const n of m) assert.ok(n.end_beat - n.start_beat >= 1 / 16 && n.start_beat >= 0);
+});
+
+test('regression: key regions end with the chords, not at a bar that fell past the audio', () => {
+  const r = fakeResult({ firstBarMs: 1300 });
+  const base = beatsFromResult(r, 21.29);
+  // Pushed a whole bar late: the last bar's beats fall past the end.
+  const later = exportSongJson(r, { ...META, durationS: 21.29, refinedBeatTimes: base.times.map((t) => t + 2) });
+  const lastPos = later.beats.length - 1;
+  const chordEnd = Math.max(...later.chords.map((c) => c.end_beat));
+  assert.ok(later.key_regions.every((k) => k.end_beat <= chordEnd), JSON.stringify(later.key_regions));
+  // The last beat is still inside a region.
+  assert.ok(later.key_regions.some((k) => k.start_beat <= lastPos && lastPos < k.end_beat));
+  // Unshifted, the region ends at the last chord's end too.
+  const song = exportSongJson(r, { ...META, durationS: 21.29 });
+  assert.equal(song.key_regions.at(-1).end_beat, song.chords.at(-1).end_beat);
 });

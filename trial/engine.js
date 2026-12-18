@@ -7,7 +7,8 @@
 //   - the 72-job listening grid with a hash per render, compared bit for bit
 //     with the Node renders by tools/engine-trial.mjs;
 //   - the speed matrix, timed inside the worker and end to end;
-//   - a priority check: 'now' jobs queued behind a burst of 'ahead' jobs;
+//   - a priority check: 'now' jobs queued behind a burst of 'ahead' jobs, one
+//     at a time and two at once;
 //   - in-flight de-duplication and per-worker engine statistics.
 // The trial settings come from /out/engine/trial-config.json, which
 // tools/engine-trial.mjs writes before opening this page. Without it the page
@@ -229,6 +230,19 @@ async function runTrial(config) {
       aheadWaitMsMax: round(Math.max(...aheadInfos.map((i) => i.waitMs))),
     };
     log(`priority: 'now' waits ${nowResults.map((r) => r.waitMs).join(', ')} ms behind ${nowResults.map((r) => r.aheadQueuedAtSubmit).join('/')} queued 'ahead' jobs (ahead jobs take ~${result.priority.aheadWorkerMsMedian} ms each, waited up to ${result.priority.aheadWaitMsMax} ms)`);
+
+    // The jobs above go one at a time. A placement changes two entries (the new
+    // one and the one whose slot it closes), so two 'now' jobs arrive together:
+    // with 3 workers both must start at once while 'ahead' work is running.
+    const burst = [];
+    for (let k = 0; k < 12; k++) burst.push(client.prefetch(gridJob(slices[k % slices.length], sr, 2 + 0.41 * k, 2.2)));
+    await tick();
+    const pair = [gridJob(slices[3], sr, -3.25, 1.6), gridJob(slices[5], sr, 5.5, 2.4)];
+    const aheadRunning = client._aheadRunning;
+    await Promise.all(pair.map((j) => client.render(j)));
+    result.priority.concurrentNow = { aheadRunningAtSubmit: aheadRunning, waitMs: pair.map((j) => round(infos.get(fitJobKey(j)).waitMs)) };
+    await Promise.allSettled(burst);
+    log(`priority: two 'now' jobs at once wait ${result.priority.concurrentNow.waitMs.join(', ')} ms with ${aheadRunning} 'ahead' render(s) running (pool ${client.poolSize}, aheadLimit ${client.aheadLimit})`);
   }
 
   const engineLogCount = async () => (await client.workerStats()).reduce((a, w) => a + (w.engineLogCount || 0), 0);

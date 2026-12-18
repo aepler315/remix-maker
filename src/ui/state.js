@@ -17,7 +17,10 @@
 //   bed       (null)            the bed audio changed
 //   screen    ({ name })        the visible screen changed
 //   plan      (plan)            the render plan was recomputed
-//   saved     ({ at })          autosave finished
+//   saving    ({ id })          a save started (id: the folder being written)
+//   saved     ({ at, id })      a save finished; id may be a project that is no longer open
+//   savefailed({ error, id, name }) a save failed (the open project stays dirty)
+//   closed    (null)            the open project was closed (deleted, or home)
 
 import { BeatGrid } from '../core/grid.js';
 import { parseProject, serializeProject, clipIdOf } from '../core/project.js';
@@ -28,6 +31,19 @@ import { midiMelody } from '../analysis/midi.js';
 
 const PERSISTED = new Set(['song', 'clips', 'events', 'session', 'project', 'mix', 'bed']);
 const AUTOSAVE_MS = 1200;
+// The debounce alone never fires while the user keeps placing on the beat
+// (a key every 0.5-0.9 s); a crash would then lose the whole run. A save at
+// most this long after the first unsaved change bounds the loss. A save
+// rewrites only project.json (16-21 ms with 2,800 events).
+const AUTOSAVE_MAX_WAIT_MS = 4000;
+// A failed autosave retries on its own after these delays (the last repeats),
+// so storage that recovers is caught up without another edit.
+const SAVE_RETRY_MS = [2000, 5000, 15000];
+const JOURNAL_PREFIX = 'remix-maker:journal:';
+
+function defaultJournalStorage() {
+  try { return globalThis.localStorage || null; } catch { return null; }
+}
 
 export class AppState extends EventTarget {
   constructor() {
@@ -56,6 +72,27 @@ export class AppState extends EventTarget {
     this._melody = undefined;
     this._saveTimer = null;
     this.dirty = false;
+    /** True while a save is in flight. */
+    this.saving = false;
+    /** The last save error, cleared by the next successful save. */
+    this.saveError = null;
+    // Bumped by every change: a save only clears `dirty` when nothing
+    // changed while it was writing.
+    this._rev = 0;
+    this._saveChain = Promise.resolve();
+    /** Autosave idle debounce and its maximum wait (ms); instance fields so tests can shorten them. */
+    this.autosaveMs = AUTOSAVE_MS;
+    this.autosaveMaxWaitMs = AUTOSAVE_MAX_WAIT_MS;
+    // When the oldest change not yet in a save snapshot was made (null: none).
+    this._dirtySince = null;
+    /** Retry delays after a failed save (ms); an instance field so tests can shorten it. */
+    this.saveRetryMs = SAVE_RETRY_MS;
+    this._saveFailures = 0;
+    /**
+     * Synchronous key-value storage for the unload journal (localStorage in
+     * the browser); tests pass a stand-in, null disables it.
+     */
+    this.journalStorage = defaultJournalStorage();
   }
 
   emit(type, detail = null) {
@@ -77,8 +114,12 @@ export class AppState extends EventTarget {
   /**
    * Install a whole project. clips: [{ json, buffer }]. Builds the grid and
    * the placement loop (restoring project.session) and emits `loaded`.
+   * Unsaved edits of the project it replaces are written first: saveNow
+   * snapshots synchronously, so no caller (a create finishing in the
+   * background, an e2e seed) can drop them.
    */
   load({ folder, files = {}, song, clips, project, songBuffer, bedBuffer = null, midi = null }) {
+    if (this.dirty && this.folder && this.services.store) this.saveNow().catch(() => {});
     this.folder = folder;
     this.files = { ...files };
     this.song = song;
@@ -91,8 +132,41 @@ export class AppState extends EventTarget {
     this._rebuildLoop();
     this._plan = null;
     this._melody = undefined;
+    clearTimeout(this._saveTimer);
+    this._saveTimer = null;
+    this._saveFailures = 0;
+    this._dirtySince = null;
     this.dirty = false;
+    this.saveError = null;
+    this.view = { ...this.view, section: 0 };
     this.emit('loaded');
+  }
+
+  /**
+   * Forget the open project (after deleting it, or to start another). A
+   * pending autosave is cancelled, so a deleted project is never written back.
+   */
+  close() {
+    clearTimeout(this._saveTimer);
+    this._saveTimer = null;
+    this._saveFailures = 0;
+    this.folder = null;
+    this.files = {};
+    this.song = null;
+    this.grid = null;
+    this.songBuffer = null;
+    this.bedBuffer = null;
+    this.clips = [];
+    this.project = null;
+    this.loop = null;
+    this.midi = null;
+    this._plan = null;
+    this._melody = undefined;
+    this._dirtySince = null;
+    this.dirty = false;
+    this.saveError = null;
+    this.view = { screen: this.view.screen, section: 0 };
+    this.dispatchEvent(new CustomEvent('closed', { detail: null }));
   }
 
   _rebuildLoop() {
@@ -168,9 +242,15 @@ export class AppState extends EventTarget {
    * mapPos re-maps every beat position in the song (sections, chords, key
    * regions, melody) and in the project (events, cursor) so nothing moves
    * musically. Identity maps skip the work.
+   *
+   * The loop is rebuilt, which drops its undo history, on purpose: history
+   * entries hold positions from before the remap, so undoing one afterwards
+   * would remove whatever now sits at the old position. The grid screen keeps
+   * its own undo stack for grid edits, and its remapWith() relies on this
+   * rebuild to drop the 'grid remap' edit it makes just before.
    */
   applyGridEdit({ beats, mapPos = null }, reason = 'grid') {
-    const map = mapPos && !isIdentity(mapPos) ? mapPos : null;
+    const map = mapPos && !isIdentity(mapPos, this._gridProbePoints()) ? mapPos : null;
     if (map) {
       const span = (o) => ({ ...o, start_beat: map(o.start_beat), end_beat: map(o.end_beat) });
       this.song.sections = this.song.sections.map(span);
@@ -188,25 +268,64 @@ export class AppState extends EventTarget {
     if (map) this.emit('events', { added: [], removed: [], audition: null, message: 'grid remapped' });
   }
 
+  /** Every position applyGridEdit's map could move. */
+  _gridProbePoints() {
+    const pts = [0];
+    for (const e of this.project?.events || []) pts.push(e.pos);
+    if (this.project?.session) pts.push(this.project.session.cursor ?? 0);
+    for (const k of ['sections', 'chords', 'melody', 'key_regions']) {
+      for (const o of this.song?.[k] || []) pts.push(o.start_beat, o.end_beat);
+    }
+    return pts;
+  }
+
+  /** Change the section the editor shows. Emits 'view', so the renderer
+   *  re-prioritises the current and next section at once. */
+  setViewSection(index) {
+    if (this.view.section === index) return;
+    this.view.section = index;
+    this.emit('view', { section: index });
+  }
+
+  /**
+   * Set one song.json field. New beats or sections only change what the loop
+   * reports against: positions are in beats, so the undo history stays valid
+   * and is kept. (applyGridEdit, setClipJson and addClip still rebuild the
+   * loop and drop the history; see their comments.)
+   */
   setSongField(key, value) {
     this.song[key] = value;
     if (key === 'beats') this.grid = new BeatGrid(value);
-    if (key === 'beats' || key === 'sections') this._rebuildLoop();
+    if ((key === 'beats' || key === 'sections') && this.loop) this.loop.setGrid(this.grid, this.song.sections);
     this.emit('song', { reason: key });
   }
 
   // ---- Clips -------------------------------------------------------------
 
-  /** Replace one clip's json (slice editor). Keeps the decoded audio. */
+  /**
+   * Replace one clip's json (slice editor). Keeps the decoded audio.
+   * A slice edit that keeps every syllable id (moved cuts or anchors, new
+   * labels) keeps the undo history. One that renumbers the syllables
+   * rebuilds the loop and drops it: older entries name syllables that no
+   * longer exist, and the clips screen relies on the rebuild to drop its
+   * 'Follow renumbered slices' edit.
+   */
   setClipJson(json) {
     const c = this.clipById(json.id);
     if (!c) throw new Error(`No clip ${json.id}`);
+    const sameIds = sameSyllableIds(c.json, json);
     c.json = json;
-    this._rebuildLoop();
+    if (sameIds && this.loop) this.loop.setClips(this.clipJsons);
+    else this._rebuildLoop();
     this.emit('clips', { clipId: json.id });
   }
 
-  /** Add a decoded clip with its (possibly empty) json; it gets the next voice. */
+  /**
+   * Add a decoded clip with its (possibly empty) json; it gets the next voice.
+   * The loop is rebuilt and its history dropped: an undo would restore
+   * voice and pointer maps from before the clip existed, and the new clip
+   * would fall back to voice 1 and overwrite clip 1's placements.
+   */
   addClip({ json, buffer, file = null, fileName = null }) {
     this.clips.push({ json, buffer, mono: monoOf(buffer) });
     if (file && fileName) this.files[fileName] = file;
@@ -236,27 +355,57 @@ export class AppState extends EventTarget {
   }
 
   setMidi(midi) {
+    const prev = this.midi?.name;
     this.midi = midi;
     if (midi?.name && midi.file) this.files[midi.name] = midi.file;
+    // A replaced MIDI leaves the folder (and the zip) with it, unless the song
+    // or a clip happens to use the same file name.
+    if (prev && prev !== midi?.name && prev !== this.song?.audio
+        && !this.clips.some((c) => c.json.audio === prev)) delete this.files[prev];
     this.emit('project', { key: 'midi' });
   }
 
   setMix(patch) {
+    const bedBefore = this.bedOrSong;
     Object.assign(this.project.mix, patch);
+    // Switching mix.bed between 'song' and 'file' swaps the backing audio.
+    if (this.bedOrSong !== bedBefore) this.emit('bed');
     this.emit('mix', this.project.mix);
   }
 
-  setBed(buffer, { fileName = null, file = null } = {}) {
+  /**
+   * Load (or clear, with null) the instrumental bed. `stems` lists every
+   * file summed into it ([{ fileName, file }]); a single file can be given as
+   * fileName/file. mix.bed_file names the first file and mix.bed_files (an
+   * addition to project.json) all of them, so a multi-stem bed reopens
+   * as the same sum.
+   */
+  setBed(buffer, { fileName = null, file = null, stems = null } = {}) {
+    const list = stems?.length ? stems : (fileName ? [{ fileName, file }] : []);
     this.bedBuffer = buffer;
-    if (file && fileName) this.files[fileName] = file;
+    for (const s of list) if (s.file && s.fileName) this.files[s.fileName] = s.file;
+    // Files of a replaced bed leave the folder with it.
+    const old = new Set([...(this.project.mix.bed_files || []), this.project.mix.bed_file].filter(Boolean));
+    for (const s of list) old.delete(s.fileName);
+    for (const f of old) if (!this._fileInUse(f)) delete this.files[f];
     this.project.mix.bed = buffer ? 'file' : 'song';
-    this.project.mix.bed_file = buffer ? fileName : null;
+    this.project.mix.bed_file = buffer ? (list[0]?.fileName ?? null) : null;
+    this.project.mix.bed_files = buffer && list.length ? list.map((s) => s.fileName) : null;
     this.emit('bed');
     this.emit('mix', this.project.mix);
   }
 
-  /** The buffer the mix uses as its backing. */
-  get bedOrSong() { return this.bedBuffer || this.songBuffer; }
+  _fileInUse(name) {
+    return name === this.song?.audio || this.clips.some((c) => c.json.audio === name) || name === this.project?.melody?.file;
+  }
+
+  /** The buffer the mix uses as its backing: the loaded bed when mix.bed is
+   *  'file' (or unset), else the song. Switching back to the song keeps the
+   *  bed loaded. */
+  get bedOrSong() {
+    if (this.bedBuffer && this.project?.mix?.bed !== 'song') return this.bedBuffer;
+    return this.songBuffer;
+  }
 
   showScreen(name) {
     this.view.screen = name;
@@ -268,32 +417,194 @@ export class AppState extends EventTarget {
   /** The folder's text files, ready for ProjectStore.save / zip export. */
   textFiles() {
     if (this.loop) this.project.session = this.loop.toSession();
-    const out = {
-      'song.json': `${JSON.stringify(this.song, null, 1)}\n`,
-      'project.json': serializeProject(this.project),
-    };
-    for (const c of this.clips) out[`clip_${c.json.id}.json`] = `${JSON.stringify(c.json, null, 1)}\n`;
-    return out;
+    return folderTextFiles(this);
   }
 
+  /**
+   * Autosave: a save once edits pause for autosaveMs, and never later than
+   * autosaveMaxWaitMs after the first edit the store does not have yet.
+   */
   markDirty() {
     this.dirty = true;
+    this._rev++;
+    const now = Date.now();
+    if (this._dirtySince == null) this._dirtySince = now;
     if (!this.services.store || !this.folder) return;
     clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => this.saveNow().catch((e) => console.error('autosave failed', e)), AUTOSAVE_MS);
+    const delay = Math.min(this.autosaveMs, Math.max(0, this._dirtySince + this.autosaveMaxWaitMs - now));
+    // A failed autosave is reported through 'savefailed' (the shell shows it);
+    // the catch only keeps it from being an unhandled rejection.
+    this._saveTimer = setTimeout(() => this.saveNow().catch(() => {}), delay);
   }
 
-  async saveNow() {
-    if (!this.services.store || !this.folder) return;
+  /**
+   * Write the open project to the store now. Saves run one after another;
+   * `dirty` clears only if nothing changed while this one was writing.
+   */
+  saveNow() {
+    if (!this.services.store || !this.folder) return Promise.resolve();
     clearTimeout(this._saveTimer);
-    await this.services.store.save({ id: this.folder.id, name: this.folder.name, files: { ...this.files, ...this.textFiles() } });
-    this.dirty = false;
-    this.dispatchEvent(new CustomEvent('saved', { detail: { at: Date.now() } }));
+    this._saveTimer = null;
+    const folder = this.folder;
+    const rev = this._rev;
+    // Snapshot synchronously: the text is what the project is now.
+    const files = { ...this.files, ...this.textFiles() };
+    const snapshotAt = Date.now();
+    this._dirtySince = null;
+    const store = this.services.store;
+    // A save of a project that was closed or replaced meanwhile (load()
+    // flushes the outgoing one) says nothing about the open one's state. By
+    // id: rename() swaps the folder object.
+    const stillOpen = () => this.folder?.id === folder.id;
+    const run = async () => {
+      this.saving = true;
+      this.dispatchEvent(new CustomEvent('saving', { detail: { id: folder.id } }));
+      try {
+        await store.save({ id: folder.id, name: folder.name, files, snapshotAt });
+      } catch (error) {
+        this.saving = false;
+        if (stillOpen()) {
+          this.saveError = error;
+          this._scheduleRetry();
+        }
+        console.warn('save failed:', error);
+        this.dispatchEvent(new CustomEvent('savefailed', { detail: { error, id: folder.id, name: folder.name } }));
+        throw error;
+      }
+      this.saving = false;
+      if (stillOpen()) {
+        this.saveError = null;
+        this._saveFailures = 0;
+        if (this._rev === rev) {
+          this.dirty = false;
+          this.dropJournal(folder.id);
+        }
+      } else {
+        // The flush of a project no longer open wrote its last state.
+        this.dropJournal(folder.id);
+      }
+      // Always sent: the status and the home list re-render from the state.
+      this.dispatchEvent(new CustomEvent('saved', { detail: { at: Date.now(), id: folder.id } }));
+    };
+    const p = this._saveChain.then(run, run);
+    this._saveChain = p.catch(() => {});
+    return p;
+  }
+
+  /**
+   * After a failed save of the open project: try again later with backoff.
+   * The retry lives on _saveTimer, so an edit (markDirty) or saveNow
+   * replaces it, and load()/close() cancel it.
+   */
+  _scheduleRetry() {
+    if (!this.dirty) this.dirty = true;
+    if (this._dirtySince == null) this._dirtySince = Date.now();
+    const steps = this.saveRetryMs;
+    if (!steps?.length) return;
+    const delay = steps[Math.min(this._saveFailures, steps.length - 1)];
+    this._saveFailures++;
+    clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => this.saveNow().catch(() => {}), delay);
+  }
+
+  // ---- Unload journal --------------------------------------------------------
+
+  /**
+   * Write the open project's text files to the synchronous journal. Called
+   * at unload, where an IndexedDB save may never commit; openProject replays
+   * it. Returns false when there is nothing to write to or the write failed
+   * (quota): the caller then keeps the leave prompt.
+   */
+  writeJournal() {
+    const ls = this.journalStorage;
+    if (!ls || !this.folder || !this.isOpen) return false;
+    try {
+      ls.setItem(JOURNAL_PREFIX + this.folder.id, JSON.stringify({ at: Date.now(), files: this.textFiles() }));
+      return true;
+    } catch (e) {
+      console.warn('journal write failed:', e);
+      return false;
+    }
+  }
+
+  /** The journal of a project ({ at, files }) or null. */
+  readJournal(id) {
+    const ls = this.journalStorage;
+    if (!ls || !id) return null;
+    try {
+      const raw = ls.getItem(JOURNAL_PREFIX + id);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+
+  /** Forget a project's journal (its store copy caught up, or it was deleted). */
+  dropJournal(id) {
+    const ls = this.journalStorage;
+    if (!ls || !id) return;
+    try { ls.removeItem(JOURNAL_PREFIX + id); } catch { /* unavailable */ }
+  }
+
+  /** Rename the open project (the store's name; no file changes). */
+  async rename(name) {
+    const n = String(name || '').trim();
+    if (!n || !this.folder) return;
+    this.folder = { ...this.folder, name: n };
+    await this.services.store?.setMeta(this.folder.id, { name: n });
+    this.dispatchEvent(new CustomEvent('renamed', { detail: { name: n } }));
   }
 }
 
-function isIdentity(map) {
-  return map.identity === true || [0, 1.5, 7.25, 100].every((p) => Math.abs(map(p) - p) < 1e-9);
+/**
+ * Lay an unload journal's text files over a stored folder (in place), when
+ * the journal is newer than the store's last committed snapshot. Text files
+ * the journal lacks were dropped after that save (a removed clip). Audio
+ * added after the last save cannot be journaled; the open warns about it
+ * like any missing file.
+ * By snapshot time, not presence: a journal kept because edits landed while
+ * a save was writing can be older than a later save that did commit, and
+ * replaying it would undo that save.
+ * @param {{ files: Record<string, string|Blob>, meta?: { snapshotAt?: number, updatedAt?: number }, missing?: string[] }} folder
+ * @param {{ at: number, files: Record<string, string> } | null} journal
+ * @returns {boolean} whether it was replayed
+ */
+export function applyJournal(folder, journal) {
+  if (!journal?.files || typeof journal.files['project.json'] !== 'string' || !Number.isFinite(journal.at)) return false;
+  const storedAt = folder.meta?.snapshotAt ?? folder.meta?.updatedAt ?? 0;
+  // Equal times: the same snapshot (the unload path journals, then saves).
+  if (journal.at < storedAt) return false;
+  for (const [n, v] of Object.entries(folder.files)) if (typeof v === 'string' && !(n in journal.files)) delete folder.files[n];
+  for (const [n, v] of Object.entries(journal.files)) if (typeof v === 'string') folder.files[n] = v;
+  folder.missing = (folder.missing || []).filter((n) => !(n in journal.files));
+  return true;
+}
+
+/**
+ * The text files of a project folder (song.json, project.json, clip_<id>.json)
+ * from { song, project, clips: [{ json }] }: what AppState.textFiles() saves,
+ * for a project that is not loaded yet (a create stores it before opening it).
+ */
+export function folderTextFiles({ song, project, clips }) {
+  const out = {
+    'song.json': `${JSON.stringify(song, null, 1)}\n`,
+    'project.json': serializeProject(project),
+  };
+  for (const c of clips) out[`clip_${c.json.id}.json`] = `${JSON.stringify(c.json, null, 1)}\n`;
+  return out;
+}
+
+function sameSyllableIds(a, b) {
+  const x = a?.syllables || [], y = b?.syllables || [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) if (x[i].id !== y[i].id) return false;
+  return true;
+}
+
+/** True when the map moves none of the given positions (every one it could
+ *  move: events, cursor and span ends), or declares itself the identity. */
+function isIdentity(map, points) {
+  if (map.identity === true) return true;
+  for (const p of points) if (Math.abs(map(p) - p) >= 1e-9) return false;
+  return true;
 }
 
 /** Channel average of an AudioBuffer (or AudioBuffer-like) as one Float32Array. */

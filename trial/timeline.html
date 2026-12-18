@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Remix Maker: timeline trial</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../src/ui/styles.css">
+  <style>
+    body { overflow: hidden; }
+    #trial { display: grid; grid-template-rows: auto auto 1fr auto; height: 100vh; gap: 0; }
+    #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+    #bar .sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 4px; }
+    #bar h1 { font-size: 14px; margin-right: 8px; }
+    #readout { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 6px 12px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); min-height: 29px; }
+    #readout b { color: var(--text); font-weight: 600; }
+    #host { min-height: 0; position: relative; margin: 10px 12px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    #help { padding: 6px 12px 10px; color: var(--faint); font-size: 12px; }
+    #status.err { color: var(--bad); }
+  </style>
+</head>
+<body>
+  <div id="trial">
+    <div id="bar">
+      <h1>Timeline trial</h1>
+      <button class="btn small" id="all" title="Z">Whole song</button>
+      <button class="btn small" id="prev" title="PageUp">◀ Sections</button>
+      <button class="btn small" id="next" title="PageDown">Sections ▶</button>
+      <button class="btn small" id="beat">Beat zoom</button>
+      <button class="btn small" id="sample">Sample level</button>
+      <span class="sep"></span>
+      <button class="btn small" id="subLess" title="Alt+wheel down">Sub −</button>
+      <button class="btn small" id="subMore" title="Alt+wheel up">Sub +</button>
+      <button class="btn small active" id="notes">Melody notes</button>
+      <button class="btn small active" id="lanes">Lanes</button>
+      <span class="sep"></span>
+      <label class="muted" style="font-size:12px">Follow
+        <select id="follow"><option value="page">page</option><option value="center">center</option><option value="">off</option></select>
+      </label>
+      <button class="btn small primary" id="play" title="Space">Play</button>
+      <span class="spacer"></span>
+      <span id="status" class="muted">loading…</span>
+    </div>
+    <div id="readout" class="tabular"></div>
+    <div id="host"></div>
+    <div id="help">Wheel zooms about the mouse · Shift+wheel or drag pans · click a beat line for beat zoom (one beat either side, subdivision lines) · in beat zoom the wheel changes the subdivision (Ctrl+wheel still zooms) and a click selects a line · Alt+drag places freely · click a section chip to show it · Esc leaves beat zoom · Z whole song</div>
+  </div>
+  <script type="module" src="./timeline.js"></script>
+</body>
+</html>

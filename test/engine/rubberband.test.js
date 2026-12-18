@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import {
   loadRubberBand, renderFit, shapeClip, fitJobKey, hashSamples, roundSemitones, rationalApprox, pitchScaleFor,
   resolveEngineConfig, engineOptions, ENGINE_PRESETS, PITCH_MAX_TERM, PROCESS_BLOCK, MAX_SEGMENT_RATIO,
+  MAX_ENGINE_SECONDS, ENGINE_FLOOR_SECONDS, MAX_TAIL_OVERHEAD, TAIL_EXTEND,
 } from '../../src/engine/rubberband.js';
-import { anchorProbe, probeAnchorErrMs, probeShiftErrCents, cents } from '../../tools/engine-trial.mjs';
+import { anchorProbe, probeAnchorErrMs, probeShiftErrCents, cents, f0Track, median } from '../../tools/engine-trial.mjs';
 
 const WASM = fileURLToPath(new URL('../../vendor/rubberband-wasm/rubberband.wasm', import.meta.url));
 const SR = 44100;
@@ -94,25 +95,156 @@ test('a body that ends within ~4096 samples of the clip end still stretches to f
           const err = probeAnchorErrMs(x, y, SR, n - bodyIn, bodyIn, bodyOut);
           assert.ok(Math.abs(err) <= 8, `anchor ${err} ms (n ${n} bodyIn ${bodyIn} x${r} st ${st})`);
         }
-        // The body really fills the output: the vowel is still sounding at 60-85% of the body
-        // (the probe itself fades out over its last 5 ms).
-        const tail = y.subarray(n - bodyIn + Math.round(0.6 * bodyOut), n - bodyIn + Math.round(0.85 * bodyOut));
-        assert.ok(Math.sqrt(tail.reduce((a, v) => a + v * v, 0) / tail.length) > 0.01, 'audible to the end');
+        // The body really fills the output: at 60-85% of the body the vowel still sounds at no
+        // less than half the level of the body's first half. (Review finding: the old absolute
+        // floor, RMS > 0.01, passed a body fading out over its second half: with the zero tail
+        // guard 8 of these 18 renders read below 0.5, the 1,024-sample body at 8x -7 st 0.22,
+        // and all 18 passed the floor.) The 256-sample body is mostly the
+        // probe's own 5 ms end ramp, so it keeps an audibility floor only.
+        const lead = n - bodyIn;
+        const late = rmsOf(y, lead + Math.round(0.6 * bodyOut), lead + Math.round(0.85 * bodyOut));
+        if (bodyIn >= 1024) {
+          const early = rmsOf(y, lead, lead + Math.round(0.5 * bodyOut));
+          assert.ok(late >= 0.5 * early, `60-85% of the body at ${(late / early).toFixed(2)} of its first half (n ${n} bodyIn ${bodyIn} x${r} st ${st})`);
+        } else {
+          assert.ok(late > 0.01, 'audible to the end');
+        }
       }
     }
   }
 });
 
-test('stretches beyond MAX_SEGMENT_RATIO render 64x and fill the rest with silence after a fade', async () => {
+/** RMS of y over [a, b). */
+function rmsOf(y, a, b) {
+  let s = 0;
+  for (let i = a; i < b; i++) s += y[i] * y[i];
+  return Math.sqrt(s / Math.max(1, b - a));
+}
+
+/** Level of 70-95% of the output body relative to its first half: ~0.87 for a faithful stretch of anchorProbe. */
+function tailLevel(y, leadIn, bodyOut) {
+  return rmsOf(y, leadIn + Math.round(0.7 * bodyOut), leadIn + Math.round(0.95 * bodyOut)) / rmsOf(y, leadIn, leadIn + Math.round(0.5 * bodyOut));
+}
+
+test('a stretched body keeps sounding to the end of its slot (padded and unpadded bodies, 3x to 19x)', async () => {
+  // Review finding: with a zero tail guard the engine faded short bodies out
+  // over the second half of their stretched length (30 ms at 8x: level 0.05);
+  // unpadded 100 ms bodies ended at 80-85% (0.47). anchorProbe's own 5 ms end
+  // ramp puts a faithful stretch at ~0.87 on the 30 ms body, ~0.95 on longer ones.
+  const rb = await rbPromise;
+  const lead = ms(30);
+  const worst = { level: Infinity };
+  for (const bodyMs of [30, 45, 60, 100, 128]) {
+    const bodyIn = ms(bodyMs);
+    const x = anchorProbe(lead + bodyIn, lead, SR);
+    for (const r of [3, 8, 19]) {
+      for (const st of [-7, 7]) {
+        const bodyOut = Math.round(bodyIn * r);
+        const y = renderFit(rb, job(x, lead, bodyOut, st));
+        assert.equal(y.length, lead + bodyOut);
+        const level = tailLevel(y, lead, bodyOut);
+        if (level < worst.level) Object.assign(worst, { level, bodyMs, r, st });
+        assert.ok(level >= 0.5, `body ${bodyMs} ms x${r} st ${st}: 70-95% of the body at ${level.toFixed(2)} of its first half`);
+      }
+    }
+  }
+  assert.ok(worst.level >= 0.5);
+});
+
+/** A steady 10-harmonic 200 Hz vowel after `leadMs` of quiet noise, with no end ramp. */
+function steadyVowel(leadMs, bodyMs, f0 = 200) {
+  const lead = ms(leadMs), n = lead + ms(bodyMs);
+  const x = new Float32Array(n);
+  let seed = 99;
+  for (let i = 0; i < n; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    if (i < lead) { x[i] = ((seed / 4294967296) - 0.5) * 0.035; continue; }
+    const t = (i - lead) / SR;
+    let v = 0;
+    for (let h = 1; h <= 10; h++) v += Math.sin(2 * Math.PI * f0 * h * t + 0.3 * h) / h;
+    x[i] = 0.12 * v * Math.min(1, (i - lead) / 44);
+  }
+  return x;
+}
+
+/** Median f0 error (cents) of 15 ms frames centred in [a, b) of y, against `target` Hz. */
+function f0ErrCents(y, a, b, target) {
+  const frames = f0Track(y.subarray(a, Math.min(y.length, b + 900)), SR, { fmin: 0.7 * target, fmax: 1.4 * target, frameMs: 15, hopMs: 5, threshold: 0.8 })
+    .filter((f) => f.t * SR <= b - a);
+  return frames.length ? median(frames.map((f) => cents(f.f0 / target))) : NaN;
+}
+
+test('a stretched voiced body keeps its pitch to the end (the tail extension continues the phase)', async () => {
+  // A back-and-forth mirror as the tail extension kept the level but reversed
+  // the phase advance, and R3 detuned the last 40 % of the body by 13-30
+  // cents at +7 st (100 ms at 8x: 17). The loop continues the phase: the end
+  // stays as close as the start.
+  const rb = await rbPromise;
+  const lead = ms(40);
+  for (const bodyMs of [60, 100, 200]) {
+    const x = steadyVowel(40, bodyMs);
+    const bodyIn = x.length - lead;
+    for (const r of [3, 8]) {
+      for (const st of [-7, 7]) {
+        const bodyOut = Math.round(bodyIn * r);
+        const y = renderFit(rb, job(x, lead, bodyOut, st, { quality: 'preview' }));
+        assert.equal(rb.lastRender.tail, 'loop');
+        const target = 200 * 2 ** (st / 12);
+        const end = f0ErrCents(y, lead + Math.round(0.6 * bodyOut), lead + bodyOut, target);
+        assert.ok(Math.abs(end) <= 6, `body ${bodyMs} ms x${r} st ${st}: last 40 % at ${end.toFixed(1)} cents`);
+        assert.ok(tailLevel(y, lead, bodyOut) >= 0.8, `body ${bodyMs} ms x${r} st ${st}: level ${tailLevel(y, lead, bodyOut).toFixed(2)}`);
+      }
+    }
+  }
+});
+
+test('a held short body fills its slot past the old 64x cap (37 ms body at 81x and 128x, no engine warnings); R3 limit at +24 st', async () => {
+  // Review finding: "of" (37 ms body) held for a bar is 81x; the old 64x cap
+  // filled the last 23% of the slot with silence.
+  const rb = await rbPromise;
+  const lead = ms(53), bodyIn = 1632;
+  const x = anchorProbe(lead + bodyIn, lead, SR);
+  const before = engineLines.length;
+  for (const [r, st] of [[81.2, 2.467], [128, -7]]) {
+    const bodyOut = Math.round(bodyIn * r);
+    const y = renderFit(rb, job(x, lead, bodyOut, st));
+    assert.equal(y.length, lead + bodyOut);
+    assert.equal(rb.lastRender.capped, false, `x${r} is not capped`);
+    assert.equal(rb.lastRender.produced, rb.lastRender.expected, `no shortfall at x${r}`);
+    const level = tailLevel(y, lead, bodyOut);
+    assert.ok(level >= 0.5, `x${r}: 70-95% of the body at ${level.toFixed(2)} of its first half`);
+    assert.ok(rmsOf(y, lead + bodyOut - ms(20), lead + bodyOut) > 0.01, `x${r}: still sounding in the last 20 ms`);
+  }
+  // Past R3's effective limit (time ratio x pitch scale 512) the render stops
+  // at MAX_SEGMENT_RATIO / scale instead of logging "results may be suspect".
+  const bodyOut = bodyIn * 200;
+  const y = renderFit(rb, job(x, lead, bodyOut, 24));
+  assert.equal(y.length, lead + bodyOut);
+  assert.equal(rb.lastRender.capped, true);
+  assert.equal(rb.lastRender.segOut, Math.floor((bodyIn * MAX_SEGMENT_RATIO) / 4));
+  assert.equal(rb.lastRender.produced, rb.lastRender.expected);
+  assert.deepEqual(engineLines.slice(before), [], 'no RubberBand log lines');
+});
+
+test('a near-empty body stops at the engine budget and fills the rest with silence after a fade', async () => {
   const rb = await rbPromise;
   const n = 4410, bodyIn = 100;
   const x = anchorProbe(n, n - bodyIn, SR);
-  const y = renderFit(rb, job(x, n - bodyIn, 20000, 3));
-  assert.equal(y.length, n - bodyIn + 20000);
-  assert.equal(rb.lastRender.capped, true);
-  const end = n - bodyIn + bodyIn * MAX_SEGMENT_RATIO;
+  const bodyOut = 20000;
+  const y = renderFit(rb, job(x, n - bodyIn, bodyOut, 3));
+  assert.equal(y.length, n - bodyIn + bodyOut);
+  const lr = rb.lastRender;
+  assert.equal(lr.capped, true);
+  assert.equal(lr.produced, lr.expected);
+  // The budget: MAX_TAIL_OVERHEAD x the requested output, at least the floor, at most the ceiling.
+  const budget = Math.min(MAX_ENGINE_SECONDS * SR, Math.max(ENGINE_FLOOR_SECONDS * SR, MAX_TAIL_OVERHEAD * bodyOut));
+  assert.ok(lr.expected - (n - bodyIn) <= budget + 1, `engine output ${lr.expected} within budget ${budget}`);
+  const end = n - bodyIn + lr.segOut;
+  assert.ok(lr.segOut > bodyIn * 32 && lr.segOut < bodyOut, `rendered body ${lr.segOut}`);
   assert.ok(y.subarray(end).every((v) => v === 0), 'silence after the capped stretch');
   assert.ok(Math.abs(y[end - 1]) < 0.01, 'faded into the silence');
+  // Ordinary bodies never reach the cap: overhead is under MAX_TAIL_OVERHEAD from ~1,024 samples up.
+  assert.ok(4096 / 1024 <= MAX_TAIL_OVERHEAD && TAIL_EXTEND <= 4096 && MAX_SEGMENT_RATIO >= 256);
 });
 
 test('extreme stretches (0.05x to 64x) keep the exact length and print no engine warnings', async () => {

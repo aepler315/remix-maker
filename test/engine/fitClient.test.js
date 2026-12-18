@@ -124,30 +124,62 @@ test('FitClient: ready reports every worker; at least two workers so one is kept
   assert.ok(workers.every((w) => w.terminated));
 });
 
-test("FitClient: 'now' jobs start before queued 'ahead' jobs, and 'ahead' never occupies the last free worker", async () => {
+test("FitClient: 'now' jobs start before queued 'ahead' jobs, and 'ahead' keeps two of three workers free", async () => {
   const { client, workers } = fakeClient({ poolSize: 3 });
   await client.ready;
+  assert.equal(client.aheadLimit, 1);
   const order = [];
   const aheads = [1, 2, 3, 4].map((t) => client.prefetch(job(t)).then(() => order.push(`a${t}`)));
   await flush();
-  // aheadLimit 2: two ahead jobs run, one worker stays free.
-  assert.equal(workers.filter((w) => w.busy).length, 2);
-  assert.equal(client.queued, 2);
+  // aheadLimit 1: one ahead job runs, two workers stay free.
+  assert.equal(workers.filter((w) => w.busy).length, 1);
+  assert.equal(client.queued, 3);
   const now1 = client.render(job(10)).then(() => order.push('n10'));
   await flush();
   const idle = workers.find((w) => w.jobs.length === 1 && w.jobs[0].job.semitones === 10);
-  assert.ok(idle, "the 'now' job started at once on the free worker");
-  // Queue another 'now' while all workers are busy: it must start before the queued aheads.
+  assert.ok(idle, "the 'now' job started at once on a free worker");
   const now2 = client.render(job(11)).then(() => order.push('n11'));
-  workers[0].reply();
   await flush();
-  assert.equal(workers[0].jobs.at(-1).job.semitones, 11, 'the freed worker took the queued now job');
-  for (let k = 0; k < 6; k++) {
+  assert.ok(workers.some((w) => w.jobs.some((m) => m.job.semitones === 11)), "the second 'now' job also started at once");
+  assert.equal(client.queued, 3, 'the three remaining ahead jobs wait');
+  // A third 'now' job while all three workers are busy queues ahead of the 'ahead' jobs.
+  const now3 = client.render(job(12)).then(() => order.push('n12'));
+  const aheadWorker = workers.find((w) => w.jobs[0]?.job.semitones === 1);
+  aheadWorker.reply();
+  await flush();
+  assert.equal(aheadWorker.jobs.at(-1).job.semitones, 12, 'the freed worker took the queued now job');
+  for (let k = 0; k < 8; k++) {
     for (const w of workers) if (w.busy) w.reply();
     await flush();
   }
-  await Promise.all([...aheads, now1, now2]);
-  assert.ok(order.indexOf('n11') < order.indexOf('a3') && order.indexOf('n11') < order.indexOf('a4'));
+  await Promise.all([...aheads, now1, now2, now3]);
+  for (const n of ['n10', 'n11', 'n12']) assert.ok(order.indexOf(n) < order.indexOf('a2'), `${n} before a2`);
+  client.dispose();
+});
+
+test("FitClient: two concurrent 'now' jobs never wait behind 'ahead' work, and 'ahead' waits for running 'now' jobs", async () => {
+  // Review repro (p9 case B): pool 3, background 'ahead' jobs queued, then the
+  // two 'now' jobs a placement produces, requested together.
+  const { client, workers } = fakeClient({ poolSize: 3 });
+  await client.ready;
+  for (const t of [1, 2, 3]) client.prefetch(job(t));
+  await flush();
+  assert.equal(workers.filter((w) => w.busy).length, 1, 'one ahead render running');
+  const n1 = client.render(job(10));
+  const n2 = client.render(job(11));
+  await flush();
+  const started = (st) => workers.some((w) => w.jobs.some((m) => m.job.semitones === st));
+  assert.ok(started(10) && started(11), 'both now jobs started at once');
+  assert.equal(client.queued, 2);
+  // The ahead render finishes while the now jobs still run: no new ahead job starts yet.
+  workers.find((w) => w.jobs[0]?.job.semitones === 1).reply();
+  await flush();
+  assert.equal(workers.filter((w) => w.busy).length, 2, 'only the two now jobs run');
+  assert.equal(client.queued, 2);
+  for (const w of workers) if (w.busy) w.reply();
+  await Promise.all([n1, n2]);
+  await flush();
+  assert.equal(workers.filter((w) => w.busy).length, 1, 'ahead work resumes once the now jobs are done');
   client.dispose();
 });
 
@@ -267,6 +299,38 @@ test('FitClient: a worker that fails to load reports it through ready and the ot
   assert.equal(workers[0].jobs.length, 0);
   workers[1].reply();
   assert.equal((await p).length, 8);
+  client.dispose();
+});
+
+test('FitClient: a job posted to a worker that then fails to load is re-queued on a healthy worker, not rejected', async () => {
+  // Review repro (p9 case A): app.js renders without awaiting client.ready.
+  const { client, workers } = fakeClient({ poolSize: 2 }, (i) => (i === 0 ? { readyError: 'wasm compile failed', readyDelay: 20 } : { readyDelay: 5 }));
+  const p = client.render(job(1));
+  const q = client.render(job(2));
+  await flush();
+  assert.equal(workers[0].jobs.length, 1, 'job 1 went to worker 0 before it was ready');
+  await new Promise((r) => setTimeout(r, 10));
+  workers[1].reply();
+  assert.equal((await q).length, 8);
+  await new Promise((r) => setTimeout(r, 20)); // worker 0 reports its load error
+  assert.equal(workers[0].terminated, true);
+  assert.equal(workers[1].jobs.at(-1).job.semitones, 1, 'job 1 moved to worker 1');
+  workers[1].reply();
+  assert.equal((await p).length, 8);
+  assert.equal(client.stats.requeued, 1);
+  assert.equal(client.stats.errors, 0);
+  const ready = await client.ready;
+  assert.equal(ready[0].error, 'wasm compile failed');
+  client.dispose();
+});
+
+test('FitClient: a re-queued job is rejected once no worker is left', async () => {
+  const { client, workers } = fakeClient({ poolSize: 2 }, () => ({ readyError: 'wasm compile failed', readyDelay: 5 }));
+  const p = client.render(job(1));
+  await flush();
+  assert.equal(workers.reduce((a, w) => a + w.jobs.length, 0), 1);
+  await assert.rejects(p, /no fit worker could start: wasm compile failed/);
+  await assert.rejects(client.render(job(2)), /no fit worker/);
   client.dispose();
 });
 

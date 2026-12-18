@@ -1,6 +1,1233 @@
-// STUB: replaced by its UI track (docs/UI.md). Loads cleanly so the shell has no errors.
-import { h } from '../../dom.js';
+// Placement editor (spec "Placement editor", "Placement loop", "Editing
+// placements", "Section propagation"; UI.md keyboard table, mouse rules and
+// "Look"): the waveform with its beat grid, one lane per voice, the syllable
+// tray, the action bar and a small inspector, all on src/ui/canvas/timeline.js.
+//
+// View modes
+//   sections  two sections at a time (index ui.vi and ui.vi + 1). The view
+//             follows the cursor: a loop action that takes the cursor past the
+//             second section moves the view by one section (the new section
+//             becomes the second one); PageDown / PageUp and a section chip
+//             jump to a section and show it first.
+//   song      the whole song (Z toggles).
+//   beat      one beat either side of beat ui.zoomK with subdivision lines
+//             (click a beat line). The wheel walks the subdivision ladder, a
+//             click selects a line, the numeric field takes an offset, and
+//             Esc returns to the two-section view. When a loop action takes
+//             the cursor out of the window, the zoom moves to the cursor's beat.
+//
+// Propagation is offered when the cursor moves forward into an empty
+// section while some earlier section holds events (the view advancing there
+// is the usual way): a bar over the timeline, never a modal, so placing into
+// the section simply means Blank. "Copy section…" opens it for any section.
+//
+// Keys go through state.act (loop actions, each auditioned through the
+// optional transport) and state.edit (block drags, nudges, deletes, swaps,
+// overrides, propagation: one undo step each). Nothing draws synchronously
+// in a key handler: the timeline and the DOM readouts update in the next
+// animation frame, so held Space costs one plan build and one frame per key.
 
-export default function create() {
-  return { el: h('section.screen.stub', null, h('h2', null, 'Editor'), h('p.muted', null, 'Not built yet.')), title: 'Editor' };
+import { h, fill, Disposer, rafThrottle, toast, fmtTime, loadCss } from '../../dom.js';
+import { TimelineView } from '../../canvas/timeline.js';
+import { peaksOf } from '../../canvas/peaks.js';
+import { sectionIndexAt, canonicalPos } from '../../../core/grid.js';
+import {
+  formatPosition, formatReadout, parseOffset, nextSubdivision, stepOptions, stepLabel, addBeats,
+} from '../../../core/positions.js';
+import { findEvent, putEvent, removeEvent, voicesInUse } from '../../../core/project.js';
+import { suggestSource, propagate, applyPropagation, eventsInSection } from '../../../core/propagate.js';
+import { detectedMelody } from '../../../core/melody.js';
+import { BlockLayer, drawGhost } from './blocks.js';
+import { laneVoices, laneHeights } from './lanes.js';
+import { Tray } from './tray.js';
+import { Inspector } from './inspector.js';
+import { PropagationBar } from './propagation.js';
+import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE } from './selection.js';
+
+loadCss(new URL('./editor.css', import.meta.url));
+
+const ZOOM_MS = 180;
+const SECTION_MS = 220;
+const DEFAULT_SUB = 4;
+const LATENCY_LOG = 512;
+/** Loop actions that start a new placement gesture: the selection is dropped. */
+const PLACING = new Set(['placeNext', 'repeat', 'rest', 'fullStop', 'hold', 'pick', 'skip']);
+
+// Peaks of a decoded song are costly (a pass over every sample) and the
+// buffer never changes while it is loaded: one per buffer for the session.
+const peaksCache = new WeakMap();
+function peaksFor(buffer) {
+  if (!buffer) return null;
+  let p = peaksCache.get(buffer);
+  if (!p) { p = peaksOf(buffer); peaksCache.set(buffer, p); }
+  return p;
+}
+
+// snapTo lives in selection.js (DOM-free, unit-tested); re-exported for callers of this module.
+export { snapTo };
+
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+
+export default function create(state, app) {
+  const d = new Disposer();
+  let live = null;
+  let view = null;
+  let hostRO = null;
+  const blocks = new BlockLayer();
+  const ui = {
+    mode: 'sections',
+    vi: 0,
+    zoomK: 0,
+    sub: DEFAULT_SUB,
+    sel: null,          // { type, voice, pos }
+    drag: null,
+    free: false,
+    overlay: false,
+    lastSec: -1,
+    dismissed: new Set(),
+    lanesSig: '',
+    laneMap: new Map(),
+    colors: null,
+    clipIndex: new Map(),
+    wheelAcc: 0,
+    wheelAt: 0,
+    status: '',
+    hoverKey: null,
+    ensureSig: '',
+  };
+  const perf = { keyAt: 0, keyCode: '', handlerMs: [], latency: new Float32Array(LATENCY_LOG), nLat: 0, keys: 0, frames: 0 };
+
+  // ---- DOM ------------------------------------------------------------------
+
+  const btn = (cls, label, title, onclick, extra = {}) => h(`button.btn${cls}`, { type: 'button', title, onclick, ...extra }, label);
+  const kbd = (k) => h('span.key', null, k);
+
+  const secLabel = h('span.ed-secs.num');
+  const prevBtn = btn('.small.ed-prev', '◀', 'Previous section (PageUp)', () => pageBy(-1));
+  const nextBtn = btn('.small.ed-next', '▶', 'Next section (PageDown)', () => pageBy(+1));
+  const songBtn = btn('.small.ed-song', ['Whole song ', kbd('Z')], 'Zoom out to the whole song (Z)', () => toggleSong());
+  const cursorText = h('span.ed-cursor.num');
+  const cursorBar = h('span.ed-cursor-bar.num.muted');
+  const cursorTime = h('span.ed-cursor-time.num.muted');
+  const clipsBox = h('div.ed-clips');
+  const voiceInput = h('input.ed-voice-input.num', { type: 'number', min: 1, step: 1, title: 'Active voice (1–9 keys, Alt+1–9 for 10–18)' });
+  voiceInput.addEventListener('change', () => { const v = Math.round(+voiceInput.value); if (v >= 1) doAct('setVoice', v); voiceInput.blur(); });
+  voiceInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') voiceInput.blur(); });
+  const copyBtn = btn('.small.ed-copy', 'Copy section…', 'Copy another section into the cursor’s section (Blank / Copy rhythm / Copy exactly)', () => openPropagation(cursorSection(), { manual: true }));
+  const melodyBtn = btn('.small.ed-melody', 'Melody', 'Show the melody notes over the waveform (read-only)', () => setOverlay(!ui.overlay));
+  const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Enter')], 'Play / stop the two visible sections (Enter)', () => playVisible());
+  const ctxBtn = btn('.small.ed-ctx', ['From bar before ', kbd('P')], 'Play from one bar before the cursor (P)', () => playContext());
+
+  const topBar = h('header.ed-bar', null,
+    h('div.ed-nav', null, prevBtn, secLabel, nextBtn, songBtn),
+    h('div.ed-pos', null, h('span.k', null, 'Cursor'), cursorText, cursorBar, cursorTime),
+    h('div.ed-clip-pick', null, h('span.k', null, 'Clip'), clipsBox, h('span.key', { title: 'Tab / Shift+Tab' }, 'Tab')),
+    h('label.ed-voice', null, h('span.k', null, 'Voice'), voiceInput),
+    h('span.spacer'),
+    copyBtn, melodyBtn, ctxBtn, playBtn);
+
+  // The strip under the bar: hints, or the beat-zoom controls.
+  const subText = h('span.zoom-sub.num');
+  const subLess = btn('.small.zoom-less', '−', 'Coarser subdivision (wheel down)', () => setSub(nextSubdivision(ui.sub, -1)));
+  const subMore = btn('.small.zoom-more', '+', 'Finer subdivision (wheel up)', () => setSub(nextSubdivision(ui.sub, +1)));
+  const offsetInput = h('input.zoom-offset.num', { type: 'text', placeholder: '+1/3, -3/16, 0.25, 120ms', spellcheck: false, autocomplete: 'off', title: 'Offset from the zoomed beat: a fraction (+1/3, -3/16), a decimal in beats, or milliseconds (120ms)' });
+  const offsetErr = h('span.zoom-err');
+  const readFrac = h('span.zoom-frac.num');
+  const readBeats = h('span.zoom-beats.num');
+  const readMs = h('span.zoom-ms.num');
+  const zoomBeatText = h('span.zoom-beat.num');
+  const backBtn = btn('.small.zoom-back', ['Back ', kbd('Esc')], 'Return to the two-section view (Esc)', () => leaveBeatZoom());
+  offsetInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); applyOffset(); }
+  });
+  offsetInput.addEventListener('change', () => applyOffset());
+  const zoomBox = h('div.strip-zoom', null,
+    h('span.strip-title', null, 'Beat zoom'), zoomBeatText,
+    h('span.strip-group', null, h('span.k', null, 'Subdivision'), subLess, subText, subMore),
+    h('label.strip-group', null, h('span.k', null, 'Offset'), offsetInput, offsetErr),
+    h('span.strip-group.zoom-readout', { title: 'Cursor offset from the zoomed beat' }, readFrac, readBeats, readMs),
+    h('span.spacer'), backBtn);
+  const hintBox = h('div.strip-hint');
+  const strip = h('div.ed-strip', null, hintBox, zoomBox);
+
+  const tlHost = h('div.ed-timeline');
+  const tip = h('div.ed-tip', { hidden: true, role: 'tooltip' });
+  const prop = new PropagationBar({ onApply: (c) => applyChoice(c), onDismiss: (k) => dismissPropagation(k) });
+  const stage = h('div.ed-stage', null, tlHost, tip, prop.el);
+
+  // Action bar: Place, Repeat and Rest are the three largest buttons on screen.
+  const big = (cls, label, key, title, fn) => h(`button.btn.ed-big${cls}`, { type: 'button', title, onclick: (e) => fn(e) }, h('span.big-label', null, label), kbd(key));
+  const placeBtn = big('.place', 'Place next', 'Space', 'Place the pointer syllable at the cursor (Space; Shift+Space: opposite length mode)', (e) => doAct('placeNext', { opposite: e.shiftKey }));
+  const repeatBtn = big('.repeat', 'Repeat', 'R', 'Place the last-used syllable again (R; Shift+R: opposite length mode)', (e) => doAct('repeat', { opposite: e.shiftKey }));
+  const restBtn = big('.rest', 'Rest', 'X', 'Silence: ends the previous slot (X; Shift+X: hard rest)', (e) => doAct('rest', { hard: e.shiftKey }));
+  const undoBtn = btn('.small.ed-undo', 'Undo', 'Undo (Ctrl+Z or Backspace)', () => doAct('undo'));
+  const redoBtn = btn('.small.ed-redo', 'Redo', 'Redo (Ctrl+Shift+Z or Ctrl+Y)', () => doAct('redo'));
+  const stepSel = h('select.ed-step.num', { title: 'Step: how far the cursor moves after each action ([ halves, ] doubles)' });
+  stepSel.addEventListener('change', () => { doAct('setStep', Number(stepSel.value)); stepSel.blur(); });
+  const tripBtn = btn('.small.ed-triplet', ['Triplet ', kbd('T')], 'Triplets: the step becomes 2/3 of itself (T)', () => doAct('toggleTriplet'));
+  const holdBtn = btn('.small.ed-hold', ['Hold ', kbd('H')], 'Advance one step with nothing placed (H)', () => doAct('hold'));
+  const skipBtn = btn('.small.ed-skip', ['Skip ', kbd('S')], 'Move the pointer to the next syllable without placing (S)', () => doAct('skip'));
+  const hardBtn = btn('.small.ed-hard', ['Hard rest ', kbd('⇧X')], 'Rest that also silences what still rings in the voice (Shift+X)', () => doAct('rest', { hard: true }));
+  const stopBtn = btn('.small.ed-fullstop', ['Full stop ', kbd('Ctrl⇧X')], 'Hard rest on every voice at the cursor (Ctrl+Shift+X)', () => doAct('fullStop'));
+  const statusLine = h('div.ed-status.muted', { 'aria-live': 'polite' });
+  const actions = h('section.ed-actions', { 'aria-label': 'Placement loop' },
+    h('div.big-row', null, placeBtn, repeatBtn, restBtn),
+    h('div.act-row', null, undoBtn, redoBtn, h('label.step-field', null, h('span.k', null, 'Step'), stepSel), tripBtn),
+    h('div.act-row.minor', null, holdBtn, skipBtn, hardBtn, stopBtn),
+    statusLine);
+
+  const tray = new Tray({ onPick: (sid, e) => onTrayPick(sid, e), onClip: (id) => switchToClip(id) });
+  const inspector = new Inspector({
+    onOverride: (patch) => editOverride(patch),
+    onSwap: (sid) => swapSelected(sid),
+    onDelete: () => deleteSelected(),
+    onHard: (hard) => setRestHard(hard),
+    onDeselect: () => select(null),
+  });
+  const dock = h('footer.ed-dock', null, actions, tray.el, inspector.el);
+
+  const el = h('section.screen.editor-screen', { dataset: { mode: 'sections' } }, topBar, strip, stage, dock);
+  // A clicked button keeps no focus (and no focus ring): Space and Enter stay
+  // editor keys. Keyboard focus (Tab) is untouched.
+  el.addEventListener('mousedown', (e) => { if (e.button === 0 && e.target.closest?.('button')) e.preventDefault(); });
+  // A <select> opened with the mouse keeps focus after its popup closes, and
+  // closing without a new value fires no change (Chrome's popup also eats the
+  // Escape the shell would blur on), so Space would go to the select. A select
+  // the pointer focused gives the keyboard back to the editor on the next
+  // key; one reached with Tab keeps normal keyboard behaviour.
+  let pointerSelect = null;
+  el.addEventListener('pointerdown', (e) => { pointerSelect = e.target.closest?.('select') || null; }, true);
+  el.addEventListener('focusout', (e) => { if (e.target === pointerSelect) pointerSelect = null; });
+
+  // ---- helpers ----------------------------------------------------------------
+
+  const loop = () => state.loop;
+  const sections = () => state.sections;
+  const maxVi = () => Math.max(0, sections().length - 2);
+  const cursorSection = () => {
+    const s = sections();
+    return s.length && state.loop ? Math.max(0, sectionIndexAt(s, state.loop.cursor)) : 0;
+  };
+  const snapUnit = () => (ui.mode === 'beat' ? 1 / ui.sub : snapUnitFor(loop()?.step || 1, !!loop()?.triplet));
+  const sampleRate = () => state.songBuffer?.sampleRate || state.song?.sample_rate || 44100;
+
+  function readColors() {
+    const cs = getComputedStyle(el.isConnected ? el : document.documentElement);
+    const get = (n, fb) => cs.getPropertyValue(n).trim() || fb;
+    ui.colors = {
+      clips: Array.from({ length: 8 }, (_, i) => get(`--clip-${i + 1}`, '#5aa9ff')),
+      warn: get('--warn', '#ffb347'), bad: get('--bad', '#ff6b6b'), text: get('--text', '#e6e9ef'),
+      muted: get('--muted', '#8a93a6'), accent: get('--accent', '#5aa9ff'), cursor: get('--cursor', '#ffe066'),
+      font: get('--font', 'system-ui, sans-serif'), mono: get('--mono', 'ui-monospace, Consolas, monospace'),
+    };
+  }
+  const clipColorVar = (i) => `--clip-${(i % 8) + 1}`;
+  function indexClips() {
+    ui.clipIndex.clear();
+    state.clips.forEach((c, i) => ui.clipIndex.set(c.json.id, i));
+  }
+  const colorOf = (clipId) => ui.colors.clips[(ui.clipIndex.get(clipId) ?? 0) % 8];
+  const labelOf = (sid) => state.loop?.syllable(sid)?.label ?? state.syllableById(sid)?.label ?? sid;
+
+  function selectedEvent() {
+    const s = ui.sel;
+    return s && state.project ? findEvent(state.project, s.voice, s.pos) : null;
+  }
+  function entryOf(ev) {
+    if (!ev || ev.type !== 'place') return null;
+    const plan = state.plan || [];
+    // Entries are in event order (sorted by position): bisect, then scan the few at that position.
+    let lo = 0, hi = plan.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (plan[m].pos < ev.pos - 1e-6) lo = m + 1; else hi = m; }
+    for (let i = lo; i < plan.length && plan[i].pos <= ev.pos + 1e-6; i++) if (plan[i].voice === ev.voice) return plan[i];
+    return null;
+  }
+
+  // ---- redraw scheduling ---------------------------------------------------------
+
+  const dirty = { readout: true, tray: true, inspector: true, lanes: true, strip: true, buttons: true };
+  const flushUi = rafThrottle(() => {
+    if (!state.isOpen || !state.loop) return;
+    if (dirty.lanes) { dirty.lanes = false; updateLanes(); }
+    if (dirty.readout) { dirty.readout = false; updateReadouts(); }
+    if (dirty.strip) { dirty.strip = false; updateStrip(); }
+    if (dirty.tray) { dirty.tray = false; tray.update(state, ui.sel); }
+    if (dirty.inspector) { dirty.inspector = false; updateInspector(); }
+    if (dirty.buttons) { dirty.buttons = false; updateButtons(); }
+  });
+  function touch(...keys) {
+    for (const k of keys) dirty[k] = true;
+    flushUi();
+  }
+
+  // ---- timeline ----------------------------------------------------------------
+
+  function createView() {
+    readColors();
+    view = new TimelineView(tlHost, {
+      header: 22,
+      minWave: 64,
+      dragPan: 'middle',
+      onPointerDown: (p) => onDown(p),
+      onPointerMove: (p) => onMove(p),
+      onPointerUp: (p) => onUp(p),
+      onPointerLeave: () => hideTip(),
+      onWheel: (p, e) => onWheel(p, e),
+      onDrawStatic: (ctx, v) => drawStatic(ctx, v),
+      onDrawDynamic: (ctx, v) => drawDynamic(ctx, v),
+      onRangeChange: () => { touch('strip'); },
+    });
+    hostRO = new ResizeObserver(() => { ui.lanesSig = ''; touch('lanes'); });
+    hostRO.observe(tlHost);
+  }
+
+  function drawStatic(ctx, v) {
+    if (!state.isOpen) return;
+    const plan = state.plan || [];
+    blocks.draw(ctx, v, {
+      plan, events: state.project.events, grid: state.grid, lanes: ui.laneMap,
+      colorOf, labelOf, colors: ui.colors,
+      selected: ui.sel, dimKey: ui.drag?.moved && ui.drag.kind === 'place' ? ui.drag.key : null,
+    });
+    // Keep the visible entries fitted; after the frame, so it never delays a paint.
+    const sig = `${blocks.visible.length}:${blocks.visible[0]?.key}:${blocks.visible[blocks.visible.length - 1]?.key}`;
+    if (plan !== ui.ensurePlan || sig !== ui.ensureSig) {
+      ui.ensurePlan = plan;
+      ui.ensureSig = sig;
+      const list = blocks.visible.slice();
+      setTimeout(() => {
+        const r = state.services.renderer;
+        if (r && list.length) { try { r.ensure(list, 'now')?.catch?.(() => {}); } catch (e) { console.warn('renderer.ensure failed:', e); } }
+      }, 0);
+    }
+  }
+
+  function drawDynamic(ctx, v) {
+    if (!state.isOpen || !state.loop) return;
+    const L = loop();
+    // Next-up chip beside the cursor in the active lane: what Space would place.
+    const lane = ui.laneMap.get(L.activeVoice);
+    if (lane && lane.h >= 16 && !ui.drag?.moved) {
+      const x = v.posToX(L.cursor);
+      const syl = L.pointerSyllable();
+      if (syl && x > -40 && x < v.width + 4) {
+        ctx.font = `600 11px ${ui.colors.font}`;
+        ctx.textBaseline = 'middle';
+        const text = `▸ ${syl.label}`;
+        const w = ctx.measureText(text).width + 10;
+        const tx = Math.min(v.width - w - 2, x + 5);
+        const y = lane.y + lane.h / 2;
+        ctx.fillStyle = 'rgba(15, 17, 22, 0.78)';
+        ctx.fillRect(tx, y - 8, w, 16);
+        ctx.fillStyle = ui.colors.cursor;
+        ctx.fillText(text, tx + 5, y + 0.5);
+      }
+    }
+    const g = ui.drag;
+    if (g?.moved) {
+      const tA = state.grid.timeAt(g.newPos);
+      drawGhost(ctx, v, {
+        t0: tA - (g.tAnchor - g.tStart), t1: tA + (g.tEnd - g.tAnchor), tAnchor: tA,
+        lane: ui.laneMap.get(g.newVoice), color: g.color,
+        text: `${formatPosition(g.newPos)}${g.newVoice !== g.voice ? ` · voice ${g.newVoice}` : ''}`,
+      });
+    }
+    // Key-to-frame latency: this runs in the first frame after the key.
+    if (perf.keyAt) {
+      perf.latency[perf.nLat++ % LATENCY_LOG] = performance.now() - perf.keyAt;
+      perf.keyAt = 0;
+      perf.frames++;
+    }
+  }
+
+  function updateLanes() {
+    if (!view || !state.loop) return;
+    const L = loop();
+    const voices = laneVoices(voicesInUse(state.project), L.activeVoice);
+    const H = view.height || tlHost.clientHeight || 400;
+    const full = H >= 560 ? 54 : H >= 380 ? 42 : 32;
+    const budget = Math.max(full, H - 22 - Math.max(110, Math.round(H * 0.42)));
+    const ai = voices.indexOf(L.activeVoice);
+    const hs = laneHeights(voices.length, ai, { budget, full, min: 22, strip: 5 });
+    const sig = `${voices.join(',')}|${ai}|${hs.join(',')}`;
+    if (sig === ui.lanesSig) return;
+    ui.lanesSig = sig;
+    view.setLanes(voices.map((v, i) => ({ id: v, height: hs[i], label: String(v), active: v === L.activeVoice })));
+    ui.laneMap.clear();
+    for (const l of view.layout.lanes) ui.laneMap.set(l.id, l);
+    view.invalidate();
+  }
+
+  // ---- view modes -------------------------------------------------------------------
+
+  function setMode(mode) {
+    ui.mode = mode;
+    el.dataset.mode = mode;
+    if (view) view.setSubdivision(mode === 'beat' ? ui.sub : null);
+    touch('strip', 'readout', 'buttons');
+  }
+
+  function showPair(animate = true) {
+    if (!view || !sections().length) return;
+    ui.vi = clamp(ui.vi, 0, maxVi());
+    view.showSections(ui.vi, 2, { animate: animate ? SECTION_MS : 0 });
+    // The renderer fits the visible section first.
+    if (state.setViewSection) state.setViewSection(ui.vi); else state.view.section = ui.vi;
+    touch('readout', 'buttons');
+  }
+
+  function toggleSong() {
+    if (ui.mode === 'song') { setMode('sections'); followCursor(true); showPair(); return; }
+    setMode('song');
+    view?.showAll({ animate: SECTION_MS });
+  }
+
+  function zoomBeat(k, { animate = true, moveCursor = true } = {}) {
+    if (!view || !state.grid) return;
+    ui.zoomK = Math.round(k);
+    ui.sub = ui.sub || DEFAULT_SUB;
+    setMode('beat');
+    view.setBeatRange(ui.zoomK - 1, ui.zoomK + 1, { animate: animate ? ZOOM_MS : 0 });
+    offsetInput.value = '';
+    offsetErr.textContent = '';
+    if (moveCursor) doAct('setCursor', ui.zoomK);
+    touch('strip');
+  }
+
+  function leaveBeatZoom() {
+    if (ui.mode !== 'beat') return false;
+    setMode('sections');
+    followCursor(true);
+    showPair();
+    return true;
+  }
+
+  function setSub(n) {
+    if (!(n >= 2)) return;
+    ui.sub = n;
+    if (ui.mode === 'beat') view?.setSubdivision(n);
+    touch('strip');
+  }
+
+  /**
+   * Keep the cursor on screen. In the two-section view a cursor past the second
+   * section moves the view by one section (the cursor's section becomes the
+   * second); one before the first makes it the first. `explicit` (a jump to a
+   * section) shows the cursor's section first.
+   */
+  function followCursor(explicit = false) {
+    const L = loop();
+    if (!L || !view || !sections().length) return;
+    const k = cursorSection();
+    if (ui.mode === 'sections') {
+      let vi = ui.vi;
+      if (explicit) vi = k;
+      else if (k > vi + 1) vi = k - 1;
+      else if (k < vi) vi = k;
+      vi = clamp(vi, 0, maxVi());
+      const t = state.grid.timeAt(L.cursor);
+      // A wheel zoom inside the pair can leave the cursor off screen.
+      const offscreen = t < view.t0 || t > view.t1;
+      if (vi !== ui.vi || (offscreen && !view.animating)) { ui.vi = vi; showPair(); }
+    } else if (ui.mode === 'beat') {
+      if (L.cursor < ui.zoomK - 1 - 1e-9 || L.cursor > ui.zoomK + 1 + 1e-9) zoomBeat(Math.round(L.cursor), { animate: false, moveCursor: false });
+    }
+  }
+
+  /** PageDown / PageUp: the cursor jumps to the start of the next / previous section, shown first. */
+  function pageBy(dir) {
+    const s = sections();
+    if (!s.length || !state.loop) return;
+    goToSection(clamp(cursorSection() + dir, 0, s.length - 1));
+  }
+
+  function goToSection(k) {
+    const s = sections();
+    if (!s[k] || !state.loop) return;
+    select(null);
+    if (ui.mode !== 'sections') setMode('sections');
+    ui.vi = clamp(k, 0, maxVi());
+    showPair();
+    jumpCursor(s[k].start_beat);
+  }
+
+  // ---- actions ---------------------------------------------------------------------
+
+  /**
+   * Run a loop action. Placing actions are auditioned (the optional transport
+   * plays the fitted render or the detuned raw slice) and drop the selection.
+   * The view follows through the `session` event the action emits.
+   */
+  function doAct(name, ...args) {
+    if (!state.loop) return null;
+    if (PLACING.has(name)) select(null, { quiet: true });
+    let change;
+    try {
+      change = state.act(name, ...args);
+    } catch (e) {
+      console.warn(`editor: ${name} failed:`, e);
+      setStatus(`${name} failed: ${e.message}`);
+      return null;
+    }
+    if (change && typeof change === 'object' && change.audition) {
+      try { state.services.transport?.audition?.(change.audition); } catch (e) { console.warn('audition failed:', e); }
+    }
+    if (change && typeof change === 'object') describe(name, change);
+    return change;
+  }
+
+  /** Move the cursor as a jump to a section: the view shows that section first. */
+  function jumpCursor(pos) {
+    ui.explicit = true;
+    try { return doAct('setCursor', pos); } finally { ui.explicit = false; }
+  }
+
+  function describe(name, change) {
+    if (change.message) { setStatus(change.message); return; }
+    const added = change.added?.[0];
+    let text = '';
+    if ((name === 'placeNext' || name === 'repeat' || name === 'pick') && added) {
+      text = `Placed ${labelOf(added.syllable)} at ${formatPosition(added.pos)} on voice ${added.voice}`;
+      if (change.removed?.length) text += ' (replaced)';
+      if (change.wrapped) text += ' · pointer wrapped to the first syllable';
+    } else if (name === 'rest' && added) text = `${added.hard ? 'Hard rest' : 'Rest'} at ${formatPosition(added.pos)} on voice ${added.voice}`;
+    else if (name === 'hold') text = 'Hold';
+    else if (name === 'skip') text = `Skipped to ${loop()?.pointerSyllable()?.label ?? '—'}${change.wrapped ? ' (wrapped)' : ''}`;
+    if (text) setStatus(text);
+  }
+
+  function setStatus(text) {
+    ui.status = text;
+    touch('buttons');
+  }
+
+  /** After the session changed (cursor, voice, clip, step): view, readouts, propagation offer. */
+  function afterSession(explicit = false) {
+    const L = loop();
+    if (!L || !view) return;
+    view.setCursor(L.cursor);
+    updateLanes();
+    followCursor(explicit);
+    const k = cursorSection();
+    if (k !== ui.lastSec) {
+      const forward = k > ui.lastSec;
+      ui.lastSec = k;
+      if (prop.visible && prop.toIndex !== k) prop.hide();
+      if (forward && k >= 1) maybeOfferPropagation(k);
+    }
+    touch('readout', 'tray', 'inspector', 'lanes', 'strip', 'buttons');
+  }
+
+  function switchToClip(id) {
+    const L = loop();
+    if (!L || L.activeClip === id) return;
+    const n = L.clipIds.length;
+    const i = L.clipIds.indexOf(id), j = L.clipIds.indexOf(L.activeClip);
+    if (i < 0) return;
+    const fwd = (i - j + n) % n, back = (j - i + n) % n;
+    for (let s = 0; s < Math.min(fwd, back); s++) doAct('switchClip', fwd <= back ? 1 : -1);
+  }
+
+  function onTrayPick(sid, e) {
+    if (ui.sel && ui.sel.type === 'place') { swapSelected(sid); return; }
+    doAct('pick', sid, { opposite: !!e.shiftKey });
+  }
+
+  // ---- selection and edits -------------------------------------------------------------------
+
+  function select(hit, { quiet = false } = {}) {
+    const prev = ui.sel;
+    if (!hit) ui.sel = null;
+    else if (hit.kind || hit.type) {
+      const ref = hit.ref || hit;
+      ui.sel = { type: hit.kind || hit.type, voice: ref.voice, pos: ref.pos };
+    }
+    const same = (!prev && !ui.sel) || (prev && ui.sel && prev.voice === ui.sel.voice && Math.abs(prev.pos - ui.sel.pos) < 1e-9);
+    if (same) return;
+    view?.invalidateStatic();
+    if (!quiet) touch('inspector', 'tray');
+    else { dirty.inspector = true; dirty.tray = true; }
+  }
+
+  function revalidateSelection() {
+    if (!ui.sel) return;
+    const ev = selectedEvent();
+    if (!ev || ev.type !== ui.sel.type) ui.sel = null;
+  }
+
+  /** One undoable edit of the selected event: fn(event, project) mutates it in place or returns a replacement. */
+  function editSelected(label, fn) {
+    const s = ui.sel;
+    if (!s || !state.loop) return null;
+    let moved = null;
+    const change = state.edit(label, (project) => {
+      const ev = findEvent(project, s.voice, s.pos);
+      if (!ev) return;
+      const r = fn(ev, project);
+      if (r && r.moveTo) {
+        removeEvent(project, ev.voice, ev.pos);
+        const { event } = putEvent(project, { ...ev, voice: r.moveTo.voice, pos: r.moveTo.pos });
+        moved = event;
+      }
+    });
+    if (moved) ui.sel = { type: moved.type, voice: moved.voice, pos: moved.pos };
+    revalidateSelection();
+    view?.invalidateStatic();
+    touch('inspector', 'tray', 'lanes');
+    if (change?.message) setStatus(change.message);
+    return change;
+  }
+
+  function moveSelected(pos, voice, label = 'move') {
+    const s = ui.sel;
+    if (!s) return null;
+    const np = canonicalPos(pos);
+    if (Math.abs(np - s.pos) < 1e-9 && voice === s.voice) return null;
+    const change = editSelected(label, () => ({ moveTo: { pos: np, voice } }));
+    const ev = selectedEvent();
+    if (ev) setStatus(`${label === 'nudge' ? 'Nudged' : 'Moved'} ${ev.type === 'place' ? labelOf(ev.syllable) : 'rest'} to ${formatPosition(ev.pos)}${voice !== s.voice ? ` on voice ${voice}` : ''}${change?.removed?.length > 1 ? ' (replaced what was there)' : ''}`);
+    if (ev?.type === 'place') { try { state.services.transport?.audition?.(ev); } catch { /* sound is optional */ } }
+    return change;
+  }
+
+  function nudgeSelected(dir) {
+    const s = ui.sel;
+    if (!s) return;
+    const unit = ui.mode === 'beat' ? 1 / ui.sub : (loop()?.effectiveStep || 1);
+    moveSelected(addBeats(s.pos, dir * unit), s.voice, 'nudge');
+  }
+
+  function deleteSelected() {
+    const ev = selectedEvent();
+    if (!ev) return;
+    const s = ui.sel;
+    state.edit('delete', (project) => { removeEvent(project, s.voice, s.pos); });
+    ui.sel = null;
+    view?.invalidateStatic();
+    touch('inspector', 'tray', 'lanes');
+    setStatus(`Deleted ${ev.type === 'place' ? labelOf(ev.syllable) : ev.hard ? 'hard rest' : 'rest'} at ${formatPosition(ev.pos)}`);
+  }
+
+  function swapSelected(sid) {
+    const ev = selectedEvent();
+    if (!ev || ev.type !== 'place' || ev.syllable === sid) return;
+    editSelected('swap', (e) => { e.syllable = sid; });
+    setStatus(`Swapped to ${labelOf(sid)}`);
+    const now = selectedEvent();
+    if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+  }
+
+  function editOverride(patch) {
+    const ev = selectedEvent();
+    if (!ev || ev.type !== 'place') return;
+    editSelected('override', (e) => {
+      const o = { ...(e.override || {}) };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v == null || (typeof v === 'number' && !Number.isFinite(v))) delete o[k]; else o[k] = v;
+      }
+      if (Object.keys(o).length) e.override = o; else delete e.override;
+    });
+    const now = selectedEvent();
+    if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+  }
+
+  function setRestHard(hard) {
+    const ev = selectedEvent();
+    if (!ev || ev.type !== 'rest' || ev.hard === hard) return;
+    editSelected(hard ? 'hard rest' : 'soft rest', (e) => { e.hard = !!hard; });
+  }
+
+  // ---- propagation ------------------------------------------------------------------------------
+
+  function candidatesFor(k, { manual = false } = {}) {
+    const s = sections();
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      if (i === k || (!manual && i > k)) continue;
+      const count = eventsInSection(state.project, s[i]).length;
+      if (count) out.push({ index: i, count });
+    }
+    // Earlier sections first, nearest on top; later ones (manual only) after them.
+    const earlier = out.filter((c) => c.index < k).sort((a, b) => b.index - a.index);
+    const later = out.filter((c) => c.index > k).sort((a, b) => a.index - b.index);
+    return earlier.concat(later);
+  }
+
+  function maybeOfferPropagation(k) {
+    if (ui.dismissed.has(k) || !state.project) return;
+    const s = sections()[k];
+    if (!s || eventsInSection(state.project, s).length) return;
+    if (!candidatesFor(k).length) return;
+    openPropagation(k);
+  }
+
+  function openPropagation(k, { manual = false } = {}) {
+    const s = sections();
+    if (!s[k] || !state.loop) return;
+    const candidates = candidatesFor(k, { manual });
+    if (!candidates.length) { toast('No other section holds anything to copy yet', 'info'); return; }
+    const empty = eventsInSection(state.project, s[k]).length === 0;
+    const sug = suggestSource(s, k, { project: state.project });
+    prop.show({ toIndex: k, sections: s, candidates, suggestion: sug, activeVoice: state.loop.activeVoice, empty });
+    prop.manual = manual;
+  }
+
+  function dismissPropagation(k) {
+    if (k >= 0) ui.dismissed.add(k);
+    prop.hide();
+  }
+
+  function applyChoice({ toIndex, mode, from, activeOnly }) {
+    const s = sections();
+    if (mode === 'blank' || !s[toIndex]) { dismissPropagation(toIndex); setStatus(`${s[toIndex]?.label ?? 'Section'} starts blank`); return; }
+    if (!s[from]) { toast('Choose a section to copy from', 'warn'); return; }
+    const L = loop();
+    const voices = activeOnly ? L.activeVoice : 'all';
+    let r;
+    try {
+      r = propagate({ project: state.project, song: state.song, grid: state.grid, clips: state.clipJsons, fromIndex: from, toIndex, mode, voices, pointers: L.pointers });
+    } catch (e) {
+      console.warn('propagate failed:', e);
+      toast(`Copy failed: ${e.message}`, 'error');
+      return;
+    }
+    const label = mode === 'exact' ? 'copy exactly' : 'copy rhythm';
+    state.edit(label, (project, lp) => {
+      applyPropagation(project, state.song, { toIndex, voices, events: r.events });
+      if (mode === 'rhythm') for (const [id, i] of Object.entries(r.pointers)) lp.setPointer(id, i);
+    });
+    for (const w of r.warnings) toast(w, 'warn', 5000);
+    dismissPropagation(toIndex);
+    revalidateSelection();
+    view?.invalidateStatic();
+    setStatus(`${mode === 'exact' ? 'Copied exactly' : 'Copied the rhythm of'} ${s[from].label} into ${s[toIndex].label}: ${r.events.length} event${r.events.length === 1 ? '' : 's'}${activeOnly ? ` (voice ${voices})` : ''}`);
+    touch('readout', 'tray', 'inspector', 'lanes');
+  }
+
+  // ---- beat zoom numeric field ----------------------------------------------------------------
+
+  function periodMsAt(k, negative) {
+    const g = state.grid;
+    return g ? g.periodAt(negative ? k - 1 : k) * 1000 : NaN;
+  }
+
+  function applyOffset() {
+    const text = offsetInput.value.trim();
+    if (!text) { offsetErr.textContent = ''; return; }
+    const negative = /^[\s]*[-−–]/.test(text);
+    const r = parseOffset(text, { periodMs: periodMsAt(ui.zoomK, negative) });
+    if (r.error) {
+      offsetErr.textContent = r.error;
+      offsetInput.classList.add('bad');
+      return;
+    }
+    offsetErr.textContent = '';
+    offsetInput.classList.remove('bad');
+    doAct('setCursor', canonicalPos(ui.zoomK + r.beats));
+    offsetInput.blur();
+  }
+
+  // ---- pointer -------------------------------------------------------------------------------
+
+  function freePos(time) {
+    const sr = sampleRate();
+    return canonicalPos(state.grid.posAt(Math.round(time * sr) / sr));
+  }
+
+  function onDown(p) {
+    if (p.button !== 0 || !state.isOpen || !state.loop) return false;
+    hideTip();
+    if (p.area === 'header') {
+      const c = p.chip;
+      if (c) { goToSection(c.index); return true; }
+      return false;
+    }
+    if (p.area === 'lane') {
+      const hit = blocks.hit(p.x, p.y);
+      if (hit) {
+        select(hit);
+        const ref = hit.ref;
+        const isPlace = hit.kind === 'place';
+        const tAnchor = state.grid.timeAt(ref.pos);
+        ui.drag = {
+          kind: hit.kind, key: isPlace ? ref.key : null, voice: ref.voice, pos: ref.pos,
+          tAnchor, tStart: view.xToTime(hit.x0), tEnd: view.xToTime(hit.x1),
+          grab: p.pos - ref.pos, startTime: p.time, x0: p.x, y0: p.y, newPos: ref.pos, newVoice: ref.voice, moved: false,
+          color: isPlace ? colorOf(ref.clipId) : ui.colors.muted,
+        };
+        return true;
+      }
+    }
+    if (p.altKey && Number.isFinite(p.pos)) {
+      ui.free = true;
+      select(null);
+      if (p.area === 'lane' && p.lane != null && p.lane !== loop().activeVoice) doAct('setVoice', p.lane);
+      doAct('setCursor', freePos(p.time));
+      return true;
+    }
+    if (ui.mode !== 'beat' && p.area === 'wave') {
+      const b = p.beat;
+      if (b) { select(null); zoomBeat(b.index); return true; }
+    }
+    // Claimed: a click sets the cursor on release (no panning on the primary button).
+    return true;
+  }
+
+  function onMove(p) {
+    if (p.dragging) {
+      const g = ui.drag;
+      if (g) {
+        // Vertical moves count too: a drag straight down changes the voice.
+        if (!g.moved && Math.max(Math.abs(p.x - g.x0), Math.abs(p.y - g.y0)) < 4) return;
+        g.moved = true;
+        g.newPos = p.altKey
+          ? freePos(g.tAnchor + (p.time - g.startTime))
+          : snapTo(p.pos - g.grab, snapUnit());
+        g.newVoice = p.area === 'lane' && p.lane != null ? p.lane : g.newVoice;
+        view.invalidate();
+        return;
+      }
+      if (ui.free && Number.isFinite(p.time)) doAct('setCursor', freePos(p.time));
+      return;
+    }
+    if (p.area === 'lane') {
+      const hit = blocks.hit(p.x, p.y);
+      showTip(hit, p);
+      view.setCursorStyle(hit ? 'grab' : 'crosshair');
+    } else {
+      hideTip();
+      view.setCursorStyle(p.area === 'wave' && ui.mode !== 'beat' && p.beat ? 'zoom-in' : p.area === 'header' && p.chip ? 'pointer' : 'crosshair');
+    }
+  }
+
+  function onUp(p) {
+    const g = ui.drag;
+    if (g) {
+      ui.drag = null;
+      if (g.moved && !p.cancelled) moveSelected(g.newPos, g.newVoice);
+      view.invalidate();
+      return;
+    }
+    if (ui.free) { ui.free = false; return; }
+    if (!p.click || !p.claimed || p.area === 'header' || !Number.isFinite(p.pos)) return;
+    select(null);
+    if (p.area === 'lane' && p.lane != null && p.lane !== loop().activeVoice) doAct('setVoice', p.lane);
+    const pos = ui.mode === 'beat' && p.sub ? p.sub.pos : snapTo(p.pos, snapUnit());
+    doAct('setCursor', canonicalPos(pos));
+  }
+
+  function onWheel(p, e) {
+    if (ui.mode !== 'beat' || e.ctrlKey) return false;
+    // One subdivision step per wheel notch; trackpads send many small deltas.
+    const now = performance.now();
+    if (now - ui.wheelAt > 300) ui.wheelAcc = 0;
+    ui.wheelAt = now;
+    ui.wheelAcc += e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+    if (Math.abs(ui.wheelAcc) < 40) return true;
+    const dir = ui.wheelAcc < 0 ? +1 : -1;
+    ui.wheelAcc = 0;
+    setSub(nextSubdivision(ui.sub, dir));
+    return true;
+  }
+
+  function showTip(hit, p) {
+    if (!hit) { hideTip(); return; }
+    const ref = hit.ref;
+    const key = hit.kind === 'place' ? ref.key : `rest@${ref.voice}@${ref.pos}`;
+    if (key !== ui.hoverKey) {
+      ui.hoverKey = key;
+      if (hit.kind === 'place') {
+        const ws = ref.warnings || [];
+        const pitch = ref.pitch && !ref.pitch.skipped ? ` · ${ref.pitch.shift >= 0 ? '+' : '−'}${Math.abs(ref.pitch.shift).toFixed(1)} st` : '';
+        fill(tip,
+          h('div.tip-head', null, h('strong', null, labelOf(ref.syllableId)), h('span.muted', null, ` ${ref.syllableId} · voice ${ref.voice}`)),
+          h('div.num', null, `${formatPosition(ref.pos)}${pitch}${ref.missing ? '' : ` · ${ref.lengthMode} ${ref.stretch.toFixed(2)}×`}`),
+          ws.length ? h('ul.tip-warn', null, ws.map((w) => h('li', null, w))) : null);
+        tip.classList.toggle('has-warn', ws.length > 0);
+      } else {
+        fill(tip, h('div.tip-head', null, h('strong', null, ref.hard ? 'Hard rest' : 'Rest'), h('span.muted', null, ` voice ${ref.voice}`)), h('div.num', null, formatPosition(ref.pos)));
+        tip.classList.remove('has-warn');
+      }
+    }
+    tip.hidden = false;
+    const W = tlHost.clientWidth;
+    const tw = tip.offsetWidth || 200;
+    tip.style.left = `${Math.min(W - tw - 6, Math.max(6, p.x + 14))}px`;
+    tip.style.top = `${Math.max(4, hit.y0 - (tip.offsetHeight || 40) - 6)}px`;
+  }
+  function hideTip() {
+    if (tip.hidden) return;
+    tip.hidden = true;
+    ui.hoverKey = null;
+  }
+
+  // ---- DOM updates ------------------------------------------------------------------------------
+
+  function updateReadouts() {
+    const L = loop();
+    const g = state.grid;
+    const s = sections();
+    cursorText.textContent = formatPosition(L.cursor);
+    const bar = g.barAt(L.cursor);
+    cursorBar.textContent = `bar ${bar.number}.${Math.floor(L.cursor - bar.startPos + 1e-9) + 1}`;
+    cursorTime.textContent = fmtTime(g.timeAt(L.cursor));
+    if (ui.mode === 'song') secLabel.textContent = 'Whole song';
+    else {
+      const a = s[ui.vi], b = s[ui.vi + 1];
+      secLabel.textContent = a ? `${a.label}${b ? ` · ${b.label}` : ''}` : '—';
+    }
+    secLabel.title = s.length ? `Sections ${ui.vi + 1}${s[ui.vi + 1] ? `–${ui.vi + 2}` : ''} of ${s.length}` : '';
+    if (document.activeElement !== voiceInput) voiceInput.value = String(L.activeVoice);
+    // Clip chips: rebuilt only when the clip list changes.
+    const key = L.clipIds.join(',');
+    if (clipsBox.dataset.key !== key) {
+      clipsBox.dataset.key = key;
+      fill(clipsBox, L.clipIds.map((id) => {
+        const b = h('button.clip-chip', { type: 'button', dataset: { clip: id }, title: `Make ${id} the active clip`, onclick: () => switchToClip(id) },
+          h('span.swatch'), id);
+        b.style.setProperty('--clip-color', `var(${clipColorVar(ui.clipIndex.get(id) ?? 0)})`);
+        b.addEventListener('mousedown', (e) => e.preventDefault());
+        return b;
+      }));
+    }
+    for (const b of clipsBox.children) b.classList.toggle('active', b.dataset.clip === L.activeClip);
+  }
+
+  function updateStrip() {
+    const L = loop();
+    if (ui.mode === 'beat') {
+      const g = state.grid;
+      const k = ui.zoomK;
+      const bar = g.barAt(k);
+      zoomBeatText.textContent = `${formatPosition(k)} (bar ${bar.number}.${Math.floor(k - bar.startPos + 1e-9) + 1})`;
+      subText.textContent = `1/${ui.sub}`;
+      const off = canonicalPos(L.cursor - k);
+      const r = formatReadout(off, periodMsAt(k, off < 0));
+      readFrac.textContent = r.fraction;
+      readBeats.textContent = `${r.beats} beats`;
+      readMs.textContent = r.ms;
+      subLess.disabled = ui.sub <= 2;
+    } else if (ui.mode === 'song') {
+      hintBox.textContent = 'Whole song · click a section chip to open it · click a beat line to zoom to it · Z returns to two sections';
+    } else {
+      const s = sections();
+      hintBox.textContent = `${s.length} sections · click a beat line to zoom in to it · click elsewhere to move the cursor · Alt+drag: a free position · drag a block to move it`;
+    }
+  }
+
+  function updateButtons() {
+    const L = loop();
+    undoBtn.disabled = !L.canUndo;
+    redoBtn.disabled = !L.canRedo;
+    tripBtn.classList.toggle('active', !!L.triplet);
+    // Step options plus the current step when [ / ] went past the list.
+    const cur = L.step;
+    const opts = stepOptions.map((o) => o.beats);
+    if (!opts.some((b) => Math.abs(b - cur) < 1e-12)) opts.push(cur);
+    opts.sort((a, b) => b - a);
+    const sig = opts.join(',');
+    if (stepSel.dataset.sig !== sig) {
+      stepSel.dataset.sig = sig;
+      fill(stepSel, opts.map((b) => h('option', { value: String(b) }, stepLabel(b))));
+    }
+    if (document.activeElement !== stepSel) stepSel.value = String(opts.find((b) => Math.abs(b - cur) < 1e-12));
+    tripBtn.title = `Triplets: the step becomes 2/3 of itself (T) · now ${stepLabel(L.step, L.triplet)}`;
+    statusLine.textContent = ui.status;
+    const s = sections();
+    prevBtn.disabled = cursorSection() <= 0 && ui.mode === 'sections';
+    nextBtn.disabled = cursorSection() >= s.length - 1 && ui.mode === 'sections';
+    songBtn.classList.toggle('active', ui.mode === 'song');
+    melodyBtn.classList.toggle('active', ui.overlay);
+    // Spec "Pitch": detected notes are the rough source and must read that way.
+    const msrc = melodySource(state);
+    const mtext = msrc === 'midi' ? 'Melody (MIDI)' : 'Melody (rough)';
+    if (melodyBtn.textContent !== mtext) melodyBtn.textContent = mtext;
+    melodyBtn.dataset.source = msrc;
+    melodyBtn.title = `Show the melody notes over the waveform (read-only). ${MELODY_TITLE[msrc]}`;
+    const tr = state.services.transport;
+    playBtn.disabled = !tr;
+    ctxBtn.disabled = !tr;
+    playBtn.classList.toggle('playing', !!tr?.playing);
+    playBtn.firstChild.textContent = tr?.playing ? 'Stop ' : 'Play ';
+  }
+
+  function updateInspector() {
+    revalidateSelection();
+    const ev = selectedEvent();
+    inspector.update(state, ui.sel, ev, ev ? entryOf(ev) : null);
+  }
+
+  function setOverlay(on) {
+    ui.overlay = !!on;
+    refreshNotes();
+    touch('buttons');
+  }
+  function refreshNotes() {
+    if (!view) return;
+    if (!ui.overlay) { view.setNotes(null); return; }
+    const notes = state.melodyNotes?.length ? state.melodyNotes : detectedMelody(state.song);
+    view.setNotes(notes);
+  }
+
+  // ---- playback -------------------------------------------------------------------------------
+
+  function playVisible() {
+    const tr = state.services.transport;
+    if (!tr || !state.grid) return;
+    if (tr.playing) { tr.stop(); return; }
+    const s = sections();
+    let from, to;
+    if (ui.mode === 'sections' && s.length) {
+      from = state.grid.timeAt(s[ui.vi].start_beat);
+      to = state.grid.timeAt(s[Math.min(s.length - 1, ui.vi + 1)].end_beat);
+    } else {
+      from = Math.max(0, view.t0);
+      to = view.t1;
+    }
+    try { tr.play({ from, to }); } catch (e) { console.warn('play failed:', e); }
+  }
+
+  function playContext() {
+    const tr = state.services.transport;
+    if (!tr || !state.loop) return;
+    try { tr.playContext(state.loop.cursor); } catch (e) { console.warn('play failed:', e); }
+  }
+
+  function onTransportState(e) {
+    const playing = !!e?.detail?.playing;
+    const tr = state.services.transport;
+    if (view) {
+      if (playing && tr) { view.setPlayheadSource(() => (tr.playing ? tr.position() : null)); view.setFollow(ui.mode === 'beat' ? null : 'page'); } else { view.setPlayheadSource(null); view.setPlayhead(null); view.setFollow(null); }
+    }
+    touch('buttons');
+  }
+
+  // ---- keyboard -------------------------------------------------------------------------------
+
+  function onKey(e) {
+    if (!state.isOpen || !state.loop) return false;
+    const t0 = performance.now();
+    const handled = key(e);
+    if (handled) {
+      perf.keyAt = e.timeStamp || t0;
+      perf.keyCode = e.code;
+      perf.keys++;
+      perf.handlerMs.push(performance.now() - t0);
+      if (perf.handlerMs.length > LATENCY_LOG) perf.handlerMs.splice(0, perf.handlerMs.length - LATENCY_LOG);
+      // The cursor layer always redraws, so the frame that answers the key is measured.
+      view?.invalidateDynamic();
+    }
+    return handled;
+  }
+
+  /** Window capture, ahead of the shell: see pointerSelect. */
+  function onSelectKey(e) {
+    const t = e.target;
+    if (!pointerSelect || t !== pointerSelect || document.activeElement !== t) return;
+    if (e.key === 'Tab' || e.altKey || e.ctrlKey || e.metaKey || e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt') return;
+    pointerSelect = null;
+    t.blur();
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    if (document.querySelector('.modal-backdrop') || (app?.current && app.current.onKey !== onKey)) return;
+    // The key still targets the select, so the shell would ignore it: route
+    // it here and keep its default (a value change) off the now-blurred select.
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    onKey(e);
+  }
+
+  function key(e) {
+    const ctrl = e.ctrlKey || e.metaKey, shift = e.shiftKey, alt = e.altKey;
+    const c = e.code;
+    const plain = !ctrl && !alt;
+    switch (c) {
+      case 'Space': if (!plain) return false; doAct('placeNext', { opposite: shift }); return true;
+      case 'KeyR': if (!plain) return false; doAct('repeat', { opposite: shift }); return true;
+      case 'KeyX':
+        if (alt) return false;
+        if (ctrl && shift) { doAct('fullStop'); return true; }
+        if (ctrl) return false;
+        doAct('rest', { hard: shift });
+        return true;
+      case 'KeyH': if (!plain) return false; doAct('hold'); return true;
+      case 'KeyS': if (!plain) return false; doAct('skip'); return true;
+      case 'KeyZ':
+        if (alt) return false;
+        if (ctrl) { doAct(shift ? 'redo' : 'undo'); afterUndo(); return true; }
+        if (!e.repeat) toggleSong();
+        return true;
+      case 'KeyY': if (!ctrl || alt) return false; doAct('redo'); afterUndo(); return true;
+      case 'Backspace': if (!plain) return false; doAct('undo'); afterUndo(); return true;
+      case 'BracketLeft': if (!plain) return false; doAct('halveStep'); return true;
+      case 'BracketRight': if (!plain) return false; doAct('doubleStep'); return true;
+      case 'KeyT': if (!plain) return false; if (!e.repeat) doAct('toggleTriplet'); return true;
+      case 'Tab': if (ctrl || alt) return false; if (!e.repeat) doAct('switchClip', shift ? -1 : 1); return true;
+      case 'KeyP': if (!plain) return false; if (!e.repeat) playContext(); return true;
+      case 'Enter': case 'NumpadEnter': if (!plain) return false; if (!e.repeat) playVisible(); return true;
+      case 'Escape':
+        if (leaveBeatZoom()) return true;
+        if (ui.sel) { select(null); return true; }
+        if (prop.visible) { dismissPropagation(prop.toIndex); return true; }
+        return false;
+      case 'ArrowLeft': case 'ArrowRight': {
+        if (ctrl || alt) return false;
+        const dir = c === 'ArrowRight' ? 1 : -1;
+        if (ui.sel) { nudgeSelected(dir); return true; }
+        const unit = ui.mode === 'beat' ? 1 / ui.sub : loop().effectiveStep;
+        doAct('setCursor', addBeats(loop().cursor, dir * unit));
+        return true;
+      }
+      case 'Delete': if (!plain) return false; if (ui.sel) deleteSelected(); return true;
+      case 'PageDown': if (ctrl || alt) return false; pageBy(+1); return true;
+      case 'PageUp': if (ctrl || alt) return false; pageBy(-1); return true;
+      default: break;
+    }
+    const m = /^(?:Digit|Numpad)([1-9])$/.exec(c);
+    if (m && !ctrl) {
+      if (e.repeat) return true;
+      doAct('setVoice', Number(m[1]) + (alt ? 9 : 0));
+      return true;
+    }
+    return false;
+  }
+
+  /** Undo/redo can drop the selected event or bring the cursor back across sections. */
+  function afterUndo() {
+    revalidateSelection();
+    view?.invalidateStatic();
+  }
+
+  // ---- state subscriptions --------------------------------------------------------------------
+
+  function onEvents(change) {
+    // Follow the selected placement through the change (a move, its undo or
+    // redo) before checking it still exists: position alone is not identity.
+    const next = followSelection(ui.sel, change);
+    if (next !== ui.sel) { ui.sel = next; dirty.inspector = true; dirty.tray = true; }
+    revalidateSelection();
+    view?.invalidateStatic();
+    // Placing into an offered section means Blank.
+    if (prop.visible && !prop.manual) {
+      const s = sections()[prop.toIndex];
+      if (s && eventsInSection(state.project, s).length) dismissPropagation(prop.toIndex);
+    }
+    updateLanes();
+    touch('inspector', 'buttons');
+  }
+
+  function onSong() {
+    if (!view || !state.grid) return;
+    view.setGrid(state.grid);
+    view.setSections(sections());
+    refreshNotes();
+    ui.vi = clamp(ui.vi, 0, maxVi());
+    if (ui.mode === 'sections') showPair(false);
+    view.setCursor(loop()?.cursor);
+    view.invalidate();
+    touch('readout', 'strip', 'inspector', 'buttons', 'tray');
+  }
+
+  function onClips() {
+    indexClips();
+    tray.render(state, clipColorVar);
+    inspector.setSyllables(state.clips);
+    clipsBox.dataset.key = '';
+    revalidateSelection();
+    view?.invalidateStatic();
+    touch('readout', 'tray', 'inspector', 'lanes', 'buttons');
+  }
+
+  function syncAll() {
+    readColors();
+    indexClips();
+    view.setAudio(peaksFor(state.songBuffer), state.song.duration_s || state.songBuffer?.duration);
+    view.setGrid(state.grid);
+    view.setSections(sections());
+    refreshNotes();
+    tray.render(state, clipColorVar);
+    inspector.setSyllables(state.clips);
+    clipsBox.dataset.key = '';
+    revalidateSelection();
+    ui.lanesSig = '';
+    updateLanes();
+    const L = loop();
+    view.setCursor(L.cursor);
+    // Opening (or coming back to) the editor shows the cursor's section pair:
+    // the one recorded in state.view when it holds the cursor, else the
+    // cursor's section as the first of the two.
+    const k = cursorSection();
+    const want = Number.isInteger(state.view?.section) ? state.view.section : 0;
+    ui.vi = clamp(k >= want && k <= want + 1 ? want : k, 0, maxVi());
+    ui.lastSec = k;
+    if (ui.mode === 'beat') zoomBeat(ui.zoomK, { animate: false, moveCursor: false });
+    else if (ui.mode === 'song') view.showAll();
+    else showPair(false);
+    const tr = state.services.transport;
+    onTransportState({ detail: { playing: !!tr?.playing } });
+    touch('readout', 'strip', 'tray', 'inspector', 'buttons', 'lanes');
+  }
+
+  // ---- screen contract ------------------------------------------------------------------------
+
+  return {
+    el,
+    title: 'Editor',
+    mount() {
+      if (!state.isOpen) return;
+      if (!view) createView();
+      live?.dispose();
+      live = new Disposer();
+      live.add(state.subscribe('events', (change) => onEvents(change)));
+      live.add(state.subscribe('session', () => afterSession(ui.explicit)));
+      live.add(state.subscribe('song', () => onSong()));
+      live.add(state.subscribe('clips', () => onClips()));
+      live.add(state.subscribe('project', () => { refreshNotes(); view?.invalidateStatic(); touch('inspector', 'buttons'); }));
+      live.on(window, 'keydown', (e) => onSelectKey(e), true);
+      const tr = state.services.transport;
+      if (tr?.addEventListener) live.on(tr, 'state', (e) => onTransportState(e));
+      syncAll();
+    },
+    unmount() {
+      live?.dispose();
+      live = null;
+      hideTip();
+      ui.drag = null;
+      ui.free = false;
+      view?.setPlayheadSource(null);
+    },
+    destroy() {
+      live?.dispose();
+      live = null;
+      hostRO?.disconnect();
+      view?.dispose();
+      view = null;
+      d.dispose();
+    },
+    onKey,
+    /** Debug and e2e handle: what the editor shows and how fast it answered keys. */
+    get debug() {
+      return {
+        view, mode: ui.mode, vi: ui.vi, zoomK: ui.zoomK, sub: ui.sub, selection: ui.sel ? { ...ui.sel } : null,
+        lanes: view ? view.layout.lanes.map((l) => ({ id: l.id, y: l.y, h: l.h, active: !!l.lane.active })) : [],
+        blocks: blocks.list().map((b) => ({
+          kind: b.kind, voice: b.ref.voice, pos: b.ref.pos, key: b.kind === 'place' ? b.ref.key : null,
+          syllable: b.kind === 'place' ? b.ref.syllableId : null, x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, warn: b.warn,
+          warnings: b.kind === 'place' ? [...(b.ref.warnings || [])] : [],
+        })),
+        blockStats: { ...blocks.stats },
+        propagation: prop.visible ? { toIndex: prop.toIndex, mode: prop.mode, from: Number(prop.from.value), activeOnly: prop.activeOnly.checked } : null,
+        overlay: ui.overlay,
+        status: ui.status,
+        perf: {
+          keys: perf.keys,
+          frames: perf.frames,
+          handlerMs: perf.handlerMs.slice(),
+          latencyMs: Array.from(perf.latency.subarray(0, Math.min(perf.nLat, LATENCY_LOG))),
+        },
+        resetPerf() { perf.handlerMs.length = 0; perf.nLat = 0; perf.keys = 0; perf.frames = 0; perf.keyAt = 0; },
+        zoomBeat: (k) => zoomBeat(k),
+        snapTo,
+      };
+    },
+  };
 }

@@ -28,6 +28,9 @@ export const PITCH_HOP_S = 0.01;
 export const PITCH_WIN_S = 0.04;
 /** Normalized autocorrelation a frame must reach to count as voiced. */
 export const VOICED_CORR = 0.5;
+/** ...and the same measure in the voice band, at the same period, for the
+ *  frame to count toward the voiced fraction (see voiceBandCorr). */
+export const VOICE_BAND_CORR = 0.4;
 /** Pitch is taken from voiced frames within this many dB of the slice's
  *  loudest voiced frame (see voicedFrames). */
 export const PITCH_SELECT_DB = 12;
@@ -261,6 +264,8 @@ class ClipContext {
       lagMax: Math.min(win - 2, Math.ceil(rate / F0_MIN_HZ)),
       f0: new Float32Array(frames),   // Hz, 0 when no periodicity found
       corr: new Float32Array(frames), // normalized autocorrelation at the chosen lag
+      bandCorr: new Float32Array(frames), // the same in the voice band (frames with corr >= VOICED_CORR)
+      band: this.band, sr,
       done: new Uint8Array(frames),
       corrBuf: new Float64Array(win + 2),
     };
@@ -320,6 +325,48 @@ function pitchFrame(P, k) {
   const off = Math.abs(den) > 1e-12 ? Math.max(-0.5, Math.min(0.5, 0.5 * (l0 - l2) / den)) : 0;
   P.f0[k] = Math.max(F0_MIN_HZ, Math.min(F0_MAX_HZ, rate / (lag + off)));
   P.corr[k] = l1;
+  if (l1 >= VOICED_CORR) P.bandCorr[k] = voiceBandCorr(P.band, P.sr, k, rate / (lag + off));
+}
+
+/**
+ * Normalized autocorrelation of the 250-3500 Hz voice band over frame k's
+ * window, at the period the pitch signal found (best of the nearest three
+ * whole lags at the full sample rate).
+ *
+ * Periodicity below 1 kHz is not proof of voice: music or hum left in a
+ * separated stem is periodic too, and under an unvoiced fricative it made
+ * the example's /ch/ (2.96-3.20 s) read 25% voiced at 117 Hz, over the 20%
+ * under which pitch shifting is skipped (Praat: 0%). A voice's harmonics are
+ * periodic at the same period up through its formants; a bass note's or a
+ * hum's are not, and the fricative noise around them is not periodic at all.
+ * Against Praat's voicing (to_pitch_ac, 65-600 Hz) on every 10 ms frame of
+ * the dev set's phrases and the example clip, stem and raw source each
+ * (4,966 frames), frame agreement is 79.7% without this check and 83.6 /
+ * 84.3 / 84.4 / 84.7% with VOICE_BAND_CORR at 0.35 / 0.4 / 0.45 / 0.5; the
+ * /s/ of "son" stays voiced, as Praat has it. The /ch/ reads 8% at 0.3 and
+ * 0% from 0.35 up, and above 0.4 real vowels start to drop out: the raw
+ * take's "bitch" (Praat 23% voiced) reads 25% at 0.4, 20% at 0.45 and 13% at
+ * 0.5.
+ */
+function voiceBandCorr(band, sr, k, f0) {
+  const win = Math.round(PITCH_WIN_S * sr);
+  const a = Math.max(0, Math.round(k * PITCH_HOP_S * sr - win / 2));
+  const b = Math.min(band.length, a + win);
+  const L = Math.round(sr / f0);
+  let best = 0;
+  for (let lag = Math.max(1, L - 1); lag <= L + 1; lag++) {
+    const end = b - lag;
+    if (end - a < lag) break;
+    let r = 0, e1 = 0, e2 = 0;
+    for (let i = a; i < end; i++) {
+      const u = band[i], v = band[i + lag];
+      r += u * v; e1 += u * u; e2 += v * v;
+    }
+    const d = Math.sqrt(e1 * e2);
+    const c = d > 1e-20 ? r / d : 0;
+    if (c > best) best = c;
+  }
+  return best;
 }
 
 /** Frame indices whose centres lie in [start, end). */
@@ -335,13 +382,20 @@ function frameRange(P, start, end) {
  * peak, and a neighbouring frame is voiced too (isolated periodic frames are
  * noise far more often than speech).
  *
+ * `voiceBand` counts the voiced frames whose voice band is periodic at the
+ * same period as well (voiceBandCorr >= VOICE_BAND_CORR, with a neighbour
+ * that also is): the voiced fraction's numerator. The pitch keeps using every
+ * voiced frame. Thinned out by the band check, the frames left in a weak
+ * syllable can agree on a wrong pitch and pass as confident: the example's
+ * "a", unvoiced to Praat, read a confident 307 Hz at 0.4.
+ *
  * `selected` are the voiced frames within PITCH_SELECT_DB of the span's
  * loudest voiced frame: the part of the syllable whose pitch is heard. A
  * nasal or murmured onset is voiced but 15-20 dB under its vowel, and its
  * estimates wander (the example's /m/ reads 132-306 Hz where the vowel sits at
  * 428 Hz); left in, it outnumbered the vowel and pulled the auto-cut "moth"
  * median 6 semitones flat.
- * @returns {{ total: number, voicedHz: number[], selectedHz: number[] }}
+ * @returns {{ total: number, voicedHz: number[], selectedHz: number[], voiceBand: number }}
  */
 export function voicedFrames(mono, sampleRate, start, end) {
   const P = clipContext(mono, sampleRate).pitch;
@@ -349,17 +403,19 @@ export function voicedFrames(mono, sampleRate, start, end) {
   const lo = Math.max(0, k0 - 1), hi = Math.min(P.frames - 1, k1 + 1);
   for (let k = lo; k <= hi; k++) pitchFrame(P, k);
   const isV = (k) => k >= 0 && k < P.frames && P.f0[k] > 0 && P.corr[k] >= VOICED_CORR;
+  const isB = (k) => isV(k) && P.bandCorr[k] >= VOICE_BAND_CORR;
   const voiced = [];
-  let loudest = -Infinity;
+  let loudest = -Infinity, voiceBand = 0;
   for (let k = k0; k <= k1; k++) {
     if (isV(k) && (isV(k - 1) || isV(k + 1))) {
       voiced.push(k);
       if (P.energyDb[k] > loudest) loudest = P.energyDb[k];
+      if (isB(k) && (isB(k - 1) || isB(k + 1))) voiceBand++;
     }
   }
   const selectedHz = [];
   for (const k of voiced) if (P.energyDb[k] >= loudest - PITCH_SELECT_DB) selectedHz.push(P.f0[k]);
-  return { total: Math.max(0, k1 - k0 + 1), voicedHz: voiced.map((k) => P.f0[k]), selectedHz };
+  return { total: Math.max(0, k1 - k0 + 1), voicedHz: voiced.map((k) => P.f0[k]), selectedHz, voiceBand };
 }
 
 /** Interquartile range of frequencies, in semitones. */
@@ -384,10 +440,19 @@ export function median(values) {
  * rises that lead into sound within ANCHOR_GATE_DB of the slice's loudest
  * point. Falls back to the steepest rise anywhere in the window, then to the
  * start. Sub-millisecond by parabolic interpolation of the slope peak.
+ *
+ * Deliberately the plain rule (spec step 4, ARCHITECTURE speech/*). A plosive
+ * burst or a noise hit can out-rise the vowel behind it (the example's "son"
+ * and "bitch" anchor 56 and 44 ms early); the slice editor's draggable anchor
+ * is the fix for those. A vowel-onset refinement (skip rises not followed by
+ * voicing at the slice's median pitch) fixed both on hand slices but lost on
+ * the dev set's other slice constructions (dip cuts, proposeCuts slices,
+ * tight and wide lead-ins: worse in 8 of 12 file x construction cells), and,
+ * by depending on the slice median pitch and the window edge, made the anchor
+ * jump by up to 117 ms while the far cut was dragged.
  */
 export function findAnchor(mono, sampleRate, start, end) {
-  const E = clipContext(mono, sampleRate).env;
-  const { db, slope, frames } = E;
+  const { db, slope, frames } = clipContext(mono, sampleRate).env;
   const toK = (t) => Math.max(1, Math.min(frames - 2, Math.round(t / ENV_HOP_S)));
   const kS = toK(start), kE = Math.max(kS, toK(end) - 1);
   const kW = Math.max(kS, Math.min(kE, toK(start + 0.6 * (end - start))));
@@ -401,10 +466,8 @@ export function findAnchor(mono, sampleRate, start, end) {
     if (v <= 0) continue;
     if (v > any) { any = v; anyK = k; }
     if (v <= best) continue;
-    let reach = -Infinity;
     const kl = Math.min(kE, k + look);
-    for (let j = k; j <= kl; j++) if (db[j] > reach) reach = db[j];
-    if (reach >= gate) { best = v; bestK = k; }
+    for (let j = k; j <= kl; j++) if (db[j] >= gate) { best = v; bestK = k; break; }
   }
   const k = bestK >= 0 ? bestK : anyK;
   if (k < 0) return start;
@@ -439,9 +502,11 @@ export function loudnessDb(mono, sampleRate, start, end) {
 export function measureSlice(mono, sampleRate, { start, end }) {
   if (!(end > start)) throw new RangeError(`slice end (${end}) must be after start (${start})`);
   const anchor = findAnchor(mono, sampleRate, start, end);
-  const { total, voicedHz, selectedHz } = voicedFrames(mono, sampleRate, start, end);
-  const voiced = total ? voicedHz.length / total : 0;
-  const f0 = median(selectedHz);
+  const { total, selectedHz, voiceBand } = voicedFrames(mono, sampleRate, start, end);
+  const voiced = total ? voiceBand / total : 0;
+  // No frame periodic in the voice band means no voice to take a pitch from
+  // (the stem's /ch/ read a confident 117 Hz off the bleed under it).
+  const f0 = voiceBand ? median(selectedHz) : null;
   return {
     anchor,
     f0_hz: f0,
@@ -458,13 +523,18 @@ export function measureSlice(mono, sampleRate, { start, end }) {
  * Clip pitch median: the median over the selected voiced frames (see
  * voicedFrames) of every given span, the same frames each slice's own f0
  * comes from, so the octave guard compares like with like. Steadier than a
- * median of per-slice medians on short clips.
+ * median of per-slice medians on short clips. A span with no frame voiced in
+ * the voice band has no f0 of its own (measureSlice), so its frames (bleed
+ * under a fricative) stay out of the median too.
  * @param {Array<{start: number, end: number}>} spans
  * @returns {number|null}
  */
 export function clipMedianHz(mono, sampleRate, spans) {
   const all = [];
-  for (const s of spans) for (const hz of voicedFrames(mono, sampleRate, s.start, s.end).selectedHz) all.push(hz);
+  for (const s of spans) {
+    const v = voicedFrames(mono, sampleRate, s.start, s.end);
+    if (v.voiceBand) for (const hz of v.selectedHz) all.push(hz);
+  }
   return median(all);
 }
 

@@ -193,8 +193,8 @@ function printSummary(song, report, ms) {
   lines.push(`bpm          ${song.bpm}   meter ${m.meter}/4 (bar lengths ${JSON.stringify(m.counts)}), pickup ${m.pickup} beats`);
   lines.push(`beats        ${song.beats.length} (${m.bars} downbeats), ${song.beats[0].t.toFixed(3)} .. ${song.beats.at(-1).t.toFixed(3)} s`);
   lines.push(`sections     ${song.sections.map((s) => `${s.label} ${barsOf(s.end_beat - s.start_beat)} bars`).join(' | ')}`);
-  lines.push(`key          ${song.key.tonic} ${song.key.scale} (confidence ${song.key.confidence})`);
-  lines.push(`key regions  ${song.key_regions.map((r) => `${r.tonic} ${r.scale} beats ${r.start_beat}-${r.end_beat} (conf ${r.confidence})`).join(' | ')}`);
+  lines.push(`key          ${song.key.tonic} ${song.key.scale} (pitch set ${song.key.confidence}, vendored ${song.key.mode_confidence})`);
+  lines.push(`key regions  ${song.key_regions.map((r) => `${r.tonic} ${r.scale} beats ${r.start_beat}-${r.end_beat} (pitch set ${r.confidence}, vendored ${r.mode_confidence})`).join(' | ')}`);
   lines.push(`chords[16]   ${song.chords.slice(0, 16).map((c) => `${c.root}${c.quality === 'min' ? 'm' : ''}@${c.start_beat}`).join(' ')}`);
   lines.push(`chords       ${song.chords.length} bars with a chord`);
   lines.push(`melody       ${song.melody.length} notes`);

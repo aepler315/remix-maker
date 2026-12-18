@@ -5,10 +5,20 @@
 //
 // Scheduling rules
 // - 'now' jobs always run before queued 'ahead' jobs.
-// - 'ahead' jobs never occupy the last worker, so a 'now' job never waits
-//   behind a running 'ahead' render. The pool therefore has at least 2 workers.
+// - An 'ahead' job starts only when no 'now' job is queued or running, and at
+//   most aheadLimitFor(live workers) = max(1, live - 2) run at once. On the
+//   default 3-worker pool that keeps 2 workers free, so the two 'now' jobs a
+//   placement produces (the new entry and the one whose slot it closes) both
+//   start at once. Renders cannot be pre-empted, so this is the strongest
+//   guarantee short of killing workers: more simultaneous 'now' jobs than free
+//   workers can still wait behind a running 'ahead' render, and a 2-worker
+//   pool keeps only one worker free. The pool has at least 2 workers.
 // - Requests for a job already queued or running share its promise; a 'now'
 //   request promotes a queued 'ahead' job.
+// - A job posted to a worker that then fails to load goes back to the front of
+//   its queue (it never ran). A worker that crashes after it was ready rejects
+//   its job: that job may be what crashed it, and retrying could take down the
+//   rest of the pool.
 // - job.samples is copied to the worker, never transferred: the same slice is
 //   rendered again and again. Only the result buffer is transferred back.
 //
@@ -89,6 +99,14 @@ export class LruByteCache {
   }
 }
 
+/**
+ * Most 'ahead' renders allowed at once with `live` workers: all but two, at
+ * least one (prefetching must still happen on a 2-worker pool).
+ */
+export function aheadLimitFor(live) {
+  return Math.max(1, live - 2);
+}
+
 /** navigator.hardwareConcurrency - 1, capped at 3, at least 1 (the contract's default). */
 export function defaultPoolSize() {
   const hc = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2;
@@ -122,21 +140,22 @@ export class FitClient {
    */
   constructor({ poolSize = defaultPoolSize(), maxCacheBytes = DEFAULT_CACHE_BYTES, warmup = true, workerFactory = defaultWorkerFactory, onRender = null } = {}) {
     this.poolSize = Math.max(2, Math.floor(poolSize) || 0);
-    this.aheadLimit = this.poolSize - 1;
+    this.aheadLimit = aheadLimitFor(this.poolSize);
     this.cache = new LruByteCache(maxCacheBytes);
     this.onRender = onRender;
-    this.stats = { hits: 0, misses: 0, shared: 0, promoted: 0, renders: 0, errors: 0 };
+    this.stats = { hits: 0, misses: 0, shared: 0, promoted: 0, renders: 0, errors: 0, requeued: 0 };
     this._nowQ = [];
     this._aheadQ = [];
     /** @type {Map<string, object>} queued or running task per job key */
     this._tasks = new Map();
     this._aheadRunning = 0;
+    this._nowRunning = 0;
     this._nextId = 1;
     this._fatal = null;
     this._workers = [];
     const readies = [];
     for (let i = 0; i < this.poolSize; i++) {
-      const w = { index: i, worker: null, task: null, alive: true, info: null };
+      const w = { index: i, worker: null, task: null, alive: true, ready: false, info: null };
       readies.push(new Promise((resolve) => { w.readyResolve = resolve; }));
       w.worker = workerFactory(i, { warmup });
       w.worker.onmessage = (ev) => this._onMessage(w, ev.data);
@@ -225,7 +244,9 @@ export class FitClient {
     for (const w of this._workers) {
       if (!w.alive || w.task) continue;
       let task = this._nowQ.shift();
-      if (!task && this._aheadRunning < this.aheadLimit) task = this._aheadQ.shift();
+      // 'ahead' waits for every 'now' job to finish, so a burst of 'now' jobs
+      // finds the reserved workers still free.
+      if (!task && this._nowRunning === 0 && this._aheadRunning < this.aheadLimit) task = this._aheadQ.shift();
       if (!task) return;
       this._start(w, task);
     }
@@ -237,6 +258,7 @@ export class FitClient {
     task.startedAs = task.priority;
     task.startedAt = now();
     if (task.startedAs === 'ahead') this._aheadRunning++;
+    else this._nowRunning++;
     w.worker.postMessage({ id: task.id, job: task.job });
   }
 
@@ -245,6 +267,7 @@ export class FitClient {
     w.task = null;
     if (task) {
       if (task.startedAs === 'ahead') this._aheadRunning--;
+      else this._nowRunning--;
       this._tasks.delete(task.key);
     }
     return task;
@@ -254,6 +277,7 @@ export class FitClient {
     if (!msg) return;
     if (msg.type === 'ready') {
       w.info = msg.info || null;
+      w.ready = !msg.error;
       w.readyResolve(msg.error ? { index: w.index, error: msg.error } : { index: w.index, info: msg.info });
       if (msg.error) this._onWorkerFailure(w, msg.error);
       return;
@@ -288,12 +312,26 @@ export class FitClient {
     w.alive = false;
     w.readyResolve({ index: w.index, error: message });
     const task = this._finish(w);
-    if (task) { this.stats.errors++; task.reject(new Error(message)); }
+    if (task) {
+      if (!w.ready) {
+        // Posted before the worker was ready (app code renders without
+        // awaiting `ready`): it never ran, so another worker takes it.
+        // With no worker left, _fail below rejects it with the queue.
+        task.worker = null;
+        task.startedAs = null;
+        this._tasks.set(task.key, task);
+        (task.priority === 'now' ? this._nowQ : this._aheadQ).unshift(task);
+        this.stats.requeued++;
+      } else {
+        this.stats.errors++;
+        task.reject(new Error(message));
+      }
+    }
     try { w.worker.terminate(); } catch { /* already gone */ }
-    if (!this._workers.some((x) => x.alive)) this._fail(`no fit worker could start: ${message}`);
+    const live = this._workers.filter((x) => x.alive).length;
+    if (!live) this._fail(`no fit worker could start: ${message}`);
     else {
-      // Fewer workers now; keep one free for 'now' work when possible.
-      this.aheadLimit = Math.max(1, this._workers.filter((x) => x.alive).length - 1);
+      this.aheadLimit = aheadLimitFor(live);
       this._pump();
     }
   }

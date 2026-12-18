@@ -12,7 +12,10 @@
 //    from the grid, so it corrects drift and nothing else. A louder onset
 //    class elsewhere in the beat (swung off-beats, anticipations, a skank)
 //    can never pull it: the grid may only move away from midio's phase in
-//    small steps that each land on an onset peak.
+//    small steps that each land on an onset peak. Through a stretch with no
+//    onsets at all (a break, a held pad) it takes the line between the
+//    locked windows either side, so midio's period bias does not keep
+//    accumulating where nothing can correct it.
 //
 // 2. refineBeats: the spec's sub-beat refinement. Each beat moves to the
 //    strongest onset-envelope peak within +/-30 ms when that peak is clear
@@ -99,14 +102,25 @@ export const RELOCK_DEFAULTS = Object.freeze({
   peakProminence: 0.3,
   /** Sharpness of the on-peak weight on a peak's flanks. */
   peakPower: 4,
+  /** Place each locked window's offset at the vertex of the onset peak its
+   *  path state sits on (subStepOffsets) instead of on the offset grid. */
+  subStep: true,
   /** Evidence (0-1) needed at the destination of any step away from midio's
    *  phase: the grid moves away only by riding an onset peak. */
   minMoveEvidence: 0.35,
+  /** Windows with less evidence than this (next to none: the path there
+   *  only carries its last offset on) take the line between the windows with
+   *  evidence around them (bridgeGaps). 0 turns bridging off. */
+  bridgeEvidence: 0.1,
   /** Cost per beat of offset change for steps up to maxStepBeats... */
   changeCost: 2,
   /** ...and of any larger change, which is only allowed back toward midio's
    *  phase (where its grid re-anchored after a drift). */
   jumpCost: 3,
+  /** A move of midio's own grid against its steady beat between two windows
+   *  (a re-anchor) of at least this many beats may be followed at no cost
+   *  (reanchorSteps). 0 turns it off. */
+  reanchorMinBeats: 0.05,
   /** Cost per beat of offset per window: where the evidence is equal, midio's
    *  phase wins. */
   zeroPrior: 0.1,
@@ -428,7 +442,8 @@ function* relockSteps(beatTimesSec, channels, sampleRate, opts) {
   const frames = Math.max(1, Math.ceil((t1 - t0) / A.hopSec) + 1);
   const total = frames + A.o.lag;
   const powers = new Float64Array(total * A.nb);
-  const CHUNK = 2048;
+  // ~10 ms of FFTs per piece.
+  const CHUNK = 512;
   for (let f = 0; f < total; f += CHUNK) {
     fillPowers(A, t0, f, Math.min(CHUNK, total - f), powers);
     yield;
@@ -468,9 +483,21 @@ function* relockSteps(beatTimesSec, channels, sampleRate, opts) {
   // Constrained Viterbi over windows. Steps toward offset 0 (midio's phase)
   // are always allowed; a step away from it must be small and land on an
   // onset peak, so the path can follow a peak that slides away from the grid
-  // but can never walk through a valley to a different onset.
+  // but can never walk through a valley to a different onset. A window with
+  // no onset to speak of (a break, a pad) has no valley to cross: there the
+  // path may drift by small steps either way, so midio's period bias through
+  // a long gap does not leave the grid stranded, more than one step from the
+  // onsets, when they return.
+  const blank = new Uint8Array(W);
+  for (let w = 0; w < W; w++) {
+    let top = 0;
+    for (let k = 0; k < K; k++) if (ev[w * K + k] > top) top = ev[w * K + k];
+    blank[w] = top < o.bridgeEvidence ? 1 : 0;
+  }
   const step = o.maxOffsetBeats / S;
   const maxStep = Math.max(1, Math.round(o.maxStepBeats / step));
+  const centres = starts.map((a) => a + (Math.min(n, a + o.windowBeats) - 1 - a) / 2);
+  const follow = reanchorSteps(B, centres, step, o.reanchorMinBeats);
   const startMax = Math.round(o.startRadiusBeats / step);
   const prior = (k) => o.zeroPrior * Math.abs(offsets[k]);
   let cost = new Float64Array(K), next = new Float64Array(K);
@@ -489,13 +516,26 @@ function* relockSteps(beatTimesSec, channels, sampleRate, opts) {
     const e = w * K;
     for (let k = 0; k < K; k++) {
       const mk = Math.abs(k - S);
-      const canMoveAway = ev[e + k] >= o.minMoveEvidence;
+      const canMoveAway = blank[w] === 1 || ev[e + k] >= o.minMoveEvidence;
       let best = -Infinity, arg = k;
       for (let j = Math.max(0, k - maxStep), j1 = Math.min(K - 1, k + maxStep); j <= j1; j++) {
         if (cost[j] === -Infinity) continue;
         if (mk > Math.abs(j - S) && !canMoveAway) continue;
         const v = cost[j] - o.changeCost * Math.abs(k - j) * step;
         if (v > best) { best = v; arg = j; }
+      }
+      // Where midio's own grid re-anchored between the two windows, the
+      // offset that keeps the same audio position moved by `d` steps: the
+      // path may follow that move as cheaply as standing still. Moving away
+      // from midio's phase beyond it still needs evidence.
+      const d = follow[w];
+      if (d !== 0) {
+        for (let j = Math.max(0, k - d - maxStep), j1 = Math.min(K - 1, k - d + maxStep); j <= j1; j++) {
+          if (cost[j] === -Infinity) continue;
+          if (mk > Math.abs(j + d - S) && !canMoveAway) continue;
+          const v = cost[j] - o.changeCost * Math.abs(k - j - d) * step;
+          if (v > best) { best = v; arg = j; }
+        }
       }
       // A jump of any size back toward midio's phase.
       if (mk < S && farther[mk + 1] - o.jumpCost > best) { best = farther[mk + 1] - o.jumpCost; arg = farArg[mk + 1]; }
@@ -512,17 +552,20 @@ function* relockSteps(beatTimesSec, channels, sampleRate, opts) {
 
   // Each window's offset belongs to its centre; beats interpolate between
   // window centres and hold the end values beyond them.
-  const centres = starts.map((a) => a + (Math.min(n, a + o.windowBeats) - 1 - a) / 2);
+  const pathOff = Float64Array.from(path, (p) => offsets[p]);
+  if (o.subStep) subStepOffsets(pathOff, path, raw, ev, K, step, o.bridgeEvidence);
+  const pathEv = Float64Array.from(path, (p, i) => ev[i * K + p]);
+  const off = o.bridgeEvidence > 0 ? bridgeGaps(pathOff, pathEv, centres, o.bridgeEvidence) : pathOff;
   const offsetsBeats = new Array(n);
   let w = 0;
   for (let i = 0; i < n; i++) {
     while (w + 1 < W && centres[w + 1] <= i) w++;
     let d;
-    if (i <= centres[0]) d = offsets[path[0]];
-    else if (w + 1 >= W) d = offsets[path[W - 1]];
+    if (i <= centres[0]) d = off[0];
+    else if (w + 1 >= W) d = off[W - 1];
     else {
       const f = (i - centres[w]) / (centres[w + 1] - centres[w]);
-      d = offsets[path[w]] + f * (offsets[path[w + 1]] - offsets[path[w]]);
+      d = off[w] + f * (off[w + 1] - off[w]);
     }
     offsetsBeats[i] = d;
   }
@@ -531,8 +574,110 @@ function* relockSteps(beatTimesSec, channels, sampleRate, opts) {
   // Offsets interpolate smoothly, so the order can only break on a grid far
   // denser than any music; keep the original beat there.
   for (let i = 1; i < n; i++) if (!(times[i] > times[i - 1])) times[i] = Math.max(B[i], times[i - 1] + 1e-3);
-  const windows = starts.map((a, i) => ({ startBeat: a, offsetBeats: offsets[path[i]], evidence: ev[i * K + path[i]] }));
+  const windows = starts.map((a, i) => ({ startBeat: a, offsetBeats: off[i], pathOffsetBeats: pathOff[i], evidence: pathEv[i] }));
   return { times, offsetsBeats, windows, hopMs: (A.hop / sampleRate) * 1000 };
+}
+
+/**
+ * Per window transition (index w: from window w-1 to w), in offset steps,
+ * how far midio's own grid moved against a locally steady beat between the
+ * two window centres; 0 below `minBeats`. midio re-anchors a drifted grid by
+ * stretching or squeezing a bar (Hyrule Castle as Chrome decodes it: four
+ * beats at 808 ms among 759-770 ms ones, a 150 ms correction just before
+ * the end). The relock offset is relative to midio's grid, so to stay on
+ * the same onsets it has to move back by the same amount; without this it
+ * could only do so by a jump that the few windows left at the end of a song
+ * never pay for, and the corrected tail ended up 80-100 ms late. The steady
+ * beat is the running median period over +/-6 beats: a tempo change is a
+ * step the median keeps, a one-bar excursion is not.
+ */
+function reanchorSteps(B, centres, step, minBeats) {
+  const W = centres.length, out = new Int32Array(W);
+  const n = B.length;
+  if (!(minBeats > 0) || n < 3 || W < 2) return out;
+  const P = n - 1, R = 6;
+  const per = new Float64Array(P);
+  for (let i = 0; i < P; i++) per[i] = B[i + 1] - B[i];
+  // E[i]: midio's accumulated excess over the steady beat up to beat i.
+  const E = new Float64Array(n);
+  const win = new Float64Array(2 * R + 1);
+  for (let i = 0; i < P; i++) {
+    const a = Math.max(0, i - R), b = Math.min(P, i + R + 1);
+    for (let k = a; k < b; k++) win[k - a] = per[k];
+    const m = b - a;
+    const sorted = win.subarray(0, m).sort();
+    E[i + 1] = E[i] + per[i] - (m & 1 ? sorted[m >> 1] : 0.5 * (sorted[(m >> 1) - 1] + sorted[m >> 1]));
+  }
+  const at = (c) => {
+    const i = Math.min(n - 2, Math.max(0, Math.floor(c))), f = c - i;
+    return E[i] + f * (E[i + 1] - E[i]);
+  };
+  for (let w = 1; w < W; w++) {
+    const i = Math.min(P - 1, Math.max(0, Math.round(centres[w])));
+    const d = -(at(centres[w]) - at(centres[w - 1])) / per[i];
+    if (Math.abs(d) >= minBeats) out[w] = Math.round(d / step);
+  }
+  return out;
+}
+
+/**
+ * Offsets between the grid points. The Viterbi state is a grid point, one
+ * 0.00625-beat step apart (4.8 ms at 78 BPM), and where two neighbouring
+ * states score about the same the path takes either: a 0.02 ms difference in
+ * midio's grid (Chrome's audio graph against Node's stand-in) moved one
+ * Hyrule Castle window a whole step. A window with evidence moves to the top
+ * of the peak its state is on, at most one step away (a state still climbing
+ * after that is lagging a moving peak on purpose and stays), and then to the
+ * parabola vertex through the top and its neighbours, at most half a step
+ * either way. Both neighbours of a tie climb to the same top, so the offset
+ * now changes smoothly with its input; it is also finer than the grid.
+ * `off` is updated in place.
+ */
+function subStepOffsets(off, path, raw, ev, K, step, minEvidence) {
+  for (let w = 0; w < path.length; w++) {
+    const e = w * K;
+    let q = path[w];
+    if (!(ev[e + q] >= minEvidence)) continue;
+    if (q + 1 < K && raw[e + q + 1] > raw[e + q]) q++;
+    else if (q > 0 && raw[e + q - 1] > raw[e + q]) q--;
+    if ((q + 1 < K && raw[e + q + 1] > raw[e + q]) || (q > 0 && raw[e + q - 1] > raw[e + q])) continue;
+    let d = 0;
+    if (q > 0 && q + 1 < K) {
+      const a = raw[e + q - 1], b = raw[e + q], c = raw[e + q + 1];
+      const den = a - 2 * b + c;
+      if (den < 0) d = Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / den));
+    }
+    off[w] = off[w] + (q - path[w] + d) * step;
+  }
+}
+
+/**
+ * The path through windows with no onset to lock to (path evidence under
+ * `bridgeEvidence`: a sustained pad, a break, a fade). Nothing there says
+ * where the beat is, so the path only carries its last offset on while
+ * midio's period bias keeps accumulating (Hyrule Castle at 99-108 s slides
+ * 45 ms that way). Such a run takes the line between the confident windows
+ * either side of it, which carries their drift rate across; at the start or
+ * end of the song it holds the nearest confident offset. Confident windows
+ * keep their own offsets, so this can only interpolate between positions the
+ * path already locked to, never find a new one.
+ */
+function bridgeGaps(off, ev, centres, minEvidence) {
+  const W = off.length;
+  const out = Float64Array.from(off);
+  let prev = -1;
+  for (let w = 0; w <= W; w++) {
+    if (w < W && !(ev[w] >= minEvidence)) continue;
+    if (w - prev > 1 && (prev >= 0 || w < W)) {
+      for (let i = prev + 1; i < w; i++) {
+        if (prev < 0) out[i] = off[w];
+        else if (w >= W) out[i] = off[prev];
+        else out[i] = off[prev] + ((centres[i] - centres[prev]) / (centres[w] - centres[prev])) * (off[w] - off[prev]);
+      }
+    }
+    prev = w;
+  }
+  return out;
 }
 
 /**

@@ -1,6 +1,6 @@
-/* Remix Maker: design tokens and shared components. Screens add their own
-   rules under a screen-scoped class (e.g. .editor-screen) in this file's
-   sections or in their own <style> blocks; keep the tokens here. */
+/* Remix Maker: design tokens and shared components. Each screen keeps its
+   own rules in src/ui/screens/<name>.css under a screen-scoped class (e.g.
+   .editor-screen), loaded with loadCss; the tokens live only here. */
 
 :root {
   --bg: #0f1116;
@@ -43,6 +43,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .num, .tabular { font-variant-numeric: tabular-nums; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
+.small { font-size: 12px; }
 .hidden { display: none !important; }
 
 /* ---- Top bar ---- */
@@ -56,8 +57,27 @@ button, input, select, textarea { font: inherit; color: inherit; }
 #topbar .tab:hover:not(:disabled) { color: var(--text); background: var(--panel-2); }
 #topbar .tab.active { color: var(--text); background: var(--line); }
 #topbar .tab:disabled { opacity: .35; cursor: default; }
-#topbar .save-status { margin-left: auto; color: var(--faint); font-size: 12px; }
+#topbar .home-btn { background: none; border: 1px solid var(--line-2); border-radius: var(--radius); padding: 4px 10px; color: var(--muted); cursor: pointer; font-size: 13px; }
+#topbar .home-btn:hover, #topbar .home-btn.active { color: var(--text); border-color: var(--muted); }
+/* Navigation is locked while a create runs (App.lockNav). */
+#topbar .brand:disabled, #topbar .home-btn:disabled { opacity: .4; cursor: default; }
+#topbar .brand:disabled:hover { background: none; }
+#topbar .home-btn:disabled:hover { color: var(--muted); border-color: var(--line-2); }
+#topbar .save-status { margin-left: auto; color: var(--faint); font-size: 12px; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+#topbar .save-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0; }
+#topbar .save-status.ok::before, #topbar .save-status.dirty::before, #topbar .save-status.saving::before, #topbar .save-status.bad::before { opacity: 1; }
+#topbar .save-status.ok { color: var(--faint); }
+#topbar .save-status.ok::before { background: var(--good); }
 #topbar .save-status.dirty { color: var(--warn); }
+#topbar .save-status.saving { color: var(--muted); }
+#topbar .save-status.saving::before { animation: pulse .8s ease-in-out infinite alternate; }
+#topbar .save-status.bad { color: var(--bad); }
+@keyframes pulse { from { opacity: .25; } to { opacity: 1; } }
+@media (max-width: 1400px) {
+  #topbar { gap: 8px; }
+  #topbar .tab { padding: 7px 10px; }
+  #topbar .project-name { max-width: 16ch; }
+}
 
 /* ---- Buttons ---- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 12px; border-radius: var(--radius); border: 1px solid var(--line-2); background: var(--panel-2); cursor: pointer; white-space: nowrap; }
@@ -98,8 +118,11 @@ h1 { font-size: 22px; } h2 { font-size: 17px; } h3 { font-size: 14px; color: var
 .chip.good { background: rgba(90, 209, 154, .14); color: var(--good); }
 .badge-warn { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; }
 
-.dropzone { border: 2px dashed var(--line-2); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); cursor: pointer; transition: border-color .15s, background .15s; }
+.file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.dropzone { position: relative; border: 2px dashed var(--line-2); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); cursor: pointer; transition: border-color .15s, background .15s; }
 .dropzone.over, .dropzone:hover { border-color: var(--accent); background: rgba(90, 169, 255, .05); color: var(--text); }
+.dropzone:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dropzone.over { background: rgba(90, 169, 255, .12); }
 .dropzone.filled { border-style: solid; color: var(--text); }
 
 .progress { height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; }
@@ -108,6 +131,15 @@ h1 { font-size: 22px; } h2 { font-size: 17px; } h3 { font-size: 14px; color: var
 table.data { border-collapse: collapse; width: 100%; }
 table.data th, table.data td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 table.data th { color: var(--muted); font-weight: 500; font-size: 12px; }
+table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+.link { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
+.link:hover { text-decoration: underline; }
+.kv { display: grid; gap: 2px; }
+.kv > .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+.kv > .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.warn-text { color: var(--warn); }
+.bad-text { color: var(--bad); }
 
 canvas { display: block; }
 
@@ -121,3 +153,13 @@ canvas { display: block; }
 /* ---- Modal ---- */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(5, 7, 10, .6); display: grid; place-items: center; z-index: 500; }
 .modal { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 20px; min-width: 380px; max-width: 640px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); display: grid; gap: 14px; }
+.modal p { margin: 0; }
+.modal-actions { gap: 8px; }
+.modal .btn.danger { background: rgba(255, 107, 107, .12); }
+.modal .btn.danger:focus-visible, .modal .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ---- Busy overlay ---- */
+.busy-overlay { position: fixed; inset: 44px 0 0; background: rgba(15, 17, 22, .55); display: grid; place-items: center; z-index: 400; }
+.busy-box { display: flex; align-items: center; gap: 12px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; padding: 14px 20px; box-shadow: 0 10px 40px rgba(0, 0, 0, .45); }
+.spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line-2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

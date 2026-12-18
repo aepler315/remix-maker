@@ -10,7 +10,7 @@ import { SONG_JSON_VERSION } from './songJson.js';
 export const CACHE_DB = 'remix-maker-analysis';
 const STORE = 'songs';
 /** Bump when song.json from the same audio would come out differently. */
-export const CACHE_IDENTITY = `${ANALYSIS_REVISION}/song-v${SONG_JSON_VERSION}/fit-2`;
+export const CACHE_IDENTITY = `${ANALYSIS_REVISION}/song-v${SONG_JSON_VERSION}/fit-3`;
 
 /** The live connection (or the open in flight) for one IDBFactory. Never a
  *  failure: a failed or blocked open is forgotten so the next call retries. */

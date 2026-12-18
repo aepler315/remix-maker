@@ -1,0 +1,83 @@
+/* Slice editor (screens/clips.js). Column layout: picker, tools, the timeline
+   (takes the rest of the height), the slice table (capped, scrolls), hints. */
+
+.clips-screen { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 14px 8px; }
+.clips-screen > * { flex: 0 0 auto; min-width: 0; }
+
+/* ---- clip picker ---- */
+.clips-bar { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+.clip-picker { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: thin; min-width: 0; }
+.clip-tab { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: var(--radius); border: 1px solid var(--line-2); background: var(--panel-2); color: var(--muted); cursor: pointer; white-space: nowrap; }
+.clip-tab:hover { color: var(--text); border-color: var(--muted); }
+.clip-tab.active { color: var(--text); border-color: var(--clip-color); background: var(--line); }
+.clip-tab .clip-swatch { width: 9px; height: 9px; border-radius: 3px; background: var(--clip-color); }
+.clip-tab-count { font-size: 11.5px; color: var(--faint); }
+.clip-tab.active .clip-tab-count:not(.warn-text) { color: var(--muted); }
+.clips-bar .placed-chip { white-space: nowrap; }
+
+/* ---- add clip ---- */
+.add-panel { display: grid; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.add-panel .add-zone { padding: 12px; }
+.add-panel .add-transcript { flex: 1; min-width: 200px; }
+.add-status { white-space: nowrap; }
+.clips-empty { padding: 4px 2px; }
+.clips-empty p { margin: 0; }
+
+/* ---- tools ---- */
+.clips-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.transcript-field { display: flex; align-items: center; gap: 8px; flex: 1 1 360px; min-width: 260px; }
+.transcript-field .transcript { flex: 1; min-width: 0; font-size: 15px; padding: 5px 9px; }
+.count-chip { white-space: nowrap; font-variant-numeric: tabular-nums; padding: 3px 10px; }
+.tool-sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 2px; }
+.tap-group { display: inline-flex; align-items: center; gap: 4px; }
+.tap-group .speed-btn { min-width: 34px; }
+.tap-btn.active { border-color: var(--warn); color: var(--warn); }
+.snap-label { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; cursor: pointer; user-select: none; }
+.snap-label input { margin: 0; accent-color: var(--accent); }
+.tap-banner { padding: 5px 12px; border-radius: var(--radius); background: rgba(255, 179, 71, .12); border: 1px solid rgba(255, 179, 71, .35); color: var(--warn); font-size: 13px; }
+.tap-banner strong { color: var(--text); }
+
+/* ---- timeline ---- */
+.clips-timeline { flex: 1 1 auto; min-height: 210px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+.clips-screen.no-clip .clips-timeline { opacity: .35; }
+
+/* ---- slice table ---- */
+.slices-table-wrap { flex: 0 1 auto; max-height: 30vh; min-height: 92px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); scrollbar-width: thin; }
+.slices-table { font-size: 13px; }
+.slices-table th { position: sticky; top: 0; background: var(--panel); z-index: 1; padding: 5px 8px; }
+.slices-table td { padding: 2px 8px; height: 30px; }
+.slices-table tbody tr { cursor: pointer; }
+.slices-table tbody tr:hover { background: var(--panel-2); }
+.slices-table tbody tr.selected { background: rgba(90, 169, 255, .12); box-shadow: inset 3px 0 0 var(--accent); }
+.slices-table .syl-label { font-weight: 650; }
+.slices-table .region-tag { display: inline-block; padding: 0 5px; border-radius: 4px; background: var(--line); color: var(--muted); font-size: 11px; }
+.slices-table .region-row td { color: var(--muted); }
+.slices-table input { padding: 2px 6px; font-size: 13px; }
+.slices-table .note-input { width: 112px; font-variant-numeric: tabular-nums; }
+.slices-table .note-input.manual { color: var(--accent); border-color: rgba(90, 169, 255, .55); }
+.slices-table .note-input.lowconf { color: var(--warn); }
+.slices-table .region-label { width: 130px; color: var(--text); }
+.slices-table .anchor-cell { white-space: nowrap; }
+.slices-table .reset-anchor { font-size: 11.5px; }
+.slices-table .row-actions { white-space: nowrap; text-align: right; width: 1%; }
+.slices-table .row-actions .btn { padding: 1px 7px; }
+
+/* ---- hints ---- */
+/* The hints wrap onto a second line on narrow screens rather than lose the
+   last ones; the readout (cursor time, drag position, undo label) stays on
+   the right of the first line. */
+.clips-hints { display: flex; align-items: flex-start; gap: 4px 14px; white-space: nowrap; min-height: 20px; }
+.clips-hints .hint-list { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; flex: 1 1 auto; min-width: 0; }
+.clips-hints .hint { flex: none; }
+.clips-hints .hint kbd { margin-right: 2px; }
+.clips-hints .readout { flex: none; color: var(--text); font-variant-numeric: tabular-nums; min-width: 16ch; text-align: right; }
+
+@media (max-width: 1500px) {
+  .clips-screen { padding: 8px 10px 6px; gap: 7px; }
+  .clips-hints { font-size: 11px; gap: 4px 10px; }
+  .slices-table .note-input { width: 100px; }
+}
+@media (max-height: 820px) {
+  .slices-table-wrap { max-height: 26vh; }
+  .clips-timeline { min-height: 190px; }
+}

@@ -154,3 +154,38 @@ test('buildClip: slices wholly outside the clip are dropped with a warning, not 
   // Without a collector it still builds.
   assert.equal(buildClip({ id: 'c1', audio: 'a.wav', sampleRate: SR, transcript: 'a', mono, slices: [{ start: 3, end: 4 }] }).syllables.length, 0);
 });
+
+test('buildClip: string labels keep their word index when the transcript gives it', () => {
+  const slices = [0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.7].slice(0, -1).map((s) => ({ start: s, end: s + 0.2 }));
+  const build = (transcript, labels) => buildClip({ id: 'c', audio: 'a.wav', sampleRate: SR, duration: 2, transcript, slices: slices.slice(0, labels.length), labels })
+    .syllables.map((s) => [s.label, s.word]);
+  // Same split as the transcript.
+  assert.deepEqual(build('moth.er fuck.er son of a bitch', ['moth', 'er', 'fuck', 'er', 'son', 'of', 'a', 'bitch']),
+    [['moth', 0], ['er', 0], ['fuck', 1], ['er', 1], ['son', 2], ['of', 3], ['a', 4], ['bitch', 5]]);
+  // A different split of the same words (and case) still spells them out.
+  assert.deepEqual(build('mother fucker', ['Mo', 'ther', 'fuck', 'er']), [['Mo', 0], ['ther', 0], ['fuck', 1], ['er', 1]]);
+  // Retyped labels that no longer spell the words: by position when the count matches the transcript's syllables.
+  assert.deepEqual(build('moth.er son', ['muh', 'thuh', 'sun']), [['muh', 0], ['thuh', 0], ['sun', 1]]);
+  // Neither: the words spelled before the mismatch keep their index, the rest get null.
+  assert.deepEqual(build('moth.er son of', ['moth', 'er', 'sun']), [['moth', 0], ['er', 0], ['sun', null]]);
+  // Object labels are taken as given.
+  assert.deepEqual(build('a b', [{ label: 'x', word: 1 }, { label: 'y', word: 0 }]), [['x', 1], ['y', 0]]);
+  const clip = buildClip({ id: 'c', audio: 'a.wav', sampleRate: SR, duration: 2, transcript: 'moth.er', slices: slices.slice(0, 2), labels: ['moth', 'er'] });
+  assert.deepEqual(validateClip(clip), { ok: true, errors: [], warnings: [] });
+});
+
+test('buildClip: a region slice inside a pause joins the next phrase, one split only', () => {
+  // Review round 2: the pause was counted from both sides of the region,
+  // giving ah:0 gap:1 ah:2 and three phrase entries.
+  const mono = new Float32Array(Math.round(2 * SR));
+  addVowel(mono, SR, { t0: 0.2, t1: 0.5, f0: 220 });
+  addVowel(mono, SR, { t0: 1.2, t1: 1.5, f0: 220 });
+  const clip = buildClip({
+    id: 'c', audio: 'c.wav', sampleRate: SR, transcript: 'ah ah', mono,
+    slices: [{ start: 0.15, end: 0.55 }, { start: 0.55, end: 1.15, kind: 'region', label: 'gap' }, { start: 1.15, end: 1.55 }],
+  });
+  assert.deepEqual(clip.syllables.map((s) => `${s.label}:${s.phrase}`), ['ah:0', 'gap:1', 'ah:1']);
+  assert.equal(clip.phrases.length, 2);
+  assert.equal(clip.phrases[1].start, clip.syllables[1].start);
+  assert.deepEqual(validateClip(clip), { ok: true, errors: [], warnings: [] });
+});
