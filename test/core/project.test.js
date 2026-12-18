@@ -58,7 +58,7 @@ test('normalizeEvent canonicalizes and copies', () => {
   assert.notEqual(e.override, o);
   assert.deepEqual(normalizeEvent({ type: 'place', voice: 1, pos: 0, syllable: 'x', override: {} }), { type: 'place', voice: 1, pos: 0, syllable: 'x' });
   assert.deepEqual(normalizeEvent({ type: 'rest', voice: 3, pos: 2 }), { type: 'rest', voice: 3, pos: 2, hard: false });
-  assert.equal(normalizeEvent({ type: 'rest', voice: 0, pos: 2 }).voice, 1, 'voices are at least 1');
+  assert.equal(normalizeEvent({ type: 'rest', voice: 0, pos: 2 }), null, 'a voice below 1 is invalid, not coerced');
 });
 
 test('normalizeEvents sorts by (pos, voice) and keeps the later duplicate', () => {
@@ -202,28 +202,25 @@ test('serializeProject is 2-space JSON with normalized events, and parseProject 
 const BUG_VALIDATE_SHAPE = 'project.js validateProject throws a TypeError when events is a non-array object or string '
   + '(`(json.events || []).entries` is not a function), and on a null event (`e.type` of null), instead of returning { ok: false }';
 
-test('validateProject survives a malformed events field', { skip: BUG_VALIDATE_SHAPE }, () => {
+test('validateProject survives a malformed events field', () => {
   for (const events of [{}, 'x', 7, [null], [42]]) {
     const r = validateProject({ version: 1, events });
     assert.equal(r.ok, false, JSON.stringify(events));
   }
 });
 
-test('the malformed-events defect is still present (remove the skip above when this fails)', () => {
-  assert.throws(() => validateProject({ version: 1, events: {} }), TypeError);
-  assert.throws(() => validateProject({ version: 1, events: [null] }), TypeError);
-});
 
 const BUG_NEAR_DUPLICATE = 'project.js validateProject keys duplicates on canonicalPos (1e-9), so two events of one voice '
   + 'within POS_EPSILON (1e-6) of each other, which findEvent/putEvent treat as one position, pass without a warning';
 
-test('validateProject warns about events within POS_EPSILON of each other', { skip: BUG_NEAR_DUPLICATE }, () => {
+test('validateProject warns about events within POS_EPSILON of each other', () => {
   const r = validateProject({ version: 1, events: [place(1, 1), place(1, 1.0000004)] });
   assert.ok(r.warnings.some((w) => w.includes('duplicate')));
 });
 
-test('normalizeEvent does not invent a syllable for a place without one', { todo: 'project.js normalizeEvent: String(undefined) — a place event without a syllable gains syllable "undefined" instead of being flagged' }, () => {
-  assert.notEqual(normalizeEvent({ type: 'place', voice: 1, pos: 0 }).syllable, 'undefined');
+test('normalizeEvent does not invent a syllable for a place without one', () => {
+  assert.equal(normalizeEvent({ type: 'place', voice: 1, pos: 0 }), null);
+  assert.throws(() => putEvent(createProject(), { type: 'place', voice: 1, pos: 0 }));
 });
 
 const BUG_NAN_POS = 'project.js normalizeEvent turns a non-numeric pos into NaN and putEvent/normalizeEvents accept it; '
@@ -231,7 +228,7 @@ const BUG_NAN_POS = 'project.js normalizeEvent turns a non-numeric pos into NaN 
   + 'events that exist. parseProject reaches this from a hand-edited project.json ("pos": "x") and never validates. '
   + '(loop.js drops such events itself: PlacementLoop.repairs, applyEdit.)';
 
-test('putEvent refuses a non-finite position', { skip: BUG_NAN_POS }, () => {
+test('putEvent refuses a non-finite position', () => {
   const p = createProject();
   putEvent(p, place(1, 2));
   assert.throws(() => putEvent(p, place(1, NaN)));
@@ -240,50 +237,30 @@ test('putEvent refuses a non-finite position', { skip: BUG_NAN_POS }, () => {
   assert.equal(findEvent(p, 1, 1).pos, 1);
 });
 
-test('parseProject drops or reports an event without a numeric position', { skip: BUG_NAN_POS }, () => {
+test('parseProject drops or reports an event without a numeric position', () => {
   const p = parseProject({ version: 1, events: [place(1, 'x'), place(1, 1)] });
   assert.ok(p.events.every((e) => Number.isFinite(e.pos)));
 });
 
-test('the NaN-position defect is still present (remove the skips above when this fails)', () => {
-  const p = createProject();
-  putEvent(p, place(1, 2));
-  putEvent(p, place(1, NaN));
-  putEvent(p, place(1, 1));
-  assert.deepEqual(p.events.map((e) => e.pos), [2, NaN, 1], 'out of order after a NaN insert');
-  assert.equal(findEvent(p, 1, 1), null, 'an event at pos 1 exists but is not found');
-  assert.ok(Number.isNaN(parseProject({ version: 1, events: [place(1, 'x')] }).events[0].pos));
-});
 
 const BUG_VOICE_COERCE = 'project.js normalizeEvent coerces voice 0, -2 or a non-number to voice 1 (Math.max(1, …)), where '
   + 'it can collide with and replace a real voice-1 event, instead of rejecting it';
 
-test('normalizeEvents rejects voices below 1 instead of moving them to voice 1', { skip: BUG_VOICE_COERCE }, () => {
+test('normalizeEvents rejects voices below 1 instead of moving them to voice 1', () => {
   const out = normalizeEvents([place(1, 0, 'real'), place(0, 0, 'bad')]);
   assert.deepEqual(out.map((e) => e.syllable), ['real']);
 });
 
-test('the voice-coercion defect is still present (remove the skip above when this fails)', () => {
-  assert.deepEqual([0, -2, 'x'].map((v) => normalizeEvent(place(v, 0)).voice), [1, 1, 1]);
-  assert.deepEqual(normalizeEvents([place(1, 0, 'real'), place(0, 0, 'bad')]).map((e) => e.syllable), ['bad'],
-    'voice 0 replaces the real voice-1 event');
-});
 
 const BUG_PARSE_SHAPE = 'project.js parseProject throws a TypeError when events is not an array '
   + '(`(events || []).map` is not a function) instead of treating it as [] with a warning';
 
-test('parseProject survives a non-array events field', { skip: BUG_PARSE_SHAPE }, () => {
+test('parseProject survives a non-array events field', () => {
   for (const events of [{}, 'x', 7]) assert.deepEqual(parseProject({ version: 1, events }).events, []);
 });
 
-test('the parseProject shape defect is still present (remove the skip above when this fails)', () => {
-  assert.throws(() => parseProject({ version: 1, events: {} }), TypeError);
-});
 
-test('normalizeEvents is O(n log n) (20 000 events in well under 50 ms)', {
-  todo: 'project.js normalizeEvents runs findIndex per event (O(n²)): ~3.5 ms at 1000, ~19 ms at 5000, ~215 ms at 20 000 events. '
-    + 'serializeProject and parseProject go through it. (loop.js uses its own O(n log n) normalizeEventList.)',
-}, () => {
+test('normalizeEvents is O(n log n) (20 000 events in well under 50 ms)', () => {
   const big = [];
   for (let i = 0; i < 20000; i++) big.push(place(1 + (i % 4), (i * 7919) % 15000 / 4));
   const t = performance.now();

@@ -525,8 +525,8 @@ test('opening a hand-edited project repairs its event list (sorted, unique, fini
   const loop = new PlacementLoop({ project, clips, grid: hyruleGrid() });
   assert.equal(project.events, eventsRef);
   assert.deepEqual(summary(project), ['1@0:c1s2', '1@2:c1s3']);
-  // parseProject already merged the pair at 0; the NaN position it keeps is dropped here.
-  assert.deepEqual(loop.repairs, ['1 invalid event dropped']);
+  // parseProject already merged the pair at 0 and dropped the non-numeric position.
+  assert.deepEqual(loop.repairs, []);
   loop.setCursor(1);
   loop.placeNext();
   assert.deepEqual(summary(project), ['1@0:c1s2', '1@1:c1s1', '1@2:c1s3']);

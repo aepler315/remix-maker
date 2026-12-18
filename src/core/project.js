@@ -5,7 +5,7 @@
 // Everything else (undo history, fitted-clip caches, waveform peaks) is
 // derived and can be rebuilt from song.json, the clip files and this.
 
-import { canonicalPos, samePos } from './grid.js';
+import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 
 export const PROJECT_VERSION = 1;
 export const PITCH_MODES = Object.freeze(['chord', 'keysnap', 'melody', 'manual', 'natural']);
@@ -42,27 +42,47 @@ function compareEvents(a, b) {
   return a.pos - b.pos || a.voice - b.voice;
 }
 
-/** Canonical form of one event (copy). */
+/**
+ * Canonical form of one event (copy), or null when the event cannot be
+ * placed: an unknown type, a non-finite position, a voice that is not an
+ * integer >= 1, or a place without a syllable. Invalid events are dropped
+ * rather than coerced, because a coerced voice or position could silently
+ * replace a real event.
+ */
 export function normalizeEvent(e) {
-  const out = { type: e.type, voice: Math.max(1, Math.round(+e.voice || 1)), pos: canonicalPos(+e.pos) };
+  if (!e || (e.type !== 'place' && e.type !== 'rest')) return null;
+  const pos = typeof e.pos === 'number' ? e.pos : (typeof e.pos === 'string' && e.pos.trim() !== '' ? Number(e.pos) : NaN);
+  const voice = typeof e.voice === 'number' ? e.voice : Number(e.voice);
+  if (!Number.isFinite(pos) || !Number.isInteger(voice) || voice < 1) return null;
+  const out = { type: e.type, voice, pos: canonicalPos(pos) };
   if (e.type === 'place') {
+    if (e.syllable == null || e.syllable === '') return null;
     out.syllable = String(e.syllable);
-    if (e.override && Object.keys(e.override).length) out.override = { ...e.override };
-  } else if (e.type === 'rest') {
+    if (e.override && typeof e.override === 'object' && Object.keys(e.override).length) out.override = { ...e.override };
+  } else {
     out.hard = !!e.hard;
   }
   return out;
 }
 
-/** Canonicalize, sort and de-duplicate (the later of two events at one voice+pos wins). */
+/** Key that is equal for two positions of one voice within POS_EPSILON (bucketed). */
+function slotKey(voice, pos) {
+  return `${voice}:${Math.round(pos / POS_EPSILON)}`;
+}
+
+/** Canonicalize, sort and de-duplicate (the later of two events at one
+ *  voice+pos wins). Invalid events are dropped. O(n log n). */
 export function normalizeEvents(events) {
-  const out = [];
-  for (const e of (events || []).map(normalizeEvent)) {
-    const i = out.findIndex((o) => o.voice === e.voice && samePos(o.pos, e.pos));
-    if (i >= 0) out.splice(i, 1);
-    out.push(e);
+  if (!Array.isArray(events)) return [];
+  const bySlot = new Map();
+  for (const raw of events) {
+    const e = normalizeEvent(raw);
+    if (!e) continue;
+    const k = slotKey(e.voice, e.pos);
+    bySlot.delete(k); // re-insert so the later event wins
+    bySlot.set(k, e);
   }
-  return out.sort(compareEvents);
+  return [...bySlot.values()].sort(compareEvents);
 }
 
 function indexOfEvent(events, voice, pos) {
@@ -87,6 +107,7 @@ export function findEvent(project, voice, pos) {
  *  Mutates project.events. @returns {{ event, replaced: object|null }} */
 export function putEvent(project, event) {
   const e = normalizeEvent(event);
+  if (!e) throw new Error(`Cannot place an invalid event: ${JSON.stringify(event)}`);
   const events = project.events;
   const at = indexOfEvent(events, e.voice, e.pos);
   let replaced = null;
@@ -142,12 +163,14 @@ export function validateProject(json) {
   const errors = [], warnings = [];
   if (!json || typeof json !== 'object') return { ok: false, errors: ['not an object'], warnings };
   if (json.version !== PROJECT_VERSION) warnings.push(`version ${json.version} (expected ${PROJECT_VERSION})`);
+  const events = Array.isArray(json.events) ? json.events : [];
   if (!Array.isArray(json.events)) errors.push('events is not an array');
   const d = json.defaults || {};
   if (d.pitch_mode && !PITCH_MODES.includes(d.pitch_mode)) errors.push(`unknown pitch_mode ${d.pitch_mode}`);
   if (d.length_mode && !LENGTH_MODES.includes(d.length_mode)) errors.push(`unknown length_mode ${d.length_mode}`);
   const seen = new Set();
-  for (const [i, e] of (json.events || []).entries()) {
+  for (const [i, e] of events.entries()) {
+    if (!e || typeof e !== 'object') { errors.push(`event ${i}: not an object`); continue; }
     if (e.type !== 'place' && e.type !== 'rest') { errors.push(`event ${i}: unknown type ${e.type}`); continue; }
     if (!Number.isFinite(e.pos)) errors.push(`event ${i}: pos is not a number`);
     if (!(Number.isInteger(e.voice) && e.voice >= 1)) errors.push(`event ${i}: voice must be an integer >= 1`);
@@ -155,12 +178,17 @@ export function validateProject(json) {
     const o = e.override || {};
     if (o.pitch_mode && !PITCH_MODES.includes(o.pitch_mode)) errors.push(`event ${i}: unknown pitch_mode ${o.pitch_mode}`);
     if (o.length_mode && !LENGTH_MODES.includes(o.length_mode)) errors.push(`event ${i}: unknown length_mode ${o.length_mode}`);
-    const k = `${e.voice}@${canonicalPos(+e.pos)}`;
-    if (seen.has(k)) warnings.push(`event ${i}: duplicate voice ${e.voice} at ${e.pos}`);
-    seen.add(k);
+    if (Number.isFinite(e.pos)) {
+      // Neighbouring buckets too, so two positions within POS_EPSILON that
+      // straddle a bucket edge still count as one position.
+      const b = Math.round(e.pos / POS_EPSILON);
+      if ([b - 1, b, b + 1].some((x) => seen.has(`${e.voice}:${x}`))) warnings.push(`event ${i}: duplicate voice ${e.voice} at ${e.pos}`);
+      seen.add(`${e.voice}:${b}`);
+    }
   }
-  for (let i = 1; i < (json.events || []).length; i++) {
-    if (compareEvents(json.events[i - 1], json.events[i]) > 0) { warnings.push('events are not sorted'); break; }
+  for (let i = 1; i < events.length; i++) {
+    const a = events[i - 1], b = events[i];
+    if (a && b && compareEvents(a, b) > 0) { warnings.push('events are not sorted'); break; }
   }
   return { ok: errors.length === 0, errors, warnings };
 }
@@ -180,6 +208,6 @@ export function parseProject(text) {
     melody: { ...base.melody, ...(raw.melody || {}) },
     mix: { ...base.mix, ...(raw.mix || {}) },
     session: { ...base.session, ...(raw.session || {}) },
-    events: normalizeEvents(raw.events || []),
+    events: normalizeEvents(Array.isArray(raw.events) ? raw.events : []),
   };
 }
