@@ -192,14 +192,15 @@ test('syllablesFromSegments: each box is aligned on its own segment; a wrong box
   // moth|er falls between the T/H and E letters (0.36-0.42 s), inside segment A.
   const mothEr = good.slices[0].end;
   assert.ok(mothEr > 0.3 && mothEr < 0.46, `moth|er ${mothEr}`);
-  for (const wrong of ['supercalifragilistic expialidocious', 'zzz qqq', 'Жson of']) {
+  // [text, slices]: a wrong box that fits keeps its own syllable count, so the clip builds; one with
+  // more syllables than its 0.3 s segment holds at MIN_SYLLABLE_S each (13) makes none (2026-12-19).
+  for (const [wrong, count] of [['supercalifragilistic expialidocious', 0], ['zzz qqq', 2], ['Жson of', 2]]) {
     const bad = syllablesFromSegments(mono, SR, labelled(['mother', wrong, 'bitch']), { alignSegment });
     const B = bad.segments[1];
     const others = (r) => r.slices.filter((_, k) => r.segmentOf[k] !== 1);
     assert.deepEqual(others(bad), others(good), wrong);
     assert.deepEqual(bad.segments[0], good.segments[0], wrong);
-    // The wrong box still gets its own syllable count, so the clip builds.
-    assert.equal(B.count, syllabify(wrong).syllables.length, wrong);
+    assert.equal(B.count, count, wrong);
     assert.deepEqual(bad.syllables, syllabify(bad.transcript).syllables, wrong);
   }
   // Errors come back on the segment, never thrown.
@@ -207,7 +208,9 @@ test('syllablesFromSegments: each box is aligned on its own segment; a wrong box
   assert.equal(crowded.segments[1].status, 'error');
   assert.equal(crowded.segments[1].error.name, 'AlignmentError');
   assert.match(crowded.segments[1].error.message, /syllables do not fit/);
-  assert.equal(crowded.segments[1].method, 'equal');
+  assert.equal(crowded.segments[1].method, null);
+  assert.equal(crowded.segments[1].count, 0);
+  assert.equal(crowded.transcript, 'mother bitch');
   // 18 letters in 2 syllables: more letters than the 0.3 s segment has model frames (15).
   const letters = syllablesFromSegments(mono, SR, labelled(['mother', 'strengths strengths', 'bitch']), { alignSegment });
   assert.equal(letters.segments[1].error.name, 'AlignmentError');
@@ -251,13 +254,17 @@ test('syllablesFromSegments: unlabeled, skipped, punctuation-only, empty and cro
     { start: 1.2, end: 1.65, text: '!!!' },
   ]);
   assert.deepEqual(r.segments.map((s) => s.status), ['unlabeled', 'skipped', 'error', 'error', 'error']);
-  assert.equal(r.segments[2].count, 8);
-  assert.equal(r.segments[2].method, 'equal');
+  // A crowded box and an empty one make no slices (were 6 ms equal parts and a zero-length slice, 2026-12-19).
+  assert.equal(r.segments[2].count, 0);
+  assert.equal(r.segments[2].method, null);
   assert.match(r.segments[2].error.message, /do not fit/);
-  assert.equal(r.segments[3].count, 1);
+  assert.equal(r.segments[3].count, 0);
+  assert.match(r.segments[3].error.message, /empty/);
   assert.equal(r.segments[4].count, 0);
-  // A box with no syllable makes no slice and stays out of the transcript (review 2026-12-18: "!!!" went in).
-  assert.equal(r.transcript, 'mother fucker son of a bitch bitch');
+  assert.equal(r.slices.length, 0);
+  // A box with no syllable makes no slice and stays out of the transcript (review 2026-12-18: "!!!" went in);
+  // so do the crowded and the empty box.
+  assert.equal(r.transcript, '');
   assert.deepEqual(r.syllables, syllabify(r.transcript).syllables);
 });
 
@@ -277,7 +284,7 @@ test('syllablesFromSegments: input order is free and overlaps are clamped, resul
 
 test('transcriptFromSegments: time order, skipped and empty boxes left out, whitespace collapsed', () => {
   assert.equal(transcriptFromSegments([
-    { start: 2, text: ' bitch ' }, { start: 0, text: 'mother' }, { start: 1, text: 'son  of\ta' }, { start: 0.5, text: 'x', skip: true }, { start: 1.5, text: '' },
+    { start: 2, end: 2.4, text: ' bitch ' }, { start: 0, end: 0.4, text: 'mother' }, { start: 1, end: 1.4, text: 'son  of\ta' }, { start: 0.5, end: 0.9, text: 'x', skip: true }, { start: 1.5, end: 1.9, text: '' },
   ]), 'mother son of a bitch');
   assert.equal(transcriptFromSegments(null), '');
   assert.equal(transcriptFromSegments([]), '');

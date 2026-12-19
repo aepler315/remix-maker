@@ -124,8 +124,12 @@ test('validateClip: a box with a number, no letters or too many syllables is a w
   ];
   const r = syllablesFromSegments(mono, SR, segs);
   assert.deepEqual(r.segments.map((s) => s.status), ['ok', 'error', 'error', 'error']);
+  // The 39 syllables make no slices (were 14 ms equal parts) and stay out of the transcript, as on the Clips screen.
+  assert.deepEqual(r.segments.map((s) => s.count), [2, 1, 0, 0]);
   const clip = buildClip({ id: 'b', audio: 'b.wav', sampleRate: SR, slices: r.slices, mono, wordSegments: segs });
   assert.equal(clip.transcript.includes('!!!'), false, clip.transcript);
+  assert.equal(clip.transcript, 'mother 2');
+  assert.deepEqual(clip.syllables.map((s) => s.label), ['moth', 'er', '2']);
   assert.equal(clip.syllables.length, r.slices.length);
   const v = validateClip(JSON.parse(JSON.stringify(clip)));
   assert.equal(v.ok, true); // warn, never block

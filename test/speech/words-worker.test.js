@@ -322,10 +322,11 @@ test('syllablesForWords: local when the output is kept (even with the model unlo
   const r4 = await syllablesForWords(x, SR, segs, { aligner: kept, clipKey: 'k', wait: false });
   assert.equal(r4.pending, undefined);
   assert.equal(r4.local, true);
-  // A crowded box (39 syllables in 0.37 s) needs no aligner: equal parts, no call.
+  // A crowded box (39 syllables in 0.37 s) needs no aligner: an error with no slices, no call (were 9 ms equal parts).
   const crowded = [{ start: 0.18, end: 0.55, text: Array(13).fill('son of a').join(' ') }];
   const never = { ready: true, hasEmissions: () => false, alignWords: () => assert.fail('no box needs the aligner') };
-  assert.equal((await syllablesForWords(x, SR, crowded, { aligner: never })).segments[0].method, 'equal');
+  const rc = await syllablesForWords(x, SR, crowded, { aligner: never });
+  assert.deepEqual([rc.segments[0].status, rc.segments[0].count, rc.segments[0].method, rc.slices.length], ['error', 0, null, 0]);
 });
 
 test('detectWordsWithAligner: `previous` keeps the typed and hand-edged segments; steady noise gives no words from either detector', async () => {

@@ -626,7 +626,13 @@ export default function create(state, app) {
   }
 
   function describe(name, change) {
-    if (change.message) { setStatus(change.message); return; }
+    if (change.message) {
+      // A clip with no syllables yet (New project makes them so): its words are typed in Clips.
+      const cid = loop()?.activeClip;
+      const unlabelled = ['placeNext', 'repeat', 'skip'].includes(name) && cid && !state.clipById(cid)?.json.syllables?.length;
+      setStatus(unlabelled ? `${cid} has no words yet: label it in the Clips tab` : change.message);
+      return;
+    }
     const added = change.added?.[0];
     let text = '';
     if ((name === 'placeNext' || name === 'repeat' || name === 'pick') && added) {

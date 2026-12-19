@@ -103,15 +103,31 @@ const ISLAND_FLOOR_DB = -60;
  *  the model hears just outside a hand-placed edge still count; the garbage
  *  edges of the Viterbi absorb the neighbours' audio. */
 export const SEGMENT_MARGIN_S = 0.1;
-/** A box needs at least this much segment per syllable. */
+/** No slice syllablesFromSegments cuts is shorter than this, counted in
+ *  whole microseconds (the precision of the slice times): the inner cuts of
+ *  a box of several syllables are moved apart to it (holdApart), and such a
+ *  box whose segment cannot hold this much per syllable makes no slices at
+ *  all (segmentHolds, boxProblem 'fit'). Review 2026-12-19: per-segment
+ *  alignment wrote 10-29 ms slices ("twenty-two" ending in a 10 ms "two";
+ *  moth 29, the 25, a 20, of 20 ms on the rant) and a crowded box 20 ms
+ *  equal parts. A one-syllable box is not cut: its slice is its segment as
+ *  detected or drawn (detected words are at least this long where the next
+ *  word leaves room, finishSegments; the Clips screen's edge drags keep 30 ms
+ *  but its slice editor allows 20 ms), and the screen keeps such a slice, so
+ *  the engine does too (review 2026-12-19: refusing it deleted a hand-cut
+ *  25 ms "moth" on the next unrelated edit). */
 export const MIN_SYLLABLE_S = 0.03;
-/** Inner cuts keep every slice at least this long. */
-const MIN_SLICE_S = 0.01;
-/** No segment is shorter than this. */
-const MIN_SEGMENT_S = 0.02;
+const MIN_US = Math.round(MIN_SYLLABLE_S * 1e6);
+/** A segment of this length or less is empty (boxProblem 'empty'). */
+const EMPTY_US = 100;
+/** No detected segment is shorter than this where the next word leaves room
+ *  (the Clips screen's edge drags keep the same minimum, its MIN_SEGMENT_S),
+ *  so a detected one-syllable word's slice is not shorter either. */
+const MIN_SEGMENT_S = MIN_SYLLABLE_S;
 
 const r6 = (x) => Math.round(x * 1e6) / 1e6;
 const clamp = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
+const toUs = (x) => Math.round((Number.isFinite(x) ? x : 0) * 1e6);
 
 /** Quiet runs closer than this are one pause (activityEnvelope widens each
  *  run by half its window, so runs split by one loud millisecond overlap). */
@@ -288,11 +304,32 @@ export function cleanBoxText(text) {
 const byStart = (segments) => segments.map((s, i) => i).sort((a, b) => (segments[a].start - segments[b].start) || (a - b));
 
 /**
+ * True when the segment [start, end] has room for `n` syllables: it is not
+ * empty (longer than 0.1 ms), and for two syllables or more it gives each at
+ * least MIN_SYLLABLE_S, counted in whole microseconds like the slice times,
+ * so no slice cut from it is shorter. One syllable fits any segment that is
+ * not empty: its slice is the segment itself, which the user drew (the Clips
+ * screen's slice editor allows 20 ms word slices and keeps them; refusing
+ * them here deleted them, review 2026-12-19). The one rule behind
+ * boxProblem's 'empty' and 'fit', boxNeedsAlignment, and the boxes
+ * syllablesFromSegments and transcriptFromSegments leave out.
+ * @param {number} start seconds
+ * @param {number} end seconds
+ * @param {number} n syllables
+ * @returns {boolean}
+ */
+export function segmentHolds(start, end, n) {
+  const us = toUs(end) - toUs(start);
+  return us > EMPTY_US && (n <= 1 || us >= n * MIN_US);
+}
+
+/**
  * What is wrong with a labelled box before any model sees it, in the order
  * syllablesFromSegments checks (the Clips screen and validateClip show the
  * same words): no letters, a number typed as digits, an empty segment, more
- * syllables than fit in the segment (MIN_SYLLABLE_S each). The aligner adds
- * one more later: a letter the model cannot spell.
+ * syllables than fit in the segment (two or more at MIN_SYLLABLE_S each:
+ * segmentHolds; one syllable fits any segment that is not empty). The
+ * aligner adds one more later: a letter the model cannot spell.
  * @param {{ start: number, end: number, text?: string, skip?: boolean }} seg
  * @returns {{ name: 'TranscriptError'|'AlignmentError', message: string, token: string|null,
  *   kind: 'letters'|'number'|'empty'|'fit' }|null} null for a box with no problem, an
@@ -307,26 +344,62 @@ export function boxProblem(seg) {
   if (!n) return { name: 'TranscriptError', message: `"${text}" has no letters to label`, token: text, kind: 'letters' };
   const digit = syl.words.find((w) => /[0-9]/.test(w));
   if (digit) return { name: 'TranscriptError', message: numberMessage(digit), token: digit, kind: 'number' };
-  const len = (Number.isFinite(seg.end) ? seg.end : 0) - (Number.isFinite(seg.start) ? seg.start : 0);
-  if (!(len > 1e-4)) return { name: 'AlignmentError', message: 'the segment is empty: drag its edges apart', token: null, kind: 'empty' };
-  if (n > 1 && len < n * MIN_SYLLABLE_S) {
-    return { name: 'AlignmentError', message: `${n} syllables do not fit in ${Math.round(len * 1000)} ms: split the box, widen the segment or merge it with the next`, token: null, kind: 'fit' };
+  const us = toUs(seg.end) - toUs(seg.start);
+  if (!(us > EMPTY_US)) return { name: 'AlignmentError', message: 'the segment is empty: drag its edges apart', token: null, kind: 'empty' };
+  if (!segmentHolds(seg.start, seg.end, n)) {
+    return { name: 'AlignmentError', message: `${n} syllables do not fit in ${Math.round(us / 1000)} ms: split the box, widen the segment or merge it with the next`, token: null, kind: 'fit' };
   }
   return null;
 }
 
 /**
+ * The boxes in time order with syllablesFromSegments' edge rules: a start
+ * before the end of an earlier box that is not skipped is raised to it, the
+ * end is at least the start, and both lie in [0, dur].
+ * @returns {Generator<{ i: number, seg: Object, s: number, e: number }>}
+ */
+function* boxesInOrder(list, dur = Infinity) {
+  let floor = 0;
+  for (const i of byStart(list)) {
+    const seg = list[i] ?? {};
+    const s0 = Number.isFinite(seg.start) ? seg.start : 0, e0 = Number.isFinite(seg.end) ? seg.end : s0;
+    const s = clamp(s0, Math.min(floor, dur), dur), e = clamp(e0, s, dur);
+    if (!seg.skip) floor = Math.max(floor, e);
+    yield { i, seg, s, e };
+  }
+}
+
+/**
  * The clip transcript derived from labelled segments: the typed text of
- * every segment that is not skipped, in time order, joined by spaces. A box
- * with no syllable in it ("!!!", "...") is left out: it makes no slice, so
- * the transcript's syllables stay one per slice.
- * @param {Array<{ start: number, text?: string, skip?: boolean }>} segments
+ * every box that makes slices, in time order, joined by spaces. Left out:
+ * skipped boxes, a box with no syllable in it ("!!!", "..."), and a box whose
+ * segment cannot hold its syllables (segmentHolds: boxProblem 'empty' or
+ * 'fit'), so the transcript's syllables stay one per slice.
+ *
+ * Each box is judged on its own edges, as boxProblem judges it: the Clips
+ * screen makes slices for every box with no problem (wordsWithSlices) and
+ * takes the transcript from here, so a box judged on other edges here would
+ * shift every label after it. syllablesFromSegments gives the same
+ * transcript for segments that do not overlap and lie inside the clip. Where
+ * segments overlap (only an old or hand-edited file: detection, the edge
+ * drags and reconcileSegments never make overlaps) it raises a box's start
+ * to the end of the box before, and a box of several syllables left too
+ * little room makes no slices there but is still counted here (the screen
+ * then gives it equal parts of its own segment).
+ * @param {Array<{ start: number, end: number, text?: string, skip?: boolean }>} segments
  * @returns {string}
  */
 export function transcriptFromSegments(segments) {
   if (!Array.isArray(segments)) return '';
-  return byStart(segments).map((i) => segments[i]).filter((s) => s && !s.skip).map((s) => cleanBoxText(s.text))
-    .filter((t) => t && syllabify(t).syllables.length > 0).join(' ');
+  const out = [];
+  for (const i of byStart(segments)) {
+    const seg = segments[i];
+    if (!seg || seg.skip) continue;
+    const t = cleanBoxText(seg.text);
+    const n = t ? syllabify(t).syllables.length : 0;
+    if (n && segmentHolds(seg.start, seg.end, n)) out.push(t);
+  }
+  return out.join(' ');
 }
 
 /**
@@ -455,15 +528,42 @@ export function reconcileSegments(previous, detected, { minS = ISLAND_MIN_S } = 
 
 // ------------------------------------------------------------ syllables
 
-/** Inner cuts that keep every slice at least MIN_SLICE_S, in order, inside (s, e). */
-function tidyCuts(cuts, s, e, want) {
+/**
+ * `want` inner cuts inside (s, e) that keep every slice at least
+ * MIN_SYLLABLE_S long, each as close to its given cut as that allows: the
+ * least-squares projection of the cuts onto that constraint (pool adjacent
+ * violators on c_k - k * gap, clamped to the segment), in whole
+ * microseconds, so the r6'd slices are never shorter. A lone cut too close
+ * to an edge moves to MIN_SYLLABLE_S from it and the others stay put; two
+ * cuts too close together move apart symmetrically. A segment too short for
+ * want + 1 slices of MIN_SYLLABLE_S (syllablesFromSegments never asks for
+ * one: segmentHolds) keeps every slice at least its (want + 1)-th part.
+ * @param {number[]} cuts exactly `want` cut times (seconds, any order)
+ * @param {number} s segment start (seconds)
+ * @param {number} e segment end (seconds)
+ * @param {number} want how many inner cuts
+ * @returns {number[]} the cuts in order, seconds (whole microseconds)
+ */
+export function holdApart(cuts, s, e, want) {
+  if (want <= 0) return [];
+  const S = toUs(s), E = toUs(e);
+  const gap = Math.max(0, Math.min(MIN_US, Math.floor((E - S) / (want + 1))));
+  const c = [...cuts].sort((x, y) => x - y);
+  // d_k = c_k - (k + 1) * gap must be non-decreasing and inside [S, E - (want + 1) * gap].
+  const blocks = [];
+  c.forEach((x, k) => {
+    blocks.push({ sum: x * 1e6 - (k + 1) * gap, n: 1 });
+    for (let m = blocks.length; m > 1 && blocks[m - 2].sum * blocks[m - 1].n > blocks[m - 1].sum * blocks[m - 2].n; m--) {
+      const b = blocks.pop();
+      blocks[m - 2].sum += b.sum;
+      blocks[m - 2].n += b.n;
+    }
+  });
+  const lo = S, hi = Math.max(S, E - (want + 1) * gap);
   const out = [];
-  const room = (e - s) / (want + 1);
-  const gap = Math.min(MIN_SLICE_S, room);
-  for (const c of [...cuts].sort((x, y) => x - y)) {
-    const prev = out.length ? out[out.length - 1] : s;
-    const left = want - out.length - 1; // cuts still to place after this one
-    out.push(clamp(c, prev + gap, e - gap * (left + 1)));
+  for (const b of blocks) {
+    const d = clamp(Math.round(b.sum / b.n), lo, hi);
+    for (let q = 0; q < b.n; q++) out.push((d + (out.length + 1) * gap) / 1e6);
   }
   return out;
 }
@@ -494,7 +594,8 @@ function fitCuts(cuts, s, e, want) {
 }
 
 /** Envelope split of one segment into n slices (the no-model path, and the
- *  fallback when a box cannot be aligned): proposeCuts on the segment alone. */
+ *  fallback when a box cannot be aligned): proposeCuts on the segment alone,
+ *  fitted to n - 1 cuts and held MIN_SYLLABLE_S apart (holdApart). */
 export function envelopeSplit(mono, sampleRate, s, e, n) {
   if (n <= 1) return [s, e];
   let cuts = [];
@@ -505,11 +606,12 @@ export function envelopeSplit(mono, sampleRate, s, e, n) {
       cuts = pc.cuts.map((c) => c + a / sampleRate);
     } catch { cuts = []; }
   }
-  return [s, ...tidyCuts(fitCuts(cuts, s, e, n - 1), s, e, n - 1), e];
+  return [s, ...holdApart(fitCuts(cuts, s, e, n - 1), s, e, n - 1), e];
 }
 
 /** Inner cuts from a box's aligned syllables (clip seconds), refined by
- *  cutsFromAlignment and held inside the segment. */
+ *  cutsFromAlignment, held inside the segment and MIN_SYLLABLE_S apart
+ *  (holdApart: each moves no further from the refined cut than that needs). */
 function alignedSplit(mono, sampleRate, aligned, s, e, n) {
   const syl = aligned.map((x) => {
     const st = clamp(x.start, s, e), en = clamp(x.end, st, e);
@@ -517,7 +619,7 @@ function alignedSplit(mono, sampleRate, aligned, s, e, n) {
   });
   const r = cutsFromAlignment(mono, sampleRate, { syllables: syl });
   if (r.cuts.length !== n - 1) return null;
-  return [s, ...tidyCuts(r.cuts, s, e, n - 1), e];
+  return [s, ...holdApart(r.cuts, s, e, n - 1), e];
 }
 
 const errorOf = (e) => ({ name: e?.name || 'Error', message: String(e?.message || e), token: e?.token ?? null });
@@ -540,6 +642,19 @@ const errorOf = (e) => ({ name: e?.name || 'Error', message: String(e?.message |
  * right syllable count and reports the error on its own segment entry; the
  * other segments are untouched (each is computed from its own audio only).
  *
+ * No slice cut from a box of several syllables is shorter than
+ * MIN_SYLLABLE_S (to the microsecond): its inner cuts are moved apart inside
+ * its segment, each as little as that needs (holdApart). Such a box whose
+ * segment cannot hold its syllables at that length (segmentHolds: boxProblem
+ * 'fit'), and any box on an empty segment, makes no slices (also behind a
+ * 'number' problem reported first): status 'error', count 0, method null,
+ * and it is left out of the transcript, as the Clips screen does. Before
+ * 2026-12-19 a crowded box got equal parts (39 syllables in 793 ms: 20 ms
+ * slices) and an empty one zero-length slices. A one-syllable box is not
+ * cut: its slice is its segment, however short (not empty), as the screen
+ * keeps it; detected words are at least MIN_SYLLABLE_S long where the next
+ * word leaves room (finishSegments).
+ *
  * Measured 2026-12-18 (tools/eval-words.mjs, Chrome WebGPU), each segment
  * typed by a simulated user from the reference syllables:
  *  - clip1, truth word segments: moth|er -12 ms, fuck|er -5 ms (the only
@@ -559,11 +674,21 @@ const errorOf = (e) => ({ name: e?.name || 'Error', message: String(e?.message |
  *    vox misses are boxes where it is unsure ("go" 0.03, "of" 0.00: see
  *    `confidence`); a confidence gate tuned on these two clips was not
  *    adopted (no held-out data; anchors got worse).
+ *  - Re-measured 2026-12-19 with the MIN_SYLLABLE_S floor (holdApart): every
+ *    number above is unchanged (none of those slices was under 30 ms). The
+ *    rant as the review typed it in the labeler (eval-words REVIEW_RANT):
+ *    moth 29, the 25, a 20, of 20 ms are now 30 ms each, own-slice 34 of 50
+ *    either way, anchors median 41.8 -> 42.1 ms and 30 -> 29 within 50 ms
+ *    (the vowel onset of "nail" moved from -32 to +52 ms when its slice
+ *    starts 10 ms later). clip1's "twenty-two" box: two 10 -> 30 ms, ty 56
+ *    -> 36 ms.
  *
- * The result is in time order and matches buildClip: `transcript` is
- * transcriptFromSegments(segments), and `syllables` (one per slice) equals
- * syllabify(transcript).syllables, so buildClip({ transcript, slices }) labels
- * every slice with its own box's syllable.
+ * The result is in time order and matches buildClip: `transcript` is the
+ * text of the boxes that made slices, in time order (transcriptFromSegments(
+ * segments) for segments that do not overlap and lie inside the clip: it
+ * leaves out the same boxes), and `syllables` (one per
+ * slice) equals syllabify(transcript).syllables, so buildClip({ transcript,
+ * slices }) labels every slice with its own box's syllable.
  *
  * @param {Float32Array} mono
  * @param {number} sampleRate
@@ -577,9 +702,10 @@ const errorOf = (e) => ({ name: e?.name || 'Error', message: String(e?.message |
  *   segmentOf: number[], transcript: string, words: string[],
  *   segments: Array<{ index: number, start: number, end: number, text: string, skip: boolean,
  *     status: 'ok'|'skipped'|'unlabeled'|'error', error: { name: string, message: string, token: string|null }|null,
- *     first: number, count: number, method: 'single'|'aligner'|'envelope'|'equal'|null }>,
+ *     first: number, count: number, method: 'single'|'aligner'|'envelope'|null }>,
  *   source: 'aligner'|'envelope'|'none' }}
- *   segments[] follows the input order (index = input index); first/count: its slices.
+ *   segments[] follows the input order (index = input index); first/count: its slices
+ *   (count 0 for a box that makes none).
  *   source: 'aligner' when every box of several syllables was aligned, 'envelope' when
  *   any was split by the envelope instead, 'none' when no box needed a split.
  */
@@ -590,33 +716,23 @@ export function syllablesFromSegments(mono, sampleRate, segments, { alignSegment
     slices: [], labels: [], syllables: [], confidence: [], segmentOf: [], transcript: '', words: [],
     segments: new Array(list.length), source: 'none',
   };
-  let wordBase = 0, floor = 0, anyEnvelope = false, anyAligned = false;
-  for (const i of byStart(list)) {
-    const seg = list[i] ?? {};
-    const s0 = Number.isFinite(seg.start) ? seg.start : 0, e0 = Number.isFinite(seg.end) ? seg.end : s0;
-    const s = clamp(s0, Math.min(floor, dur), dur), e = clamp(e0, s, dur);
+  const made = [];
+  let wordBase = 0, anyEnvelope = false, anyAligned = false;
+  for (const { i, seg, s, e } of boxesInOrder(list, dur)) {
     const text = cleanBoxText(seg.text);
     const info = { index: i, start: s, end: e, text, skip: !!seg.skip, status: 'ok', error: null, first: out.slices.length, count: 0, method: null };
     out.segments[i] = info;
     if (info.skip) { info.status = 'skipped'; continue; }
-    floor = Math.max(floor, e);
     if (!text) { info.status = 'unlabeled'; continue; }
     const syl = syllabify(text);
     const n = syl.syllables.length;
     const problem = boxProblem({ start: s, end: e, text });
-    const asError = (p) => ({ name: p.name, message: p.message, token: p.token });
-    if (problem) { info.status = 'error'; info.error = asError(problem); }
+    if (problem) { info.status = 'error'; info.error = { name: problem.name, message: problem.message, token: problem.token }; }
     if (!n) continue; // no letters: no slice, and not in the transcript
+    if (!segmentHolds(s, e, n)) continue; // empty or crowded: no slices, not in the transcript
     let bounds = null, conf = null;
-    if (problem?.kind === 'empty') {
-      // Still n (empty) slices, so the labels stay in step; buildClip drops them with a warning.
-      bounds = new Array(n + 1).fill(s);
-      info.method = 'equal';
-    } else if (n === 1) { bounds = [s, e]; info.method = 'single'; }
-    else if (e - s < n * MIN_SYLLABLE_S) { // crowded (boxProblem 'fit', also behind a 'number' problem)
-      bounds = [s, ...fitCuts([], s, e, n - 1), e];
-      info.method = 'equal';
-    } else if (alignSegment) {
+    if (n === 1) { bounds = [s, e]; info.method = 'single'; }
+    else if (alignSegment) {
       try {
         const aligned = alignSegment({ start: s, end: e }, text);
         bounds = aligned?.length === n ? alignedSplit(mono, sampleRate, aligned, s, e, n) : null;
@@ -639,23 +755,24 @@ export function syllablesFromSegments(mono, sampleRate, segments, { alignSegment
     }
     info.count = n;
     wordBase += syl.words.length;
+    made.push(text);
   }
   for (const g of out.segments) if (g) { g.start = r6(g.start); g.end = r6(g.end); }
-  out.transcript = transcriptFromSegments(list);
+  out.transcript = made.join(' ');
   out.words = syllabify(out.transcript).words;
   out.source = anyEnvelope ? 'envelope' : anyAligned ? 'aligner' : 'none';
   return out;
 }
 
 /** True when this box needs a split the aligner can make: labelled, not skipped, more
- *  than one syllable, and room for them (not boxProblem 'empty' or 'fit': those get equal parts). */
+ *  than one syllable, and room for them (segmentHolds; not boxProblem 'empty' or 'fit':
+ *  those make no slices). */
 export function boxNeedsAlignment(seg) {
   if (!seg || seg.skip) return false;
   const text = cleanBoxText(seg.text);
   const n = syllabify(text).syllables.length;
   if (!text || n < 2) return false;
-  const len = (Number.isFinite(seg.end) ? seg.end : 0) - (Number.isFinite(seg.start) ? seg.start : 0);
-  return len > 1e-4 && len >= n * MIN_SYLLABLE_S;
+  return segmentHolds(seg.start, seg.end, n);
 }
 
 /** True when some box needs a split (more than one syllable): only then is the aligner useful. */

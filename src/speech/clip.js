@@ -12,7 +12,7 @@ import {
   measureSlice, octaveGuard, trimToZeroCrossings, sliceFades, clipMedianHz,
 } from './measure.js';
 import { transposeSt, TRANSPOSE_MAX_ST } from '../core/project.js';
-import { transcriptFromSegments, cleanBoxText, boxProblem } from './words.js';
+import { transcriptFromSegments, cleanBoxText, boxProblem, MIN_SYLLABLE_S } from './words.js';
 
 export const CLIP_VERSION = 1;
 
@@ -142,6 +142,67 @@ function resolveLabels(labels, parsed) {
 }
 
 /**
+ * buildClip's slice edges: each slice that has audio inside [0, durationS]
+ * (clamped to it), its edges moved to the nearest zero crossing
+ * (trimToZeroCrossings, 5 ms search) when there are samples. An edge never
+ * moves inward when that leaves a word slice that was at least
+ * MIN_SYLLABLE_S long shorter than that (counted in whole microseconds):
+ * the edge stays where it was, and so does that edge of every slice that
+ * shared it (found by the edge's time, to the microsecond, not by sort
+ * order: a region can sort between two words), so they all still meet.
+ * Review 2026-12-19: syllablesFromSegments' 30 ms slices were stored up to
+ * 0.34 ms shorter on the eval clips (moth 29.66 ms on the rant); the 5 ms
+ * search could take up to 10 ms off. A neighbour found by sort order left
+ * two words overlapping by 3 ms when a region sorted between them.
+ * @returns {Map<number, { start: number, end: number }>} by input index
+ */
+function zeroCrossingEdges(slices, order, mono, sampleRate, durationS) {
+  const items = [];
+  for (const i of order) {
+    const src = slices[i];
+    const lo = Math.max(0, src.start);
+    const hi = durationS > 0 ? Math.min(durationS, src.end) : src.end;
+    if (!(hi > lo)) continue;
+    let b = mono ? trimToZeroCrossings(mono, sampleRate, lo, hi) : { start: lo, end: hi };
+    // Sub-sample slices can round to an empty span; keep the clamped bounds then.
+    if (!(b.end > b.start)) b = { start: lo, end: hi };
+    items.push({ i, lo, hi, start: b.start, end: b.end, word: src.kind !== 'region' });
+  }
+  const minUs = Math.round(MIN_SYLLABLE_S * 1e6);
+  const toUs = (t) => Math.round(t * 1e6);
+  const us = (a, b) => toUs(b) - toUs(a);
+  const shortened = (x) => x.word && us(x.lo, x.hi) >= minUs && us(x.start, x.end) < minUs;
+  // Slices by the microsecond of their original start and end: the slices that share an edge.
+  const startsAt = new Map(), endsAt = new Map();
+  const add = (m, t, x) => { const k = toUs(t); if (m.has(k)) m.get(k).push(x); else m.set(k, [x]); };
+  for (const x of items) { add(startsAt, x.lo, x); add(endsAt, x.hi, x); }
+  // Putting an edge back puts back the same edge of every slice that shared it. Each edge is put
+  // back at most once, so this ends. A slice whose other edge then lies on the wrong side gets
+  // both back (its original span is not empty).
+  const restoreStart = (x) => {
+    if (x.start === x.lo) return;
+    x.start = x.lo;
+    for (const p of endsAt.get(toUs(x.lo)) || []) if (p !== x) restoreEnd(p);
+    if (!(x.end > x.start)) restoreEnd(x);
+  };
+  const restoreEnd = (x) => {
+    if (x.end === x.hi) return;
+    x.end = x.hi;
+    for (const q of startsAt.get(toUs(x.hi)) || []) if (q !== x) restoreStart(q);
+    if (!(x.end > x.start)) restoreStart(x);
+  };
+  for (let again = true; again;) {
+    again = false;
+    for (const x of items) {
+      if (!shortened(x)) continue;
+      if (x.start > x.lo) { restoreStart(x); again = true; }
+      if (x.end < x.hi) { restoreEnd(x); again = true; }
+    }
+  }
+  return new Map(items.map((x) => [x.i, { start: x.start, end: x.end }]));
+}
+
+/**
  * Builds clip json from confirmed slices.
  * @param {Object} p
  * @param {string} p.id clip id, e.g. 'c1'
@@ -181,6 +242,7 @@ export function buildClip({
     return ok;
   }).sort((a, b) => slices[a].start - slices[b].start || slices[a].end - slices[b].end);
 
+  const edges = zeroCrossingEdges(slices, order, mono, sampleRate, durationS);
   let nextLabel = 0;
   const syllables = [];
   // measureSlice's octave_up per syllable, for the octave guard (not serialized).
@@ -201,9 +263,7 @@ export function buildClip({
       warn(`slice ${i + 1} [${src.start}, ${src.end}] has no audio inside the clip (0-${durationS} s) and was dropped`);
       continue;
     }
-    let b = mono ? trimToZeroCrossings(mono, sampleRate, lo, hi) : { start: lo, end: hi };
-    // Sub-sample slices can round to an empty span; keep the clamped bounds then.
-    if (!(b.end > b.start)) b = { start: lo, end: hi };
+    const b = edges.get(i);
     bounds.push(b);
     const syl = {
       id: `${id}s${syllables.length + 1}`,
@@ -396,8 +456,12 @@ function validateWordSegments(json, dur, errors, warnings) {
     if (w.start < prevStart) warnings.push(`${at}: not in time order`);
     else if (w.start < prevEnd - 1e-6) warnings.push(`${at}: overlaps the segment before`);
     prevStart = w.start; prevEnd = Math.max(prevEnd, w.end);
-    // The box's own problems (a number typed as digits, no letters, more syllables than
-    // fit): its slices are still built, so a reopened clip shows them again from here.
+    // The box's own problems (no letters, a number typed as digits, an empty segment, more
+    // syllables than fit). The Clips screen makes no slices for such a box and leaves it out
+    // of the transcript (wordsWithSlices), and syllablesFromSegments / transcriptFromSegments
+    // do the same for an empty or crowded one (a number box that fits still gets slices
+    // there). The problem is kept only in word_segments, so this warning is how a reopened
+    // clip shows it again.
     const p = (w.text == null || typeof w.text === 'string') ? boxProblem(w) : null;
     if (p) warnings.push(`${at} "${cleanBoxText(w.text)}": ${p.message}`);
   });

@@ -1,15 +1,46 @@
 // New project: the song, an optional instrumental bed (one or more stems,
-// summed), and speech clips with typed transcripts. Create analyses the song
-// (or takes it from the fingerprint cache), proposes cuts for every clip,
-// stores the folder and opens the grid check.
-import { h, clear, fill, Disposer, toast, loadCss, fileDrop, fmtBytes, fmtTime } from '../dom.js';
-import { syllabify } from '../../speech/syllabify.js';
+// summed), and speech clips (the audio alone). Create analyses the song (or
+// takes it from the fingerprint cache), adds every clip with no slices and no
+// words yet, stores the folder and opens the grid check. Audio first (owner
+// decision 2026-12-18, "Words first"): nothing asks for a transcript; the
+// Clips tab finds each clip's words and the user types them in its labeler.
+import { h, clear, Disposer, toast, loadCss, fileDrop, fmtBytes, fmtTime } from '../dom.js';
 import { decodeFile, sumBuffers, readAudioTags, sniffAudio, titleFromFileName } from '../../audio/decode.js';
 import { safeFileName, uniqueName, newProjectId } from '../../store/projectStore.js';
 import { createProject } from '../../core/project.js';
 import { monoOf, folderTextFiles } from '../state.js';
 
-loadCss(new URL('./newProject.css', import.meta.url));
+if (typeof document !== 'undefined') loadCss(new URL('./newProject.css', import.meta.url));
+
+/** The clips panel's note: no transcript here, the words are typed in Clips. */
+export const CLIPS_NOTE = 'Just the audio. Once the project is created, the Clips tab finds the words in each clip and you type them: type, Enter, type, Enter.';
+
+/**
+ * A new project's clip json: the audio alone, with no slices, no labels, no
+ * transcript and no word_segments, which the Clips screen reads as "no words
+ * yet" (it finds the words and opens the labeler). The same json as Add clip
+ * on the Clips screen builds.
+ */
+export async function newClipJson({ id, audio, sampleRate, mono }) {
+  const { buildClip } = await import('../../speech/clip.js');
+  return buildClip({ id, audio, sampleRate, transcript: '', slices: [], mono });
+}
+
+/**
+ * What stops Create (blockers) and what it only notes (warns), from the form:
+ * song { error } | null, clips [{ file, error }], stems [{ file, error }].
+ * A clip needs only its audio: there is no transcript to be missing.
+ */
+export function formProblems({ song, clips = [], stems = [] }) {
+  const blockers = [], warns = [];
+  if (!song) blockers.push('Pick the song');
+  else if (song.error) blockers.push('The song cannot be decoded');
+  const withFile = clips.filter((c) => c.file);
+  if (!withFile.length) warns.push('no speech clip yet');
+  for (const c of withFile) if (c.error) warns.push(`${c.file.name} cannot be decoded and will be left out`);
+  for (const s of stems) if (s.error) warns.push(`${s.file.name} cannot be decoded and will be left out`);
+  return { blockers, warns };
+}
 
 const AUDIO_ACCEPT = '.wav,.flac,.mp3,.ogg,.oga,.opus,.m4a,.mp4,.aac,.webm,.aif,.aiff,audio/*';
 
@@ -28,7 +59,7 @@ const STEPS = [
   { id: 'tuning', label: 'Measuring the tuning and key', w: 19, sec: 0.0043 },
   { id: 'relock', label: 'Locking the grid to the recording', w: 15, sec: 0.0036 },
   { id: 'refine', label: 'Refining every beat', w: 7, sec: 0.0016 },
-  { id: 'clips', label: 'Cutting the speech clips', w: 1, sec: 0.0002 },
+  { id: 'clips', label: 'Adding the speech clips', w: 1, sec: 0.0002 },
   { id: 'save', label: 'Saving the project', w: 1, sec: 0.0002 },
 ];
 const STEP_INDEX = Object.fromEntries(STEPS.map((s, i) => [s.id, i]));
@@ -108,7 +139,7 @@ export default function create(state, app) {
   let song = null;
   /** [{ file, decodeP, buffer, error }] */
   let stems = [];
-  /** [{ key, file, decodeP, buffer, error, transcript, els }] */
+  /** [{ key, file, decodeP, buffer, error, els }] */
   const clips = [];
   let running = null; // { controller, progress, release }
 
@@ -150,7 +181,7 @@ export default function create(state, app) {
           h('div.panel.step-panel.clips-panel', null,
             h('div.row', null, h('h3', null, '3 · Speech clips'), h('span.spacer'),
               h('button.btn.small.add-clip', { onclick: () => { addClip(); clipList.lastElementChild?.querySelector('.clip-drop')?.focus(); } }, '+ Add clip')),
-            h('p.muted.small.panel-note', null, 'Type what each clip says. Syllables come from spelling; a dot inside a word splits it by hand (moth.er).'),
+            h('p.muted.small.panel-note.clips-note', null, CLIPS_NOTE),
             clipList),
         ),
       ),
@@ -242,30 +273,24 @@ export default function create(state, app) {
   // ---- clips -----------------------------------------------------------------
 
   function addClip(file = null) {
-    const c = { key: ++clipKeySeq, file: null, decodeP: null, buffer: null, error: null, transcript: '', els: null };
+    const c = { key: ++clipKeySeq, file: null, decodeP: null, buffer: null, error: null, els: null };
     clips.push(c);
     const zone = h('div.clip-drop');
     const zoneBody = h('div.zone-body');
     zone.append(zoneBody);
-    const transcript = h('input.transcript', { type: 'text', placeholder: 'Transcript: moth.er fuck.er son of a bitch', spellcheck: false, autocomplete: 'off' });
-    const preview = h('div.syl-preview');
     const removeBtn = h('button.btn.small.ghost.remove', { title: 'Remove this clip', onclick: () => removeClip(c) }, '✕');
     const row = h('div.clip-row', { dataset: { key: c.key } },
       h('div.clip-row-head', null, h('span.clip-swatch'), h('strong.clip-label'), h('span.spacer'), removeBtn),
-      zone,
-      h('label.field', null, 'What is said', transcript),
-      preview);
-    c.els = { row, zoneBody, transcript, preview };
+      zone);
+    c.els = { row, zoneBody };
     const drop = fileDrop(zone, { accept: AUDIO_ACCEPT, multiple: true, onFiles: (files) => {
       setClipFile(c, files[0]);
       // Extra files dropped on one clip become clips of their own.
       for (const f of files.slice(1)) addClip(f);
     } });
     d.add(drop.dispose);
-    d.on(transcript, 'input', () => { c.transcript = transcript.value; renderPreview(c); updateHint(); });
     clipList.append(row);
     renderClipFile(c);
-    renderPreview(c);
     renumberClips();
     if (file) setClipFile(c, file);
     updateHint();
@@ -314,30 +339,10 @@ export default function create(state, app) {
     updateHint();
   }
 
-  function renderPreview(c) {
-    const { words, syllables } = syllabify(c.transcript);
-    if (!words.length) { fill(c.els.preview, h('span.muted.small', null, 'Syllables appear here as you type.')); return; }
-    const byWord = words.map((w, i) => syllables.filter((s) => s.word === i).map((s) => s.label));
-    fill(c.els.preview,
-      h('span.syl-count.num', null, `${syllables.length} syllable${syllables.length === 1 ? '' : 's'}`),
-      byWord.map((labels) => h('span.syl-word', null, labels.map((l, k) => [k ? h('span.syl-dot', null, '·') : null, h('span.syl', null, l)]))),
-    );
-  }
-
   // ---- create ----------------------------------------------------------------
 
   function problems() {
-    const blockers = [], warns = [];
-    if (!song) blockers.push('Pick the song');
-    else if (song.error) blockers.push('The song cannot be decoded');
-    const withFile = clips.filter((c) => c.file);
-    if (!withFile.length) warns.push('no speech clip yet');
-    for (const c of withFile) {
-      if (c.error) warns.push(`${c.file.name} cannot be decoded and will be left out`);
-      else if (!syllabify(c.transcript).syllables.length) warns.push(`${c.file.name} has no transcript`);
-    }
-    for (const s of stems) if (s.error) warns.push(`${s.file.name} cannot be decoded and will be left out`);
-    return { blockers, warns };
+    return formProblems({ song, clips, stems });
   }
 
   function updateHint() {
@@ -433,8 +438,8 @@ export default function create(state, app) {
 
   /** Everything the project needs, as AppState.load arguments. */
   async function buildProject({ signal, progress }) {
-    const [{ songFingerprint, analyzeSongWithReport, sha256Hex }, { getCachedSong, putCachedSong }, { proposeCuts }, { buildClip }] = await Promise.all([
-      import('../../analysis/analyzeSong.js'), import('../../analysis/cache.js'), import('../../speech/cuts.js'), import('../../speech/clip.js'),
+    const [{ songFingerprint, analyzeSongWithReport, sha256Hex }, { getCachedSong, putCachedSong }] = await Promise.all([
+      import('../../analysis/analyzeSong.js'), import('../../analysis/cache.js'),
     ]);
     const check = () => throwIfCancelled(signal);
     progress.enter('decode');
@@ -478,6 +483,8 @@ export default function create(state, app) {
     songJson.title = song.tags.title || titleFromFileName(song.file.name);
     if (song.tags.artist) songJson.artist = song.tags.artist; else delete songJson.artist;
 
+    // Every clip goes in as its audio alone: no slices and no words yet. The
+    // Clips tab finds its words and opens the labeler for the user to type them.
     progress.enter('clips');
     const warnings = [];
     const clipEntries = [];
@@ -486,17 +493,8 @@ export default function create(state, app) {
       const id = clipIds[i];
       const buffer = c.buffer || await c.decodeP.then(() => c.buffer);
       if (!buffer) continue;
-      const mono = monoOf(buffer);
-      const labels = syllabify(c.transcript).syllables;
-      const prop = proposeCuts(mono, buffer.sampleRate, { expected: labels.length || null });
       const name = take(c.file.name);
-      const json = buildClip({ id, audio: name, sampleRate: buffer.sampleRate, transcript: c.transcript.trim(), slices: prop.slices, labels, mono });
-      const words = json.syllables.filter((s) => s.kind === 'word').length;
-      if (labels.length && words !== labels.length) {
-        warnings.push(`Clip ${i + 1} (${c.file.name}): ${words} slices proposed for ${labels.length} syllables. Fix the cuts in the Clips tab.`);
-      } else if (!labels.length) {
-        warnings.push(`Clip ${i + 1} (${c.file.name}) has no transcript, so its ${words} slices have no labels.`);
-      }
+      const json = await newClipJson({ id, audio: name, sampleRate: buffer.sampleRate, mono: monoOf(buffer) });
       clipEntries.push({ json, buffer, file: c.file, name });
       check();
     }

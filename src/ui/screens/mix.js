@@ -991,6 +991,12 @@ export default function create(state, app) {
       exportNote, progressBox, resultBox);
   }
 
+  /** Clips with no syllables yet (New project and Add clip make them so): their words are typed in Clips. */
+  function unlabelledHint() {
+    const bare = state.clips.filter((c) => !c.json.syllables.length).map((c) => c.json.id);
+    return bare.length ? `${bare.join(', ')} ${bare.length === 1 ? 'has' : 'have'} no words yet: label ${bare.length === 1 ? 'it' : 'them'} in the Clips tab` : '';
+  }
+
   function renderExport() {
     const fit = !!state.services.fit;
     const busy = !!exporting;
@@ -1003,7 +1009,8 @@ export default function create(state, app) {
     exportBtns.zip.title = noModule ? why : 'Every file of the project: audio, MIDI and the JSON files';
     const n = state.plan?.length || 0;
     const usesBed = !!state.bedBuffer && state.bedOrSong === state.bedBuffer;
-    exportNote.textContent = why || `${n} placement${n === 1 ? '' : 's'} over the ${usesBed ? 'loaded bed' : 'song'}. WAV exports re-render every syllable at full quality.${n ? '' : ' With nothing placed the vocal line is silent.'}`;
+    const hint = n ? '' : unlabelledHint();
+    exportNote.textContent = why || `${n} placement${n === 1 ? '' : 's'} over the ${usesBed ? 'loaded bed' : 'song'}. WAV exports re-render every syllable at full quality.${n ? '' : ' With nothing placed the vocal line is silent.'}${hint ? ` ${hint}, then place syllables in the Editor.` : ''}`;
   }
 
   function showProgress(p) {
@@ -1026,7 +1033,7 @@ export default function create(state, app) {
       let blob;
       if (kind === 'zip') blob = await exporter.exportProjectZip(state);
       else {
-        if (!(state.plan?.length)) toast('Nothing is placed yet: the vocal line is silent', 'warn');
+        if (!(state.plan?.length)) { const hint = unlabelledHint(); toast(`Nothing is placed yet: the vocal line is silent${hint ? `. ${hint}` : ''}`, 'warn', hint ? 6000 : undefined); }
         blob = await exporter.exportMix(state, { vocalOnly: kind === 'vocal', onProgress: showProgress, signal: controller.signal });
       }
       if (controller.signal.aborted) throw Object.assign(new Error('cancelled'), { name: 'AbortError' });

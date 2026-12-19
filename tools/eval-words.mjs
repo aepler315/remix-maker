@@ -30,9 +30,16 @@
 //        - the same typed segments with no model (envelope inside each segment);
 //        - the rant typed the other way (review 2026-12-18): whole words in
 //          the segment of their first syllable, no merges;
+//        - the rant as the review typed it in the labeler (REVIEW_RANT,
+//          2026-12-19), whose aligned boxes had slices under 30 ms;
 //   3. determinism (detection twice with a model rerun, syllables twice),
 //      model reuse (alignWords after detect reruns nothing), per-segment
-//      errors (a wrong box comes back on its segment, the others unchanged);
+//      errors (a wrong box comes back on its segment, the others unchanged),
+//      no slice under MIN_SYLLABLE_S in any per-segment result (a one-syllable
+//      box's slice is its segment, not a cut, but none here is shorter either:
+//      the list marks such a slice "single"), and a crowded
+//      box (39 syllables in clip1's 793 ms "son of a" segment) comes back as
+//      an error with no slices, the others unchanged and the labels in step;
 //   4. speed (review 2026-12-18): alignWords after detect runs on the main
 //      thread (every box of the rant in one call); a new clip key costs one
 //      worker run, then it is local; wait: false answers with the envelope at
@@ -49,8 +56,9 @@ import { chromium } from 'playwright-core';
 import { startServer } from './lib/browser.mjs';
 import { readWavMono } from '../test/speech/helpers.js';
 import { measureSlice } from '../src/speech/measure.js';
+import { buildClip } from '../src/speech/clip.js';
 import { syllabify } from '../src/speech/syllabify.js';
-import { detectWordsEnvelope, syllablesFromSegments } from '../src/speech/words.js';
+import { detectWordsEnvelope, syllablesFromSegments, MIN_SYLLABLE_S } from '../src/speech/words.js';
 import { MODELS, DEFAULT_MODEL } from '../src/speech/align/models.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -92,6 +100,20 @@ const VOX_ONSETS = [
 // Typing positions for the two unplaced onsets ("of a" in the first "son of
 // a bitch"): evenly between SON (4.44) and BITCH (5.15). Not scored.
 const TYPE_AT = VOX_ONSETS.map(([, t], i) => t ?? (i === 7 ? 4.44 + (5.15 - 4.44) / 3 : 4.44 + (2 * (5.15 - 4.44)) / 3));
+// The review's rant typing (2026-12-19, .smoke/words/review-labeler/rant.mjs on WebGPU): the
+// labeler's model segments of vox_full, each typed with the words a user hears in it, skipping the
+// empty ones. 52 syllables, in VOX_ONSETS order ("fuckin" for FUCK ER, "you're" for YOURE). Per
+// segment alignment gave it four slices under 30 ms: moth 29, the 25, a 20, of 20.
+const REVIEW_RANT = [[0.387, 0.911, 'god'], [0.911, 1.56, 'damn'], [1.56, 2.412, 'it fuck'], [2.412, 2.658, ''], [2.658, 2.975, 'mother'],
+  [2.975, 3.569, 'fuckin'], [3.569, 4.085, 'son'], [4.085, 4.364, 'of'], [4.364, 5.035, 'a'], [5.035, 5.884, 'bitch'], [6.124, 6.599, 'get'],
+  [6.599, 6.892, 'in'], [6.892, 7.171, 'the'], [7.171, 7.792, 'fucking'], [7.792, 8.475, 'hole'], [8.733, 9.366, "why won't"], [9.366, 9.516, 'the'],
+  [9.516, 10.229, 'nail go'], [10.229, 10.556, 'through'], [10.556, 10.689, ''], [10.689, 11.178, 'the fucking'], [11.178, 11.867, 'floor'],
+  [12.167, 12.43, "you're"], [12.43, 12.528, ''], [12.528, 13.268, 'a nail'], [13.555, 13.86, "you're"], [13.86, 13.94, 'a'], [13.94, 14.725, 'nail'],
+  [14.858, 16.038, 'go in the hole'], [16.343, 16.621, 'go'], [16.621, 17.311, 'in the'], [17.312, 17.66, 'fucking'], [17.66, 18.033, ''],
+  [18.033, 18.507, 'hole'], [18.507, 19.039, 'you'], [19.04, 19.739, 'stupid son'], [19.959, 20.757, 'of a'], [20.881, 21.652, 'bitch'],
+  [22.709, 22.91, ''], [22.91, 23.306, 'fuck'], [23.306, 23.694, ''], [23.695, 24.015, ''], [24.015, 24.347, ''], [24.425, 24.804, ''],
+  [24.838, 25.217, ''], [25.233, 25.597, ''], [25.598, 25.926, ''], [25.926, 26.251, ''], [26.251, 26.649, ''], [26.649, 26.985, ''],
+].map(([start, end, text]) => ({ start, end, text, skip: !text }));
 const WHISPER = JSON.parse(fs.readFileSync(path.join(ROOT, 'fixtures/vox_align_whisper.json'), 'utf8')).flatMap((p) => p.w.map((w) => [w.w, w.s, w.e]));
 const VOX_WORDS = (() => {
   // Dev-set onsets grouped per spoken word of FULL, for detection scoring.
@@ -253,6 +275,20 @@ function scoreVoxSyllables(slices, labels, multi = null) {
   return { ownSlice: own, of: n, ownInMultiBoxes: multi ? ownM : null, ofMulti: multi ? nM : null, anchorMedianMs: +med(anc).toFixed(1), anchorWithin50: anc.filter((e) => e <= 50).length, tail: rows.slice(-6), missed: rows.filter((r) => r.own === false).map((r) => `${r.syl}@${r.onset} in ${r.slice}`) };
 }
 
+const MIN_US = Math.round(MIN_SYLLABLE_S * 1e6);
+/** Slices shorter than MIN_SYLLABLE_S in a syllablesFromSegments-shaped result (whole microseconds,
+ *  the precision of r6'd slice times), and the boxes refused because they are too crowded. */
+function shortSlices(r) {
+  const us = r.slices.map((s) => Math.round((s.end - s.start) * 1e6));
+  const short = us.map((u, i) => (u < MIN_US ? i : -1)).filter((i) => i >= 0);
+  const crowded = (r.segments || []).filter((g) => g && g.status === 'error' && /do(es)? not fit in/.test(g.error?.message || '') && !/letters/.test(g.error.message));
+  return {
+    slices: us.length, short: short.length, minMs: us.length ? Math.min(...us) / 1000 : null,
+    list: short.map((i) => `${r.labels?.[i] ?? '?'} ${(us[i] / 1000).toFixed(1)} ms (${r.segments?.[r.segmentOf?.[i]]?.method ?? '?'})`),
+    crowded: crowded.map((g) => `"${g.text.length > 24 ? `${g.text.slice(0, 24)}...` : g.text}" ${g.count} slices: ${g.error.message}`),
+  };
+}
+
 // ------------------------------------------------------------- page
 
 const PAGE_HELPERS = () => {
@@ -394,6 +430,7 @@ if (!RESCORE) try {
   const tw = typeSegmentsWhole(det.vox_full.segments, FULL, TYPE_AT);
   syl.voxWholeTyped = { typed: tw };
   syl.voxWhole = await step('syllables vox_full, whole words typed', () => page.evaluate(([s]) => window.__syllables('vox_full', 'vox_full', s), [tw]));
+  syl.voxReview = await step('syllables vox_full, the review\'s typing', () => page.evaluate(([s]) => window.__syllables('vox_full', 'vox_full', s), [REVIEW_RANT]));
   // Speed: a clip whose model output is not on the main thread (new key) costs one worker run, then it is local;
   // wait: false answers at once; a typed word does not wait for another clip's detection.
   syl.coldFirst = await step('syllables vox_full, new clip key (worker run)', () => page.evaluate(([s]) => window.__syllables('vox_full', 'vox_cold', s), [tv.typed]));
@@ -405,6 +442,10 @@ if (!RESCORE) try {
   const wrong = t1.typed.map((s, j) => (j === wrongAt ? { ...s, text: 'supercalifragilistic expialidocious' } : s));
   syl.clip1Wrong = await step('syllables clip1, one wrong box', () => page.evaluate(([s]) => window.__syllables('clip1', 'clip1', s), [wrong]));
   syl.wrongAt = wrongAt;
+  // A box with more syllables than its segment holds at MIN_SYLLABLE_S each (the review's 39 in
+  // clip1's 793 ms "son of a" segment, which came back as 20 ms slices): an error, no slices.
+  const crowded = t1.typed.map((s, j) => (j === wrongAt ? { ...s, text: Array(13).fill('son of a').join(' ') } : s));
+  syl.clip1Crowded = await step('syllables clip1, one crowded box', () => page.evaluate(([s]) => window.__syllables('clip1', 'clip1', s), [crowded]));
   // Whole-clip baselines on the same cached emissions.
   syl.clip1WholeClip = await step('align() clip1 whole clip', () => page.evaluate(([t]) => window.__align('clip1', 'clip1', t), [CLIP1_TEXT]));
   syl.voxWholeClip = await step('align() vox_full whole clip', () => page.evaluate(([t]) => window.__align('vox_full', 'vox_full', t), [FULL]));
@@ -452,20 +493,40 @@ S.syllables = {
       unlabeled: sy.voxWhole.segments.filter((s) => s.status === 'unlabeled').length,
       errors: sy.voxWhole.segments.filter((s) => s.error).map((s) => `${s.text}: ${s.error.message}`),
     } : null,
+    review: sy.voxReview ? { ...scoreVoxSyllables(sy.voxReview.slices, sy.voxReview.labels, multiIdx(sy.voxReview)), source: sy.voxReview.source } : null,
     typedHead: sy.voxTyped.typed.filter((t) => !t.skip).slice(0, 6).map((t) => t.text).join(' | '),
     typedTranscript: sy.voxDetected.transcript,
   },
 };
 // No model: the same typed segments, envelope split inside each.
+const noModel = {};
 {
-  const r1 = syllablesFromSegments(audio.clip1.mono, audio.clip1.sampleRate, sy.clip1Typed.typed);
-  const rv = syllablesFromSegments(audio.vox_full.mono, audio.vox_full.sampleRate, sy.voxTyped.typed);
+  const r1 = noModel.clip1 = syllablesFromSegments(audio.clip1.mono, audio.clip1.sampleRate, sy.clip1Typed.typed);
+  const rv = noModel.vox = syllablesFromSegments(audio.vox_full.mono, audio.vox_full.sampleRate, sy.voxTyped.typed);
   S.syllables.noModel = { clip1Detected: scoreClip1Syllables(r1), vox: scoreVoxSyllables(rv.slices, rv.labels, multiIdx(rv)) };
   const envTyped = typeSegments(envNode.clip1.segments, CLIP1_TEXT, TRUTH.map((s) => (s.start + s.end) / 2)).typed;
-  S.syllables.noModel.clip1EnvelopeSegments = scoreClip1Syllables(syllablesFromSegments(audio.clip1.mono, audio.clip1.sampleRate, envTyped));
+  noModel.clip1EnvSegs = syllablesFromSegments(audio.clip1.mono, audio.clip1.sampleRate, envTyped);
+  S.syllables.noModel.clip1EnvelopeSegments = scoreClip1Syllables(noModel.clip1EnvSegs);
   const envVox = typeSegments(envNode.vox_full.segments, FULL, TYPE_AT).typed;
-  const rve = syllablesFromSegments(audio.vox_full.mono, audio.vox_full.sampleRate, envVox);
+  const rve = noModel.voxEnvSegs = syllablesFromSegments(audio.vox_full.mono, audio.vox_full.sampleRate, envVox);
   S.syllables.noModel.voxEnvelopeSegments = scoreVoxSyllables(rve.slices, rve.labels, multiIdx(rve));
+}
+// Slices under MIN_SYLLABLE_S (counted in whole microseconds, the precision of the slice times) in
+// every per-segment result, and the boxes refused as too crowded (2026-12-19: per-segment alignment
+// wrote 10-29 ms slices, and crowded boxes 20 ms equal parts).
+S.shortSlices = Object.fromEntries(Object.entries({
+  clip1Oracle: sy.clip1Oracle, clip1Detected: sy.clip1Detected, clip1Wrong: sy.clip1Wrong, clip1Crowded: sy.clip1Crowded,
+  vox: sy.voxDetected, voxWhole: sy.voxWhole, voxReview: sy.voxReview, voxCold: sy.coldFirst,
+  noModelClip1: noModel.clip1, noModelVox: noModel.vox, noModelClip1EnvSegs: noModel.clip1EnvSegs, noModelVoxEnvSegs: noModel.voxEnvSegs,
+  noModelVoxReview: syllablesFromSegments(audio.vox_full.mono, audio.vox_full.sampleRate, REVIEW_RANT),
+}).filter(([, r]) => r?.slices).map(([k, r]) => [k, shortSlices(r)]));
+// The same as buildClip stores them (edges at zero crossings): the review read its numbers from the saved clip.
+for (const [k, r, name] of [['savedClip1Wrong', sy.clip1Wrong, 'clip1'], ['savedVoxReview', sy.voxReview, 'vox_full']]) {
+  if (!r?.slices) continue;
+  const a = audio[name];
+  const clip = buildClip({ id: k, audio: `${name}.wav`, sampleRate: a.sampleRate, transcript: r.transcript, slices: r.slices, mono: a.mono });
+  const words = clip.syllables.filter((x) => x.kind === 'word');
+  S.shortSlices[k] = shortSlices({ slices: words, labels: words.map((x) => x.label), segments: [], segmentOf: [] });
 }
 S.speed = sy.coldFirst ? {
   // Main thread: every box of the typed rant aligned in one local call (model output kept after detect).
@@ -488,6 +549,15 @@ S.checks = {
     const k = sy.wrongAt, seg = sy.clip1Wrong.segments[k];
     return { segment: k, status: seg?.status, error: seg?.error?.message ?? null, othersUnchanged: JSON.stringify(others(sy.clip1Wrong, k)) === JSON.stringify(others(sy.clip1Detected, k)) };
   })(),
+  crowdedBox: sy.clip1Crowded ? (() => {
+    const k = sy.wrongAt, seg = sy.clip1Crowded.segments[k];
+    return {
+      segment: k, status: seg?.status, count: seg?.count, method: seg?.method ?? null, error: seg?.error?.message ?? null,
+      othersUnchanged: JSON.stringify(others(sy.clip1Crowded, k)) === JSON.stringify(others(sy.clip1Detected, k)),
+      labelsInStep: JSON.stringify(syllabify(sy.clip1Crowded.transcript).syllables.map((s) => s.label)) === JSON.stringify(sy.clip1Crowded.labels)
+        && sy.clip1Crowded.labels.length === sy.clip1Crowded.slices.length,
+    };
+  })() : null,
   typedIncludesGodDamnIt: /^God damn it\b/.test(sy.voxDetected.transcript || ''),
   clipJson: report.clipJson ? { ok: report.clipJson.valid.ok, warnings: report.clipJson.valid.warnings, roundTrip: report.clipJson.roundTrip, transcript: report.clipJson.transcript, syllables: report.clipJson.syllables } : null,
   pageErrors: report.logs.filter((l) => l.startsWith('[pageerror]')),
@@ -521,6 +591,8 @@ line('  missed per segment', (pv.missed || []).join('; '));
 const nm = so.noModel.vox, ne = so.noModel.voxEnvelopeSegments;
 line('  no model: detected / envelope segs', `own ${nm.ownSlice}/${nm.of} (several: ${nm.ownInMultiBoxes}/${nm.ofMulti}), anchor med ${nm.anchorMedianMs} w50 ${nm.anchorWithin50} / own ${ne.ownSlice}/${ne.of} (several: ${ne.ownInMultiBoxes}/${ne.ofMulti}), anchor med ${ne.anchorMedianMs} w50 ${ne.anchorWithin50}`);
 const ww = so.vox.wholeWords;
+const rr = so.vox.review;
+if (rr) line('rant, the review\'s typing', `own ${rr.ownSlice}/${rr.of} (in boxes of several: ${rr.ownInMultiBoxes}/${rr.ofMulti}), anchor med ${rr.anchorMedianMs} w50 ${rr.anchorWithin50} | missed ${(rr.missed || []).join('; ')}${rr.error ? ` | ${rr.error}` : ''}`);
 if (ww) line('rant, whole words typed (no merges)', `own ${ww.ownSlice}/${ww.of}, anchor med ${ww.anchorMedianMs} w50 ${ww.anchorWithin50}, unlabelled ${ww.unlabeled} | tail ${ww.tail?.map((r) => `${r.syl}${r.own ? '' : '(miss)'}`).join(' ')} | missed ${(ww.missed || []).join('; ')}`);
 if (S.speed) {
   const sp = S.speed;
@@ -528,6 +600,9 @@ if (S.speed) {
   line('speed: new clip key, first / second', `${sp.coldFirst.wallMs} ms (model ${sp.coldFirst.modelMs} ms, local ${sp.coldFirst.local}) / ${sp.coldSecond.wallMs} ms (local ${sp.coldSecond.local}, same slices ${sp.coldSecond.sameSlices})`);
   line('speed: wait: false', `envelope in ${sp.noWait.nowMs} ms (${sp.noWait.nowSource}, pending ${sp.noWait.pending}); aligner ${sp.noWait.laterMs} ms (${sp.noWait.laterSource}, same as wait ${sp.noWait.sameAsWait})`);
   line('speed: typed word while another clip detects', `${sp.busy.sylMs} ms (local ${sp.busy.local}, same slices ${sp.busy.sameSlices}); the detection took ${sp.busy.detectMs} ms, done first: ${sp.busy.detectDoneFirst}`);
+}
+for (const [k, v] of Object.entries(S.shortSlices)) {
+  line(k === Object.keys(S.shortSlices)[0] ? `slices < ${MIN_US / 1000} ms` : '', `${k}: ${v.short} of ${v.slices}, shortest ${v.minMs} ms${v.list.length ? ` | ${v.list.slice(0, 6).join(', ')}${v.list.length > 6 ? ', ...' : ''}` : ''}${v.crowded.length ? ` | crowded: ${v.crowded.join('; ')}` : ''}`);
 }
 line('checks', JSON.stringify(S.checks));
 console.log(`report: ${path.relative(ROOT, OUT)}`);
@@ -543,6 +618,10 @@ if (S.speed) {
 }
 if (!S.checks.syllablesDeterministic) fails.push('syllables not deterministic');
 if (!S.checks.wrongBox.othersUnchanged) fails.push('a wrong box changed other segments');
+const shorts = Object.entries(S.shortSlices).filter(([, v]) => v.short).map(([k, v]) => `${k} ${v.short} (${v.list.slice(0, 4).join(', ')})`);
+if (shorts.length) fails.push(`slices shorter than ${MIN_US / 1000} ms: ${shorts.join('; ')}`);
+const cb = S.checks.crowdedBox;
+if (cb && !(cb.status === 'error' && cb.count === 0 && cb.othersUnchanged && cb.labelsInStep)) fails.push(`a crowded box: ${JSON.stringify(cb)}`);
 if (!S.checks.typedIncludesGodDamnIt) fails.push('typed rant lost "God damn it"');
 if (!S.checks.clipJson?.ok || !S.checks.clipJson.roundTrip || S.checks.clipJson.syllables !== 8) fails.push(`clip json from typed segments: ${JSON.stringify(S.checks.clipJson)}`);
 if (S.detect.clip1.source !== 'aligner' || S.detect.vox_full.source !== 'aligner') fails.push('detection fell back to the envelope');

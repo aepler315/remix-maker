@@ -171,7 +171,7 @@ export class Inspector {
         } catch { target = null; }
       }
       this._facts([
-        ['Clip', clip ? `${clip} · syllable ${(loop.pointers[clip] ?? 0) + 1} of ${n}` : '—'],
+        ['Clip', clip ? (n ? `${clip} · syllable ${(loop.pointers[clip] ?? 0) + 1} of ${n}` : `${clip} · no words yet: label it in Clips`) : '—'],
         ['Voice', loop ? String(loop.activeVoice) : '—'],
         ['Cursor', loop ? at(loop.cursor) : '—', 'num'],
         ['Step', loop ? stepLabel(loop.step, loop.triplet) : '—'],

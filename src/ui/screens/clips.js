@@ -1675,6 +1675,23 @@ export default function create(state, app) {
 
   const clipKeyOf = (c) => `${c.json.id}|${c.json.audio}`;
   const hasWordSlices = (json) => (json?.syllables || []).some((s) => (s.kind ?? 'word') === 'word');
+  /** Clips given their first detection while shown this session (autoDetect runs it once per clip). */
+  const autoTried = new Set();
+
+  /**
+   * A clip with no words yet (no word slices and no word_segments: what New
+   * project creates) gets its words found when it is first shown, and the
+   * labeler opens on them, as Add clip does. Once per clip per session, so a
+   * clip whose envelope hears nothing is not run again on every visit.
+   */
+  function autoDetect(id) {
+    const c = id ? state.clipById(id) : null;
+    if (!md || !c || tap?.running || autoTried.has(id)) return;
+    if (hasWordSlices(c.json) || Array.isArray(c.json.word_segments) || wordState.get(id)?.draft) return;
+    if (alignJob?.clipId === id || detectQueue.includes(id) || wordState.get(id)?.loading) return;
+    autoTried.add(id);
+    detectClip(id);
+  }
 
   /** The clip's words state (see wordState). */
   function wordsOf(id = clipId) {
@@ -2823,6 +2840,10 @@ export default function create(state, app) {
       view.invalidate();
     }
     refreshAll();
+    // A task later: a project load (the 'loaded' handler lands here) is followed by
+    // resetScreens, which unmounts this instance, and its detection must not run on.
+    const shown = clipId;
+    if (shown) setTimeout(() => { if (clipId === shown) autoDetect(shown); }, 0);
   }
 
   function clipColor(i) { return `var(--clip-${(i % 8) + 1})`; }
@@ -2888,6 +2909,7 @@ export default function create(state, app) {
       addStatus.textContent = '';
       toggleAddPanel(false);
       if (lab) closeLabeler();
+      autoTried.add(id); // found just below, not a second time by selectClip
       selectClip(id);
       detectClip(id);
     } catch (e) {
@@ -3917,7 +3939,7 @@ export default function create(state, app) {
       md.add(state.subscribe('clips', onClips));
       md.add(state.subscribe('loaded', () => {
         if (alignJob) cancelAlign();
-        histories.clear(); reviewedSlices.clear(); alignInfo.clear(); wordState.clear(); detectQueue.length = 0; lab = null; ownJson = null; typeAhead = null;
+        histories.clear(); reviewedSlices.clear(); alignInfo.clear(); wordState.clear(); autoTried.clear(); detectQueue.length = 0; lab = null; ownJson = null; typeAhead = null;
         selectClip(state.clips[0]?.json.id ?? null);
       }));
       md.add(state.subscribe('events', () => updatePlaced()));

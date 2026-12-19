@@ -396,6 +396,9 @@ export default function create(state, app) {
       const expected = syllabify(json.transcript || '').syllables.length;
       const words = json.syllables.filter((s) => (s.kind ?? 'word') === 'word').length;
       const regions = json.syllables.length - words;
+      // A clip with no syllables yet (New project and Add clip make them so): its words are typed in Clips.
+      // The test the Editor uses (tray, inspector, status), so the screens agree.
+      const unlabelled = !json.syllables.length;
       const color = `var(--clip-${(i % 8) + 1})`;
       const canvas = h('canvas.slice-strip', { title: 'Slices: label, cut and anchor' });
       const card = h('div.clip-card', { style: { '--clip-color': color }, dataset: { clip: json.id } },
@@ -409,8 +412,10 @@ export default function create(state, app) {
             ? h('span.chip.warn', { title: 'The slice count and the transcript disagree; fix the cuts in the slice editor' }, `${words} slices for ${expected} in the transcript`)
             : null,
           regions ? h('span.chip', null, `${regions} region${regions === 1 ? '' : 's'}`) : null,
-          h('button.btn.small.edit-slices', { onclick: () => app.show('clips', { clipId: json.id }) }, 'Edit slices')),
-        h('div.transcript-line', null, json.transcript ? `“${json.transcript}”` : h('span.muted', null, 'No transcript')),
+          h('button.btn.small.edit-slices', { onclick: () => app.show('clips', { clipId: json.id }) }, unlabelled ? 'Label words' : 'Edit slices')),
+        h('div.transcript-line', null, json.transcript ? `“${json.transcript}”`
+          : unlabelled ? h('span.warn-text.label-hint', null, 'No words yet: label this clip in the Clips tab (its words are found for you to type)')
+            : h('span.muted', null, 'No transcript')),
         canvas);
       clipsPanel.append(card);
       drawStrip(canvas, c, color);
