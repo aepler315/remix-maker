@@ -1,5 +1,7 @@
 /* Slice editor (screens/clips.js). Column layout: picker, tools, the timeline
-   (takes the rest of the height), the slice table (capped, scrolls), hints. */
+   (takes the rest of the height), the slice table (capped, scrolls), hints.
+   While the labeler is open (.labeling) its row sits above the timeline and
+   the slice table is hidden, so the waveform gets that height. */
 
 .clips-screen { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 14px 8px; }
 .clips-screen > * { flex: 0 0 auto; min-width: 0; }
@@ -19,15 +21,21 @@
 /* ---- add clip ---- */
 .add-panel { display: grid; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
 .add-panel .add-zone { padding: 12px; }
-.add-panel .add-transcript { flex: 1; min-width: 200px; }
 .add-status { white-space: nowrap; }
 .clips-empty { padding: 4px 2px; }
 .clips-empty p { margin: 0; }
 
 /* ---- tools ---- */
 .clips-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.transcript-field { display: flex; align-items: center; gap: 8px; flex: 1 1 360px; min-width: 260px; }
-.transcript-field .transcript { flex: 1; min-width: 0; font-size: 15px; padding: 5px 9px; }
+/* The words: one chip per detected word (its typed text), scrolling sideways. */
+.word-strip { display: flex; align-items: center; gap: 4px; flex: 1 1 360px; min-width: 260px; overflow-x: auto; scrollbar-width: thin; padding: 1px 0; }
+.word-strip .word-transcript { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.word-chip { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 9px; border-radius: var(--radius); border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.word-chip:hover { border-color: var(--muted); }
+.word-chip.unlabeled { color: var(--faint); font-weight: 400; border-style: dashed; }
+.word-chip.skipped { color: var(--faint); font-weight: 400; background: transparent; }
+.word-chip.error { color: var(--bad); border-color: rgba(255, 107, 107, .6); }
+.word-chip.current { border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
 .count-chip { white-space: nowrap; font-variant-numeric: tabular-nums; padding: 3px 10px; }
 .tool-sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 2px; }
 .tap-group { display: inline-flex; align-items: center; gap: 4px; }
@@ -92,17 +100,30 @@ table.data.slices-table td { padding: 1px 8px; height: 29px; }
   .clips-timeline { min-height: 190px; }
 }
 
-/* ---- aligner: cut source, progress, suggestion, pending result ---- */
+/* ---- speech model: word source, progress, the model's offer ---- */
 .cut-source { white-space: nowrap; max-width: 440px; overflow: hidden; text-overflow: ellipsis; }
-.repropose-btn.attention { border-color: var(--warn); color: var(--warn); }
 .align-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .align-status.hidden { display: none; }
 .align-status .align-bar { width: 110px; height: 8px; accent-color: var(--accent); }
 .align-status .align-text { font-variant-numeric: tabular-nums; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
 .align-status .align-cancel { padding: 1px 8px; }
-.suggest-bar, .pending-bar { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: var(--radius); background: rgba(90, 169, 255, .10); border: 1px solid rgba(90, 169, 255, .35); }
-.suggest-bar.hidden, .pending-bar.hidden { display: none; }
-.suggest-bar .suggest-input { flex: 1; min-width: 0; font-size: 14px; padding: 3px 8px; }
+.pending-bar { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: var(--radius); background: rgba(90, 169, 255, .10); border: 1px solid rgba(90, 169, 255, .35); }
+.pending-bar .pending-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- the labeler: type the word, Enter, type the word, Enter ---- */
+.labeler { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 6px 10px; border-radius: 8px; background: var(--panel); border: 1px solid rgba(90, 169, 255, .45); }
+.labeler .lab-progress { flex: none; min-width: 10ch; font-weight: 650; color: var(--text); }
+.labeler .lab-input { flex: 0 1 340px; min-width: 180px; font-size: 20px; padding: 4px 10px; height: 36px; box-sizing: border-box; }
+.labeler .lab-input::placeholder { color: var(--faint); font-style: italic; }
+.labeler .lab-input.skipped { border-style: dashed; }
+.labeler .btn { flex: none; white-space: nowrap; }
+.labeler .lab-info { display: inline-flex; align-items: baseline; gap: 10px; flex: 1 1 140px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.labeler .lab-note { overflow: hidden; text-overflow: ellipsis; }
+.labeler .lab-note.error { color: var(--bad); font-weight: 600; }
+.labeler .lab-note.warn { color: var(--warn); }
+.detect-btn, .redetect-btn { white-space: nowrap; }
+.slices-table .seg-error { color: var(--bad); font-weight: 700; text-decoration: none; padding: 0 2px; }
+.slices-table tr.seg-error-row .syl-label { color: var(--bad); }
 
 /* ---- slice table: aligner confidence and semitone ticks ---- */
 .slices-table .conf { margin-left: 6px; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }

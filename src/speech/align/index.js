@@ -53,13 +53,111 @@
 //    and falls back here to envelope cuts; the next call reloads it.
 import { proposeCuts } from '../cuts.js';
 import { syllabify } from '../syllabify.js';
+import { detectWordsEnvelope, syllablesFromSegments, boxNeedsAlignment, reconcileSegments } from '../words.js';
 
 export { AlignerClient, AlignerTimeout, alignTimeoutMs } from './client.js';
 export { MODELS, DEFAULT_MODEL, modelUrl } from './models.js';
-export { TranscriptError } from './normalize.js';
+export { TranscriptError, numberMessage } from './normalize.js';
 export { AlignmentError } from './ctc.js';
 export { alignTranscript, alignClip, suggestTranscript } from './aligner.js';
 export { isModelCached, clearModelCache, CACHE_NAME } from './cache.js';
+export { detectWordsFromEmissions, segmentAligner, LETTER_MASS, SEPARATOR_PROB } from './words.js';
+export {
+  detectWordsEnvelope, syllablesFromSegments, segmentsNeedAlignment, boxNeedsAlignment, transcriptFromSegments,
+  prefillSegmentText, reconcileSegments, boxProblem, cleanBoxText,
+} from '../words.js';
+
+// ---- audio-first Clips flow (owner decision 2026-12-18): detect words, label, syllables
+
+/**
+ * Word segments for a clip, no transcript: from the model when the aligner is
+ * loaded (detectWords), else (or when it fails, or hears no letters at all)
+ * from the loudness envelope (detectWordsEnvelope). Never waits for a model
+ * download: call aligner.load() up front and detect again when it resolves,
+ * passing the segments the user has worked on as `previous` so nothing typed
+ * or dragged is lost (reconcileSegments).
+ * @param {Float32Array} mono
+ * @param {number} sampleRate
+ * @param {{ aligner?: import('./client.js').AlignerClient|null, clipKey?: string, onProgress?: Function,
+ *   timeoutMs?: number, previous?: Array<Object>|null }} [opts]
+ *   previous: the clip's current segments; when given, every typed, skipped or hand-edged one is
+ *   kept exactly and the new detection only fills the time between them
+ * @returns {Promise<{ segments: Array<{ start: number, end: number, confidence: number|null, guess: string,
+ *   level_db: number|null, letters?: number }>, source: 'aligner'|'envelope', fallbackReason?: string|null,
+ *   model?: string, backend?: string, emissionsReused?: boolean, ms?: Object,
+ *   reconciled?: { kept: number, added: number, trimmed: number, dropped: number } }>}
+ *   fallbackReason (envelope only): null when no aligner was ready, the error's message when the
+ *   model failed, 'the model heard no words' when the model found none and the envelope did
+ *   (sung or processed vocals). When neither finds any (steady noise, silence) the result is
+ *   { segments: [], source: 'aligner', fallbackReason: null }.
+ *   With `previous`, segments are reconcileSegments' (kept ones carry their text and flags).
+ */
+export async function detectWordsWithAligner(mono, sampleRate, { aligner = null, clipKey = null, onProgress, timeoutMs, previous = null } = {}) {
+  const finish = (r) => {
+    if (!Array.isArray(previous)) return r;
+    const m = reconcileSegments(previous, r.segments);
+    return { ...r, segments: m.segments, reconciled: { kept: m.kept, added: m.added, trimmed: m.trimmed, dropped: m.dropped } };
+  };
+  let fallbackReason = null;
+  if (aligner?.ready) {
+    try {
+      const r = await aligner.detectWords(mono, sampleRate, { clipKey, onProgress, timeoutMs });
+      if (r.segments?.length) return finish({ ...r, source: 'aligner' });
+      fallbackReason = 'the model heard no words';
+    } catch (e) {
+      fallbackReason = e?.message || String(e);
+    }
+  }
+  const env = detectWordsEnvelope(mono, sampleRate);
+  if (!env.segments.length && fallbackReason === 'the model heard no words') return finish({ segments: [], source: 'aligner', fallbackReason: null });
+  return finish({ ...env, source: 'envelope', fallbackReason });
+}
+
+/**
+ * Syllable slices for labelled word segments (syllablesFromSegments): boxes
+ * of one syllable are their segment; boxes of several are aligned against
+ * their own segment by the aligner (alignWords), else split by the envelope
+ * inside the segment. No aligner call at all unless some box needs a split
+ * (boxNeedsAlignment). Never waits for a model download.
+ *
+ * How long it takes. The Clips screen builds a typed word at once with
+ * syllablesFromSegments (envelope split, synchronous) and calls this in the
+ * background to refine boxes of several syllables; that is the intended use.
+ *  - The clip's model output is on the main thread (aligner.hasEmissions:
+ *    after detectWords or a first alignWords with the same clipKey and audio):
+ *    answered on the main thread, no worker, a few ms (`local: true`).
+ *  - Otherwise one model run for the clip in the worker, behind whatever the
+ *    worker is doing: 0.3-0.7 s on WebGPU, up to 23 s on WASM for the 27 s
+ *    rant (review 2026-12-18: a clip detected by the envelope before the
+ *    model loaded). With `wait: false` the envelope split comes back at once
+ *    instead, with `pending`: a promise of what this call would have returned
+ *    with wait: true.
+ * @param {Float32Array} mono
+ * @param {number} sampleRate
+ * @param {Array<{ start: number, end: number, text?: string, skip?: boolean }>} segments
+ * @param {{ aligner?: import('./client.js').AlignerClient|null, clipKey?: string, onProgress?: Function,
+ *   timeoutMs?: number, wait?: boolean }} [opts] wait (default true): false = never wait on the worker
+ * @returns {Promise<Object>} syllablesFromSegments' result. source 'aligner' | 'envelope' | 'none';
+ *   from the aligner also model, backend, emissionsReused, ms, local; fallbackReason: null when no
+ *   aligner was ready (or none was needed), else why the aligner was not used; pending (wait: false,
+ *   only when the worker had to be asked): Promise<that same result with the aligner's slices>.
+ */
+export async function syllablesForWords(mono, sampleRate, segments, { aligner = null, clipKey = null, onProgress, timeoutMs, wait = true } = {}) {
+  const local = !!aligner && typeof aligner.hasEmissions === 'function' && aligner.hasEmissions(mono, sampleRate, clipKey);
+  const usable = !!aligner && (aligner.ready || local);
+  const aligned = async () => {
+    try {
+      return { ...(await aligner.alignWords(mono, sampleRate, segments, { clipKey, onProgress, timeoutMs })), fallbackReason: null };
+    } catch (e) {
+      return { ...syllablesFromSegments(mono, sampleRate, segments), fallbackReason: e?.message || String(e) };
+    }
+  };
+  if (usable && Array.isArray(segments) && segments.some(boxNeedsAlignment)) {
+    if (wait || local) return aligned();
+    return { ...syllablesFromSegments(mono, sampleRate, segments), fallbackReason: null, pending: aligned() };
+  }
+  return { ...syllablesFromSegments(mono, sampleRate, segments), fallbackReason: null };
+}
 
 /**
  * Cuts for a clip: from the aligner when one is loaded and the transcript

@@ -6,3 +6,6 @@ import './measure.test.js';
 import './cuts.test.js';
 import './clip.test.js';
 import './fixtures.test.js';
+import './clip-words.test.js';
+import './words.test.js';
+import './words-worker.test.js';

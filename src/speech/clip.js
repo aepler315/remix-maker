@@ -12,6 +12,7 @@ import {
   measureSlice, octaveGuard, trimToZeroCrossings, sliceFades, clipMedianHz,
 } from './measure.js';
 import { transposeSt, TRANSPOSE_MAX_ST } from '../core/project.js';
+import { transcriptFromSegments, cleanBoxText, boxProblem } from './words.js';
 
 export const CLIP_VERSION = 1;
 
@@ -47,6 +48,56 @@ const r1 = (x) => Math.round(x * 10) / 10;
  */
 export function syllableTranspose(syl) {
   return transposeSt(syl?.transpose_st);
+}
+
+/**
+ * `word_segments` (optional; owner decision 2026-12-18, the audio-first
+ * Clips flow): the detected word segments and what the user typed in each.
+ * Written only when given, so older files re-serialize byte for byte.
+ *   { start, end, text, skip?, start_manual?, end_manual?, guess?, confidence? }
+ *   start / end: seconds, the segment's edges (also the outer cuts of its slices);
+ *   text: the typed box ('' until labelled), whitespace collapsed;
+ *   skip: true when the user marked it "not a word" (no slices, not in the transcript);
+ *   start_manual / end_manual: true when that edge was dragged by hand (a new
+ *   detection keeps the segment as it is: reconcileSegments in speech/words.js);
+ *   guess / confidence: the detector's spelling and letter probability, display only.
+ * In time order. `word_source` (optional): 'aligner' | 'envelope', the detector that
+ * made them. The transcript is transcriptFromSegments(word_segments) whenever
+ * buildClip is given segments and no transcript. A box's problems (boxProblem:
+ * a number typed as digits, no letters, more syllables than fit) are not
+ * stored, they follow from the text and edges: validateClip warns about each
+ * one, so a reopened clip shows them again.
+ */
+export const WORD_SOURCES = ['aligner', 'envelope'];
+
+/**
+ * Word segments as stored: invalid entries dropped (each reported to `warn`),
+ * clamped to [0, duration] when the duration is known, fields normalized, in
+ * time order. Never throws.
+ * @param {Array<Object>} list
+ * @param {number} [duration] seconds; 0 or missing = no clamp
+ * @param {(msg: string) => void} [warn]
+ * @returns {Array<Object>}
+ */
+export function normalizeWordSegments(list, duration = 0, warn = () => {}) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  list.forEach((w, i) => {
+    if (!w || typeof w !== 'object' || !Number.isFinite(w.start) || !Number.isFinite(w.end)) {
+      warn(`word segment ${i + 1} has no numeric start and end and was dropped`);
+      return;
+    }
+    const start = Math.max(0, w.start), end = duration > 0 ? Math.min(duration, w.end) : w.end;
+    if (!(end > start)) { warn(`word segment ${i + 1} [${w.start}, ${w.end}] is empty inside the clip and was dropped`); return; }
+    const seg = { start: r6(start), end: r6(end), text: cleanBoxText(w.text) };
+    if (w.skip) seg.skip = true;
+    if (w.start_manual) seg.start_manual = true;
+    if (w.end_manual) seg.end_manual = true;
+    if (typeof w.guess === 'string' && w.guess) seg.guess = w.guess;
+    if (Number.isFinite(w.confidence)) seg.confidence = Math.round(Math.max(0, Math.min(1, w.confidence)) * 1000) / 1000;
+    out.push(seg);
+  });
+  return out.sort((a, b) => a.start - b.start || a.end - b.end);
 }
 
 /** Letters of a label or word as compared for word matching: case and punctuation (dots included) ignored. */
@@ -105,11 +156,21 @@ function resolveLabels(labels, parsed) {
  *   measurements already on the slices are carried over (a label-only rebuild).
  * @param {string[]} [p.warnings] if given, receives a message for each slice that was dropped
  *   because nothing of it lies inside [0, duration]. Not part of the clip json.
+ * @param {Array<Object>|null} [p.wordSegments] the labelled word segments (see `word_segments`
+ *   above); stored normalized as `word_segments` when given (an array, even empty), never
+ *   otherwise. With segments and no `transcript`, the transcript is derived from them.
+ * @param {'aligner'|'envelope'|null} [p.wordSource] stored as `word_source` when valid
  * @returns {Object} clip json
  */
 export function buildClip({
-  id, audio, sampleRate, duration, transcript = '', slices = [], labels = null, mono = null, warnings = null,
+  id, audio, sampleRate, duration, transcript, slices = [], labels = null, mono = null, warnings = null,
+  wordSegments = null, wordSource = null,
 }) {
+  const durationS0 = duration ?? (mono ? mono.length / sampleRate : 0);
+  const segs = Array.isArray(wordSegments)
+    ? normalizeWordSegments(wordSegments, durationS0, (m) => { if (Array.isArray(warnings)) warnings.push(m); })
+    : null;
+  if (transcript === undefined) transcript = segs ? transcriptFromSegments(segs) : '';
   const parsed = syllabify(transcript);
   const labelList = resolveLabels(labels, parsed);
   const durationS = duration ?? (mono ? mono.length / sampleRate : 0);
@@ -234,6 +295,8 @@ export function buildClip({
     f0_median_hz: medianHz != null ? r2(medianHz) : null,
     phrases: phrases.filter(Boolean),
     syllables,
+    ...(segs ? { word_segments: segs } : {}),
+    ...(segs && WORD_SOURCES.includes(wordSource) ? { word_source: wordSource } : {}),
   };
 }
 
@@ -310,5 +373,37 @@ export function validateClip(json) {
     const expected = syllabify(json.transcript).syllables.length;
     if (expected !== wordSlices) warnings.push(`${wordSlices} word slices for ${expected} transcript syllables`);
   }
+  validateWordSegments(json, dur, errors, warnings);
   return { ok: errors.length === 0, errors, warnings };
+}
+
+/** validateClip's checks of the optional word_segments / word_source fields. */
+function validateWordSegments(json, dur, errors, warnings) {
+  if (json.word_source != null && !WORD_SOURCES.includes(json.word_source)) warnings.push(`word_source ${JSON.stringify(json.word_source)} is not one of ${WORD_SOURCES.join(', ')}`);
+  if (json.word_segments == null) return;
+  if (!Array.isArray(json.word_segments)) { errors.push('word_segments must be an array'); return; }
+  let prevStart = -Infinity, prevEnd = -Infinity, bad = false;
+  json.word_segments.forEach((w, i) => {
+    const at = `word segment ${i + 1}`;
+    if (!w || typeof w !== 'object') { errors.push(`${at} is not an object`); bad = true; return; }
+    if (!isNum(w.start) || !isNum(w.end)) { errors.push(`${at}: start and end must be numbers`); bad = true; return; }
+    if (!(w.end > w.start)) errors.push(`${at}: end ${w.end} is not after start ${w.start}`);
+    if (w.start < 0 || w.end > dur + 1e-6) errors.push(`${at}: [${w.start}, ${w.end}] is outside the clip`);
+    if (w.text != null && typeof w.text !== 'string') { errors.push(`${at}: text must be a string`); bad = true; }
+    for (const k of ['skip', 'start_manual', 'end_manual']) if (w[k] != null && typeof w[k] !== 'boolean') errors.push(`${at}: ${k} must be boolean`);
+    if (w.guess != null && typeof w.guess !== 'string') warnings.push(`${at}: guess should be a string`);
+    if (w.confidence != null && !(isNum(w.confidence) && w.confidence >= 0 && w.confidence <= 1)) warnings.push(`${at}: confidence should be in [0, 1]`);
+    if (w.start < prevStart) warnings.push(`${at}: not in time order`);
+    else if (w.start < prevEnd - 1e-6) warnings.push(`${at}: overlaps the segment before`);
+    prevStart = w.start; prevEnd = Math.max(prevEnd, w.end);
+    // The box's own problems (a number typed as digits, no letters, more syllables than
+    // fit): its slices are still built, so a reopened clip shows them again from here.
+    const p = (w.text == null || typeof w.text === 'string') ? boxProblem(w) : null;
+    if (p) warnings.push(`${at} "${cleanBoxText(w.text)}": ${p.message}`);
+  });
+  if (!bad && typeof json.transcript === 'string') {
+    const derived = transcriptFromSegments(json.word_segments);
+    const same = (a, b) => a.length === b.length && a.every((w, i) => w === b[i]);
+    if (derived && !same(syllabify(derived).words, syllabify(json.transcript).words)) warnings.push(`the transcript is not the typed words ("${derived}")`);
+  }
 }

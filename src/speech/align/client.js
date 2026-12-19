@@ -12,6 +12,12 @@
 // answer in time; it is torn down and the next call loads it again, from
 // Cache Storage) or a load/runtime failure.
 import { DEFAULT_MODEL } from './models.js';
+import { emissionsKey } from './aligner.js';
+import { segmentAligner } from './words.js';
+import { EM_CACHE_SIZE } from './worker-core.js';
+import { syllablesFromSegments } from '../words.js';
+
+const now = () => (globalThis.performance?.now?.() ?? Date.now());
 
 /**
  * How long align()/suggest() wait for the worker before giving up on it.
@@ -45,6 +51,44 @@ export class AlignerClient {
     this._next = 1;
     this._pending = new Map();
     this._loading = null;
+    // `${model}|${emissionsKey}` -> { logp, T, V, vocab }: the model output of the last
+    // EM_CACHE_SIZE clips, least recently used first (about 170 KB for a 27 s clip).
+    // detectWords / alignWords bring it back from the worker once per clip; alignWords
+    // then runs on the main thread (a few ms for every box of the 27 s rant) and never
+    // waits in the worker's queue behind another clip's model run (review 2026-12-18:
+    // 23 s on WASM). Kept across a timeout teardown (the same model reloads), dropped
+    // by dispose().
+    this._em = new Map();
+  }
+
+  _emKey(mono, sampleRate, clipKey) {
+    const k = emissionsKey(clipKey, mono, sampleRate);
+    return k == null ? null : `${this.model}|${k}`;
+  }
+
+  /**
+   * True when this clip's model output is held here, so alignWords() answers on
+   * the main thread at once (no worker, no model run, no queue). Needs a clipKey.
+   * @param {Float32Array} mono
+   * @param {number} sampleRate
+   * @param {string|null} clipKey
+   */
+  hasEmissions(mono, sampleRate, clipKey = null) {
+    const k = this._emKey(mono, sampleRate, clipKey);
+    return k != null && this._em.has(k);
+  }
+
+  /** Keeps a result's emissions (worker-core postWithEmissions) and takes them off the result. */
+  _keepEmissions(key, result) {
+    if (!result || typeof result !== 'object') return result;
+    const em = result.emissions;
+    delete result.emissions;
+    if (key != null && em?.logp && em.T > 0 && em.V > 0 && em.vocab) {
+      this._em.delete(key);
+      this._em.set(key, em);
+      while (this._em.size > EM_CACHE_SIZE) this._em.delete(this._em.keys().next().value);
+    }
+    return result;
   }
 
   /** True once load() has finished. */
@@ -154,8 +198,72 @@ export class AlignerClient {
     return this._call({ type: 'suggest', mono: copy, sampleRate, clipKey }, { onProgress, transfer: [copy.buffer], timeoutMs });
   }
 
-  /** Ends the worker and frees the model. */
+  /**
+   * Word segments found in the clip by the model alone, no transcript
+   * (detectWordsFromEmissions). The model output is kept per clipKey, so a
+   * later alignWords() on the same clip costs only the per-segment Viterbi.
+   * Progress: { phase: 'detect', done, total } per 30 s chunk of the model run.
+   * @param {Float32Array} mono copied, never transferred
+   * @param {number} sampleRate
+   * @param {{ clipKey?: string, onProgress?: Function, opts?: { letterMass?: number, separatorProb?: number },
+   *   timeoutMs?: number }} [o] timeoutMs: default alignTimeoutMs(clip seconds, backend); 0 = wait for ever
+   * @returns {Promise<{ segments: Array<{ start: number, end: number, confidence: number, guess: string,
+   *   letters: number, level_db: number|null }>, source: 'aligner', model: string, backend: string,
+   *   emissionsReused: boolean, ms: { model: number, detect: number } }>}
+   */
+  async detectWords(mono, sampleRate, { clipKey = null, onProgress, opts = {}, timeoutMs } = {}) {
+    await this.load();
+    const key = this._emKey(mono, sampleRate, clipKey);
+    const copy = Float32Array.from(mono);
+    timeoutMs ??= alignTimeoutMs(mono.length / sampleRate, this.info?.backend);
+    const r = await this._call({ type: 'detect', mono: copy, sampleRate, clipKey, opts, wantEmissions: key != null && !this._em.has(key) },
+      { onProgress, transfer: [copy.buffer], timeoutMs });
+    return this._keepEmissions(key, r);
+  }
+
+  /**
+   * Syllable slices for labelled word segments (syllablesFromSegments with the
+   * per-segment aligner): each box's text is aligned against its own segment's
+   * emissions only. Per-segment errors come back on result.segments[i].error;
+   * the promise rejects only for worker failures (timeout, load, model).
+   *
+   * When this clip's model output is held here (hasEmissions: after a
+   * detectWords or alignWords with the same clipKey and audio) it runs on the
+   * main thread at once, with no worker round trip and no model load
+   * (`local: true`; measured 2026-12-19: every box of the typed 27 s rant in one
+   * call 46 ms in Chrome with a cold envelope, about 3 ms warm; see the header
+   * of speech/align/words.js). Otherwise the worker runs
+   * the model once for the clip (0.3-0.7 s WebGPU, up to 23 s WASM for the
+   * rant), behind whatever it is already doing, and sends its output back for
+   * the next call.
+   * @param {Float32Array} mono copied, never transferred
+   * @param {number} sampleRate
+   * @param {Array<{ start: number, end: number, text?: string, skip?: boolean }>} segments
+   * @param {{ clipKey?: string, onProgress?: Function, opts?: { marginS?: number }, timeoutMs?: number }} [o]
+   * @returns {Promise<Object>} syllablesFromSegments' result plus model, backend, emissionsReused,
+   *   ms { model, align }, local (true when computed here)
+   */
+  async alignWords(mono, sampleRate, segments, { clipKey = null, onProgress, opts = {}, timeoutMs } = {}) {
+    const plain = (segments || []).map((s) => ({ start: s?.start, end: s?.end, text: s?.text ?? '', skip: !!s?.skip }));
+    const key = this._emKey(mono, sampleRate, clipKey);
+    const em = key != null ? this._em.get(key) : null;
+    if (em) {
+      this._em.delete(key); this._em.set(key, em); // most recently used
+      const t0 = now();
+      const r = syllablesFromSegments(mono, sampleRate, plain, { alignSegment: segmentAligner(em, { ...opts, vocab: em.vocab }) });
+      return { ...r, model: this.info?.model ?? this.model, backend: this.info?.backend ?? null, emissionsReused: true, local: true, ms: { model: 0, align: now() - t0 } };
+    }
+    await this.load();
+    const copy = Float32Array.from(mono);
+    timeoutMs ??= alignTimeoutMs(mono.length / sampleRate, this.info?.backend);
+    const r = await this._call({ type: 'alignWords', mono: copy, sampleRate, segments: plain, clipKey, opts, wantEmissions: key != null },
+      { onProgress, transfer: [copy.buffer], timeoutMs });
+    return this._keepEmissions(key, r);
+  }
+
+  /** Ends the worker and frees the model (and the model output kept here). */
   dispose() {
+    this._em.clear();
     this._teardown(new Error('aligner disposed'));
   }
 }

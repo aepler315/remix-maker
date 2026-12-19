@@ -22,9 +22,11 @@ test('the check mark needs every slice heard or edited', () => {
 test('mismatches warn, with singular and plural nouns', () => {
   assert.deepEqual(
     [countChipState(8, 1).text, countChipState(1, 1).text, countChipState(1, 2).text, countChipState(2, 1).text, countChipState(0, 1).text],
-    ['8 labels · 1 slice: 7 labels left over', '1 label · 1 slice', '1 label · 2 slices: 1 unlabeled', '2 labels · 1 slice: 1 label left over', '1 slice · no transcript'],
+    ['8 labels · 1 slice: 7 labels left over', '1 label · 1 slice', '1 label · 2 slices: 1 unlabeled', '2 labels · 1 slice: 1 label left over', '1 slice · no words'],
   );
   assert.equal(countChipState(8, 6, 6).cls, 'warn');
+  // The words flow has no transcript box: the hints point at the labeler (L).
+  for (const [l, n] of [[0, 1], [1, 2], [2, 1]]) assert.match(countChipState(l, n).title, /press L/, `${l}/${n}`);
   assert.equal(countChipState(8, 9, 9).cls, 'warn');
 });
 

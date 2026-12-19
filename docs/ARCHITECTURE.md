@@ -9,7 +9,7 @@ The spec is `docs/spec.md`. Read it first. This document fixes what the spec lea
 - **Node-testable core.** Everything in `src/core/`, `src/speech/` (except the four browser-only aligner files below), `src/analysis/` (except `cache.js`), `src/engine/rubberband.js`, `src/audio/wav.js`, `src/audio/mixdown.js`, `src/audio/countIn.js` and `src/store/zip.js` is pure JavaScript with no DOM and no Web Audio, so `node --test` covers it. Browser-only code is `src/ui/**`, `src/audio/preview.js`, `src/engine/fitWorker.js`, `src/engine/fitClient.js`, `src/store/projectStore.js` and `src/speech/align/{client,worker,runtime,cache}.js` (`cache.js` degrades to a plain fetch where `caches` is missing). `src/speech/align/worker-core.js` holds the worker's logic with its dependencies injected, so it is pure and Node-tested. Node tests that run the real aligner model load `onnxruntime-web` from `node_modules` (a devDependency); that is outside `src/`, so the no-bare-imports rule still holds.
 - **Tests** live in `test/<area>/<module>.test.js` (`node:test` + `node:assert/strict`). `npm test` runs them all. Tests that need the real audio fixtures skip with a message when `fixtures/` is missing (`npm run fixtures` builds it from `V:/Development/hyrule-nail-remixes`).
 - **Vendored code is read-only.** `vendor/midio-pixel/**` is midio-pixel at `aa50582`, and `vendor/songprint-fable/**` is songprint-fable at `ae99887` (one edit: `estimateTuning` is exported). `vendor/onnxruntime-web/**` is onnxruntime-web 1.31.1 (MIT; its own `PROVENANCE.md` lists the files and SHA-256 hashes). Wrap these copies; don't edit them. See `vendor/PROVENANCE.md`.
-- **Model weights are never committed.** The aligner's weights download from Hugging Face at a pinned revision and live in the browser's Cache Storage. A local copy for Node tests and `tools/eval-align.mjs` goes in `models/`, which is gitignored.
+- **Model weights are never committed.** The aligner's weights download from Hugging Face at a pinned revision and live in the browser's Cache Storage. A local copy for Node tests, `tools/eval-align.mjs` and `tools/eval-words.mjs` goes in `models/`, which is gitignored.
 - **Warn, never block** (spec Goals). Validation returns warnings. An action is refused only when it is structurally impossible, such as placing with no syllables loaded.
 - **Units:** clip times and song times are in seconds (float). Positions are in beats. Pitch is a float MIDI note. Gains are in dB in the project file and linear in the engine.
 - **Style:** 2-space indent, single quotes, semicolons, JSDoc on exports. Keep comments to the *why*.
@@ -42,18 +42,22 @@ src/
     syllabify.js            transcript → syllable labels (and letter spans: syllableSpans)
     cuts.js                 cutsFromAlignment (aligner cuts, refined) and proposeCuts (envelope fallback)
     measure.js              anchor, pitch, voiced fraction, loudness, octave guard, trims
-    clip.js                 clip_<id>.json build and validation
-    align/                  in-browser CTC forced aligner (owner decision 2026-12-18)
-      index.js              proposeCutsWithAligner (aligner, else envelope) and re-exports
+    clip.js                 clip_<id>.json build and validation (word_segments included)
+    words.js                word segments (owner decision "Words first"): shared edge rules, envelope word
+                            detector, per-segment syllables, box checks, prefill, reconcile (pure)
+    align/                  in-browser CTC model: word detection and per-segment alignment (owner decisions 2026-12-18)
+      index.js              detectWordsWithAligner, syllablesForWords (model, else envelope),
+                            proposeCutsWithAligner (whole clip, kept), re-exports
       models.js             MODELS (pinned Hugging Face revisions), DEFAULT_MODEL, modelUrl
-      normalize.js          transcript tokens → model targets, TranscriptError
+      normalize.js          transcript tokens → model targets, TranscriptError, numberMessage
       features.js           16 kHz resampler, normalisation, frame arithmetic, chunk plan
       ctc.js                Viterbi forced alignment, greedy decode, AlignmentError
       syllables.js          aligned letters → syllable times
       aligner.js            emissions + alignment + cuts pipeline around an injected model runner
-      worker-core.js        worker message handling, queue, emissions cache (pure)
+      words.js              word segments from emissions (no transcript), segmentAligner (a box against its own segment)
+      worker-core.js        worker message handling, queue, emissions LRU (pure)
       worker.js             worker entry (browser)
-      client.js             AlignerClient: main-thread handle, timeouts (browser)
+      client.js             AlignerClient: main-thread handle, timeouts, kept model output (browser)
       runtime.js            onnxruntime-web session, WebGPU else WASM (browser)
       cache.js              weights download + Cache Storage (browser)
   engine/
@@ -76,11 +80,12 @@ tools/
   bench-parity.mjs          analysis benchmark vs midio-pixel's published numbers
   analyze.mjs               CLI: audio file → song.json (decodes with ffmpeg)
   lib/node-audio.mjs        ffmpeg decode → AudioBuffer-like, WAV write
-  eval-align.mjs            Chrome evaluation and gates for the aligner models
+  eval-align.mjs            Chrome evaluation and gates for the aligner models (whole-clip alignment)
+  eval-words.mjs            Chrome evaluation of the word flow: detection, per-segment syllables, speed
 vendor/                     read-only third-party copies (midio-pixel, songprint-fable, rubberband-wasm, onnxruntime-web)
 test/                       node --test
 fixtures/                   gitignored test audio
-models/                     gitignored local mirror of aligner weights (Node tests, eval-align)
+models/                     gitignored local mirror of aligner weights (Node tests, eval-align, eval-words)
 ```
 
 ## Data formats
@@ -150,6 +155,31 @@ Extras: `version`, `fingerprint`, `bpm`, `beats_refined`, `key_regions`, `confid
 - `start` and `end` are already trimmed to zero crossings. `anchor` lies in `[start, end)`.
 - `f0_hz` is null when the slice is unvoiced. `f0_manual: true` means the user typed it. `f0_confident: false` marks a pitch the measurement does not trust (too few frames, frames that disagree, an ambiguous octave test, or an octave-guard fold). See OPEN (a) under "Owner decisions, 2026-12-18" for what the render does with it.
 - `transpose_st` (optional, owner decision 2026-12-18 "Semitone ticks"): the syllable's default semitone ticks, added to every placement of it on top of the active pitch target. A whole number within ±24 (`TRANSPOSE_MAX_ST`), written only when it is not 0. `syllableTranspose(syl)` (`speech/clip.js`) reads it, giving 0 for a missing or junk value. `buildClip` keeps it from its slice input, and `validateClip` warns (does not block) on a value that is not an integer within ±24. Old files have no field and read as 0; they re-serialize byte for byte.
+- `word_segments` and `word_source` (optional; owner decision 2026-12-18 "Words first"): the word segments found in the audio and what the user typed in each, in time order. clip1 as the model found it and a user typed it:
+
+  ```json
+  "word_source": "aligner",
+  "word_segments": [
+    {"start": 0.128, "end": 0.445, "text": "", "skip": true, "guess": "ke", "confidence": 0.584},
+    {"start": 0.446, "end": 1.169, "text": "mother", "guess": "ater", "confidence": 0.39},
+    {"start": 1.169, "end": 1.485, "text": "fuck", "guess": "olnl", "confidence": 0.225},
+    {"start": 1.485, "end": 1.706, "text": "er", "guess": "your", "confidence": 0.531},
+    {"start": 1.706, "end": 2.499, "text": "son of a", "guess": "so", "confidence": 0.634},
+    {"start": 2.499, "end": 3.3, "text": "bitch", "end_manual": true, "guess": "death", "confidence": 0.447}
+  ]
+  ```
+
+  (The model ended "bitch" at 3.265 s; here the user dragged that edge to 3.3 s.)
+
+  - `start` / `end`: seconds, the segment's edges, which are also the outer cuts of its slices. Segments do not tile the clip: a pause between two words belongs to neither, and two words with no pause between them share one edge (1.706 above).
+  - `text`: the box, whitespace collapsed, `''` until typed. Each space-separated token is one unit (`syllabify`): `son of a` makes three slices, `fuck in` two, `mother` two by the spelling rules, `moth.er` two by hand.
+  - `skip: true`: not a word (a breath, the previous phrase's tail, music). It makes no slices and is left out of the transcript.
+  - `start_manual` / `end_manual`: that edge was dragged by hand. Detect again keeps such a segment exactly (`reconcileSegments`).
+  - `guess` / `confidence`: the model's greedy spelling (lower case) and mean letter probability. They are for display only and are never used as text unless the user takes the guess (Tab in the labeler).
+  - `word_source`: `'aligner'` (the speech model) or `'envelope'`, the detector that found the segments (`WORD_SOURCES`).
+  - Both fields are written only when `buildClip` gets `wordSegments` (an array, even an empty one), and `word_source` only when it is valid, so older files re-serialize byte for byte. `normalizeWordSegments` stores the segments: entries without numeric edges or empty inside the clip are dropped with a warning, edges are clamped to `[0, duration_s]`, and the list is sorted. Files without the fields still load; the Clips screen treats them as old clips (UI.md "Clips screen").
+  - **The transcript is derived from the boxes.** With segments and no transcript, `buildClip` uses `transcriptFromSegments`: the typed boxes in time order, leaving out skipped boxes, empty ones and boxes with no syllable (`!!!`). The Clips screen passes its own transcript, made from the words that make slices (`wordsWithSlices`, which also leaves out a box with a problem: see "Known gaps"). So `words` follows the typed tokens: the segments above give `"transcript": "mother fuck er son of a bitch"` and the seven words `mother, fuck, er, son, of, a, bitch`.
+  - A box's problems (`boxProblem`: a number typed as digits, no letters, more syllables than fit) are not stored, because they follow from the text and edges. `validateClip` warns `word segment N "<text>": <message>` for each one, and also warns when the transcript's words are not the typed boxes' words.
 
 ### project.json
 
@@ -394,13 +424,45 @@ Rules, all from the spec's Length section:
     - `-le` after a consonant forms a syllable (`ta·ble`).
   - The labels are the actual letters of each piece.
 - `syllableSpans(text)` → `{ words, syllables: [{ label, word, start, end }] }`: syllabify plus each syllable's UTF-16 offsets into its cleaned word (dots removed). A word's labels concatenate to the word, so the spans tile it; the aligner uses them to time each syllable from its letters.
-- **Cut sources** (owner decision 2026-12-18 "Cuts come from word recognition"): with a transcript and a loaded aligner, cuts come from `cutsFromAlignment` (via `proposeCutsWithAligner`, see "speech/align/*"). `proposeCuts` is the fallback: no transcript, model not loaded yet or failed, or an alignment error.
+- **Where slices come from** (owner decision 2026-12-18 "Words first", which replaced "Cuts come from word recognition"). Word segments are found in the audio with no transcript: by the speech model (`detectWordsFromEmissions`, see "speech/align/*") when it is loaded, else by the envelope (`detectWordsEnvelope`). The user types each segment's word or words, and each box's syllables are cut inside its own segment (`syllablesFromSegments`, below). The segment edges are the outer cuts. Inside a box of several syllables the boundaries come from the per-segment aligner, refined by `cutsFromAlignment`, or else from `proposeCuts` run on that segment alone (`envelopeSplit`). `proposeCuts` also supplies the envelope detector's split candidates and the New Project screen's first cuts.
 - `cutsFromAlignment(mono, sampleRate, aligned, { pullDbPer10ms = 0.5, refine = true })`: one slice per transcript syllable by construction. `aligned.syllables` are `{ label, start, end, nucleus, confidence }` in clip seconds (first letter's start, last letter's end, vowel letter's time). Each cut goes to the minimum of the 1 ms band envelope between the two syllables' nuclei (searched no closer than 20 ms to either), pulled toward the aligner's boundary (the midpoint between one syllable's last letter and the next one's first) at 0.5 dB per 10 ms, then moves to just before the next syllable when a pause lies between them, as proposeCuts' cuts do. The speech extent walks out from the first and last nuclei as in proposeCuts, reaching at most 100 ms past the first and last aligned letters. `refine: false` keeps the aligner's boundaries. Returns proposeCuts' shape (`detected`/`added`/`merged` empty, `mismatch` 0) plus `labels`, `confidence` (0..1, the mean letter probability) per slice, `aligned` (the unrefined boundary behind each cut) and `source: 'aligner'`.
 - `proposeCuts(mono, sampleRate, { expected })` → `{ cuts: [sec], speech: { start, end }, onsets: [sec], mismatch }`. The envelope fallback.
   - Onsets come from vendored `vocalActivity` and `syllableOnsets`. The cut between consecutive onsets is the envelope minimum between them.
   - With `expected` given and more onsets than that, keep the `expected` most prominent onsets.
   - The slices are `[speech.start, cuts[0]], [cuts[0], cuts[1]], …, [cuts[n-1], speech.end]`.
   - `mismatch` is `slices − expected`.
+- **Word segments** (`speech/words.js`, pure; owner decision "Words first"). The model's half is in `speech/align/words.js`.
+  - `wordPauses(mono, sampleRate)` returns the pauses between words: `activityEnvelope`'s quiet runs, joined when they overlap or lie within 10 ms of each other, of at least `PAUSE_MIN_S` (40 ms), in time order. A shorter quiet run is a stop closure inside a word.
+  - `finishSegments(mono, sampleRate, cores, links)` holds the edge rules both detectors share. `cores` (`[{ first, last, ...}]`, time order) are the stretches each word is known to cover. `links[i]` joins core i and i + 1: either the pause between them, or `{ pause: null, at }` with a preferred cut time.
+    - A word after a pause starts `PREROLL_S` (30 ms) before the sound resumes.
+    - A word before a pause ends where its level (the 1 ms activity envelope) has fallen `DROP_DB` (30 dB) below its loudest instant, or has reached the clip's noise floor plus `FLOOR_MARGIN_DB` (1 dB). The floor is the level of the clip's quietest 2% of milliseconds. The end never passes the next word's start and lies at most `TAIL_S` (0.5 s) after the core's end.
+    - The first word walks back over its sound by the same rule, at most `LEAD_S` (0.3 s), unless a pause comes before it.
+    - Two words with no pause between them share one cut: the band envelope's minimum between their cores, pulled towards `at` by `PULL_DB_PER_10MS` (0.5 dB per 10 ms).
+    - It returns one `{ start, end, ...core fields, level_db }` per core. `level_db` is the core's loudest instant, in dB relative to the clip's loudest.
+  - `detectWordsEnvelope(mono, sampleRate, { dipDb = ENVELOPE_DIP_DB })` → `{ segments, source: 'envelope' }`, the detector used when there is no model. It finds the sound islands between pauses and drops any shorter than `ISLAND_MIN_S` (60 ms). It splits each island at a `proposeCuts` cut whose band-envelope dip lies at least `ENVELOPE_DIP_DB` (10 dB) below the quieter peak on either side, then applies `finishSegments`. An island less than `ISLAND_ABOVE_FLOOR_DB` (6 dB) above the noise floor that is also unvoiced (`measureSlice` voiced < `ISLAND_VOICED_MIN`, 0.3) counts as noise and is dropped. So steady noise, silence and hum with clicks give `[]`, while a held vowel cropped to fill the clip still gives one word. Its segments carry `confidence: null` and `guess: ''`.
+  - `cleanBoxText(text)`: trimmed, with inner whitespace collapsed.
+  - `boxProblem(seg)` → `{ name, message, token, kind }`, or null for a box with no problem, one not typed yet and a skipped one. The kinds are:
+    - `'letters'` (TranscriptError): no syllable in it.
+    - `'number'` (TranscriptError): a token with a digit. The message comes from `numberMessage` (`align/normalize.js`), the aligner's own wording: `"2": type numbers as words (for example "two")`.
+    - `'empty'` (AlignmentError): end ≤ start.
+    - `'fit'` (AlignmentError): more than one syllable and less than `MIN_SYLLABLE_S` (30 ms) per syllable.
+
+    The Clips screen (`segmentStatus`), `syllablesFromSegments` and `validateClip` all use this wording. The aligner can add one more problem when it runs: a letter the model cannot spell.
+  - `boxNeedsAlignment(seg)`: the box is typed, not skipped, has two or more syllables, and has room for them. `segmentsNeedAlignment(segs)`: some box has two or more syllables.
+  - `transcriptFromSegments(segs)` joins the typed boxes in time order with spaces. It leaves out skipped boxes, empty boxes and boxes with no syllable.
+  - `prefillSegmentText(segments, transcript, { syllables })` → `{ segments, applied, method: 'time'|'order'|null, placed, lost }`. It fills only empty boxes that are not skipped.
+    - With `syllables` (an old clip's labelled word slices), each syllable goes to the segment it overlaps most. A box gets its syllables in order, with one word's syllables joined back (with dots where `syllabify` would otherwise split the joined word differently). So a word cut by a segment edge is typed as its parts (`fuck` | `er`). This is method `'time'`, and it gives the same boxes as the Clips screen's `prefillFromSlices`.
+    - With no timing, word k goes to the k-th segment that is not skipped, and only when the counts match (method `'order'`). A matching count can still be one box off (clip1's first segment is the previous phrase's tail), so the screen asks the user to check each box.
+  - `reconcileSegments(previous, detected, { minS = ISLAND_MIN_S })` → `{ segments, kept, added, trimmed, dropped }`. Every previous segment that is typed, skipped or hand-edged is kept exactly: edges, text and flags. The new segments fill the time between them, trimmed off the kept ones, and pieces shorter than `minS` are dropped.
+  - `envelopeSplit(mono, sampleRate, s, e, n)` → n + 1 bounds. It runs `proposeCuts` on the segment alone with `expected: n` and fits the result to exactly n − 1 inner cuts: extra cuts are dropped closest-pair first, missing ones are added at the middle of the longest piece, and with no cut at all the parts are equal. Every slice is kept at least 10 ms long.
+  - `syllablesFromSegments(mono, sampleRate, segments, { alignSegment = null })` → `{ slices, labels, syllables, confidence, segmentOf, transcript, words, segments, source }`. It takes the boxes in time order, any input order, with overlaps clamped (a later start is raised to the earlier end).
+    - Skipped, empty and no-letter boxes make no slices.
+    - A one-syllable box is its segment (`method: 'single'`, no aligner call).
+    - A box of several syllables is split by `alignSegment(seg, text)` (`'aligner'`). Its syllable times go through `cutsFromAlignment`, held inside the segment. Without `alignSegment`, or when it throws or returns the wrong count, the box gets `envelopeSplit` (`'envelope'`). A crowded box gets equal parts (`'equal'`).
+    - Errors never throw. A `boxProblem`, TranscriptError, AlignmentError or wrong syllable count comes back as that segment's `status: 'error'` and `error`. Its slices still number its syllable count, and no other box is affected.
+    - `segments[i]` follows the input order: `{ index, start, end, text, skip, status: 'ok'|'skipped'|'unlabeled'|'error', error, first, count, method }`.
+    - `syllables` equals `syllabify(transcript).syllables`, so `buildClip({ transcript, slices })` labels every slice from its own box.
+    - `source` is `'aligner'` when every split box was aligned, `'envelope'` when any was split by the envelope, and `'none'` when no box needed a split.
 - `measureSlice(mono, sampleRate, { start, end })` → `{ anchor, f0_hz, f0_confident, voiced, loudness_db, octave_up }`.
   - `anchor` (`findAnchor`) is the **vowel onset** (owner's decision, 2026-12-18), searched in `[start, start + 0.6 × (end − start)]`. The clip's vowels are found once per clip, so a dragged cut moves the anchor only when a vowel onset enters or leaves the window. The anchor is the onset of the first vowel in the window whose peak is close to the loudest one there. An onset just before the start counts, clamped to the start, and a cut inside a still-loud connected vowel anchors at the start. With no usable vowel (whispered or unvoiced slices, or a raw mix whose music masks the voice), it falls back to the steepest rise of the 250–3500 Hz band envelope (6 ms smoothing, dB) leading into sound near the slice's loudest point, then the steepest rise of any level, then the start.
   - Pitch is autocorrelation on 40 ms frames at a 10 ms hop. The frame tracker covers 65–500 Hz (`F0_MIN_HZ`, `F0_FRAME_MAX_HZ`). `slicePitch` then decides per slice whether the pitch is really the octave above, up to `F0_MAX_HZ` (800 Hz), from the voice-band correlation at half the period and an odd-harmonic level check (`OCTAVE_ODD_UP_DB` −9, `OCTAVE_ODD_AMBIG_DB` −5). `octave_up` is true when that test clearly read the upper octave. An ambiguous test makes the pitch not confident.
@@ -409,30 +471,167 @@ Rules, all from the spec's Length section:
 - `trimToZeroCrossings(mono, sampleRate, start, end, { searchMs: 5 })` → `{ start, end }`.
 - `fadeMs(slice)` → 3–5 ms.
 - `splitPhrases(slices, mono, sampleRate, { pauseMs: 250 })` → phrase indices.
-- `buildClip({ id, audio, sampleRate, duration, transcript, slices, labels })` → clip json. It measures, guards, trims and splits phrases. A slice input's `transpose_st` is kept on its syllable, so a caller that rebuilds a clip (cut edits, re-aligns) must pass each surviving syllable's ticks through its slice input (the Clips screen does: `sliceInput`, `carryManual`, `carryTicks`). `validateClip(json)`.
+- `buildClip({ id, audio, sampleRate, duration, transcript, slices, labels, mono, warnings, wordSegments, wordSource })` → clip json. It measures, guards, trims and splits phrases. A slice input's `transpose_st` is kept on its syllable, so a caller that rebuilds a clip (cut edits, word rebuilds) must pass each surviving syllable's ticks through its slice input. The Clips screen does this with `sliceInput`, `carryManual`, `carryTicks` and `spliceWordSlices`. `wordSegments` and `wordSource` become `word_segments` / `word_source` (see clip json). With `wordSegments` and `transcript` left undefined, the transcript is derived from the segments.
+- `validateClip(json)` → `{ ok, errors, warnings }`. For `word_segments` it reports these errors: not an array, an entry that is not an object, non-numeric or reversed edges, edges outside the clip, non-string text, non-boolean `skip`/`start_manual`/`end_manual`. It warns on: a bad `word_source`, a non-string guess, confidence outside [0, 1], segments out of time order or overlapping, each `boxProblem`, and a transcript whose words are not the typed boxes' words. No code under `src/` calls it; tests and tools do.
+- `normalizeWordSegments(list, duration, warn)` and `WORD_SOURCES` (`['aligner', 'envelope']`) are exported.
 
 ### speech/align/*
-The primary cut source (owner decision 2026-12-18 "Cuts come from word recognition"): a CTC forced aligner that runs in the browser and times the typed transcript letter by letter. Its notes and measurements are in the header of `src/speech/align/index.js`.
+A CTC speech model that runs in the browser. Under the owner decision "Words first" (2026-12-18), which is what the Clips screen does now, it has two jobs:
 
-- **Units.** Each token the user types is one word to the aligner, and its slices are its syllables. A one-syllable token is one slice; a word of several syllables (`mother`) is split where `syllabify` splits its letters (`syllableSpans`), and the boundary is timed from the aligner's letters either side of the split. Typing syllables as separate words is how the user forces a split of their own (`fuck in`, `stew pid`). The word separator between typed tokens is optional to the Viterbi (`DEFAULT_SEPARATOR = 'optional'`), so a speaker running them together costs nothing.
+1. **Detect** the word segments of a clip with no transcript (`detectWordsFromEmissions`).
+2. **Time the syllables inside each typed box** against that box's own segment only (`segmentAligner`).
+
+The whole-clip forced aligner of the earlier decision "Cuts come from word recognition" is kept for `tools/eval-align.mjs` and for compatibility; nothing in `src/ui` calls it any more. That covers `align`, `suggest`, `alignClip`, `suggestTranscript` and `proposeCutsWithAligner`. The notes and measurements are in the headers of `src/speech/align/words.js` and `src/speech/words.js` (words) and `src/speech/align/index.js` (whole clip).
+
+- **Units.** Each space-separated token the user types in a box is one word to the aligner, and its slices are its syllables.
+  - A one-syllable token is one slice.
+  - A token of several syllables (`mother`) is split where `syllabify` splits its letters (`syllableSpans`). The boundary is timed from the aligner's letters on either side of the split.
+  - A box can hold several tokens when the detector merged words (`son of a` is three slices).
+  - Typing syllables as separate tokens is how the user forces a split of their own (`fuck in`, `stew pid`), and a dot splits by hand (`moth.er`).
+  - The word separator between tokens is optional to the Viterbi (`DEFAULT_SEPARATOR = 'optional'`), so a speaker running them together costs nothing.
+- **Detection** (`words.js` `detectWordsFromEmissions(em, mono, sampleRate, { vocab, letterMass = LETTER_MASS, separatorProb = SEPARATOR_PROB })` → `{ segments, source: 'aligner' }`).
+  - A frame is a letter frame when the letters (not blank, not the word separator `|`) hold at least `LETTER_MASS` (0.3) of its probability.
+  - Letter frames inside a pause (`wordPauses`) are dropped: the model "hears" letters in a breath or in the bleed before clip1's first word.
+  - Consecutive letter frames are one word unless a pause lies between them or the separator reaches `SEPARATOR_PROB` (0.5) there. Each run of letters is a word core, from its first letter frame to its last.
+  - Its edges come from the audio (`finishSegments`), because letters sit late in their sounds: "mother"'s first letter is 195 ms in on clip1.
+  - Each segment carries `confidence` (the mean letter probability), `guess` (the greedy spelling, lower case), `letters` and `level_db`.
+  - Neither `confidence` nor `guess` drops or names a segment. Letter probability does not say whether a segment is speech: a noise tail scores 0.58, real words 0.16–0.96. The user skips what is not a word.
+- **Per-segment syllables** (`words.js` `segmentAligner(em, { vocab, marginS = SEGMENT_MARGIN_S, garbage, separator })`). It returns the `alignSegment(seg, text)` that `syllablesFromSegments` calls.
+  - It force-aligns the box's text (`alignTranscript`, the same Viterbi with garbage edges) against only the emission frames of `[start − 0.1 s, end + 0.1 s]` (`SEGMENT_MARGIN_S`). So a wrong box cannot move any other box's cuts, and the whole-clip drift (Known limits) cannot happen.
+  - It throws `TranscriptError` (a digit, a letter the model cannot spell). It throws `AlignmentError` when the box has more letters than its segment has model frames (20 ms each).
+  - `syllablesFromSegments` refines the returned syllable times with `cutsFromAlignment`, held inside the segment. The segment's own edges stay the outer cuts.
 - **Model.** `MODELS[DEFAULT_MODEL]` (`models.js`) is `hubert-large-q4`: `Xenova/hubert-large-ls960-ft` `onnx/model_q4.onnx`, pinned to revision `51ae75e…`, 241,498,349 bytes, the 32-symbol upper-case wav2vec2 960 h vocabulary, input normalised. Licence Apache-2.0, upstream `facebook/hubert-large-ls960-ft` (the Xenova ONNX repos declare none of their own). The other `MODELS` entries (`hubert-large-q8`, `xlsr-en-q4`, `base-960h`, `base-960h-q8`) are measured alternatives kept for `tools/eval-align.mjs`. `modelUrl(model, baseUrl)` gives the Hugging Face URL at the pinned revision, or a local mirror laid out as `models/<repo with _>/<file>`.
 - **Caching** (`cache.js`). `fetchModel(url, { onProgress, signal, expectBytes })` downloads once and stores the response in Cache Storage `remix-maker-aligner-v1` (`CACHE_NAME`), keyed by the pinned URL, so a new revision is a new entry and the app works offline after the first load. Bump `CACHE_VERSION` when the stored format changes; the old cache is deleted on the next load. Progress reports `{ phase: 'download', loaded, total, cached }`. `isModelCached(url)`, `clearModelCache()`.
 - **Runtime** (`runtime.js`). onnxruntime-web from `vendor/onnxruntime-web/`, imported by relative URL. `resolveBackend(requested, { detect })`: `'auto'` uses WebGPU when `navigator.gpu` gives an adapter, else WASM. An explicit `'webgpu'` with no adapter runs on WASM with `fallbackReason` `'no WebGPU adapter in this browser'`, so the reported backend is the real one. A WebGPU session that fails to create falls back to WASM with the error as its reason. The WebGPU bundle is used only on WebGPU; WASM uses the smaller WASM-only bundle. With no COOP/COEP the page is not cross-origin isolated, so WASM runs on one thread.
-- **Pipeline** (`features.js`, `aligner.js`, `ctc.js`, `syllables.js`). Resample to 16 kHz mono (a sinc resampler equivalent to torchaudio's), zero-mean unit-variance, then the model; audio longer than 30 s runs as 30 s windows (`planChunks`, `chunkS` 30, `overlapS` 2) that keep only frames at least 2 s from their inner edges, stitched to one frame sequence (20 ms frames). Log-softmax emissions, then one Viterbi over the whole clip (`forcedAlign`, as torchaudio `forced_align`, plus the optional separators and "garbage": untranscribed audio before the first or after the last typed word costs `DEFAULT_GARBAGE` = 0.5 nats a frame over the best label, so a transcript that starts mid-clip does not drag its first word back). Letters → syllable times (`syllableFrames`, `syllableBoundaries`), then `cutsFromAlignment` (see "speech/*").
+- **Pipeline** (`features.js`, `aligner.js`, `ctc.js`, `syllables.js`). Resample to 16 kHz mono (a sinc resampler equivalent to torchaudio's), zero-mean unit-variance, then the model; audio longer than 30 s runs as 30 s windows (`planChunks`, `chunkS` 30, `overlapS` 2) that keep only frames at least 2 s from their inner edges, stitched to one frame sequence (20 ms frames). Then come log-softmax emissions, computed once per clip and shared by detection, the per-segment Viterbi and the whole-clip one.
+  - The Viterbi is `forcedAlign`, which works like torchaudio's `forced_align`, plus the optional separators and "garbage". Untranscribed audio before the first or after the last typed word costs `DEFAULT_GARBAGE` (0.5 nats a frame) over the best label, so a text that starts inside its span does not drag its first word back.
+  - The words flow runs it on one segment's frames, and the old flow ran it over the whole clip.
+  - Letters → syllable times (`syllableFrames`, `syllableBoundaries`), then `cutsFromAlignment` (see "speech/*").
 - **Transcript normalisation** (`normalize.js`, `buildTargets`). Case folds to the vocabulary's; typographic apostrophes become `'`; accented letters fall back to their base letter. Any token containing a digit throws a `TranscriptError` with a hint in words (`"20": type numbers as words (for example "twenty")`), because "20" would be one slice where "twenty" is two. A character the model cannot spell throws `TranscriptError` naming the typed token (`e.token`), so the UI can select it.
-- **Errors.** `TranscriptError` (`token`); `AlignmentError` when the clip is shorter than one model frame (25 ms), when it has fewer frames than the transcript has letters (checked before the model runs) or when the Viterbi cannot fit the tokens; `AlignerTimeout`; load and runtime failures.
-- **Worker** (`worker.js` wires `worker-core.js` `createAlignerHandler({ post, fetchModel, createSession, models })` to `self`). Messages `load`, `align`, `suggest`, `dispose` run strictly one at a time from a promise queue, because two overlapping `session.run()` calls on one WebGPU session never return (reproduced: two concurrent `align()` calls hung the worker for good). On dequeue it posts `{ type: 'progress', id, phase: 'start' }`, then `download`/`compile` progress and `{ phase: 'align', done, total }` after each 30 s chunk of the model run (a clip under 30 s gets a single 1/1 when the model finishes), then `result` or `error { name, message, token }`. The worker keeps the last clip's emissions, keyed by `emissionsKey(clipKey, mono, sampleRate)` (clip id, sample count, sample rate and a hash of 64 samples, so audio replaced under the same id re-runs the model). A re-align with the same key, including one sent while that clip's first run is still going, reuses them: the result says `emissionsReused: true` and `ms.model` is 0. A failed run is never reused.
-- **Client** (`client.js`). `new AlignerClient({ model = DEFAULT_MODEL, baseUrl = null, backend = 'auto' })`; `.load({ onProgress })` → `info { model, backend, fallbackReason, cached, bytes, ms }`; `.ready`; `.align(mono, sampleRate, transcript, { clipKey, onProgress, opts, timeoutMs })` → `cutsFromAlignment`'s result plus `alignment`, `model`, `backend`, `emissionsReused`, `ms { model, align }`; `.suggest(mono, sampleRate, { clipKey, onProgress, timeoutMs })` (a greedy decode; never applied automatically, and poor on the example speaker); `.dispose()`. **Timeout:** `alignTimeoutMs(seconds, backend)` = 20 s + clip length × (1 s on WebGPU, 4 s on WASM), counted from the worker's `start` message, so time queued behind other clips never counts. `timeoutMs: 0` disables it. On expiry the worker is terminated, every pending request rejects with `AlignerTimeout`, `info` is cleared, and the next call reloads the model (about 1 s from Cache Storage).
-- **Fallback** (`index.js`). `proposeCutsWithAligner(mono, sampleRate, transcript, { aligner, clipKey, onProgress, timeoutMs })` returns `{ ...aligner result, source: 'aligner' }` when the aligner is ready and the transcript has syllables. Otherwise, or when alignment throws, it returns `{ ...proposeCuts(...), source: 'envelope', fallbackReason, token }`: `fallbackReason` is null when no aligner was ready (whatever the transcript), `'no transcript'` when one was ready but the transcript has no syllables, or the error's message (for a timeout `'aligner did not answer within N s; it will reload on the next call'`), and `token` is the TranscriptError's. It never waits for a download: the caller loads the aligner and re-proposes when it is ready.
-- **Measured** (`tools/eval-align.mjs`, Chrome, RTX 3060, 2026-12-18; default model, identical on both backends). clip1 boundaries against `.smoke/accept/m2-truth/truth.json`: 15 −12 −37 −5 21 −6 36 4 −20 ms, 7 of 9 within 30 ms (proposeCuts: 3 of 9, up to 367 ms off; refinement takes the aligner from 5 to 7 of 9). vox_full: 39 of 50 dev-set vowel onsets inside their own slice with the full transcript, 35 of 46 with the owner's; anchor median 40.9 ms. vox_vocals 35 of 50. Model time on the 27 s rant: 0.73 s WebGPU, 22.9 s WASM. Reload from Cache Storage 0.5–0.9 s. A re-align after a transcript edit: model 0 ms, align about 5 ms. The other models were worse on clip1 or the dev set, or fell off WebGPU (numbers in `index.js`).
-- **Gates.** `node tools/eval-align.mjs` exits 1 when the default model fails one: clip1 at least 7 of 9 boundaries within 30 ms, deterministic output, a second load from Cache Storage, the right `TranscriptError` token (`Жfucker`), a transcript edit reusing the emissions, concurrent requests (an edit during vox_full's first run plus clip1) reusing them with clip1's cuts unchanged, a WebGPU-labelled run spending under 5 s in the model on vox_full, WebGPU actually used when an adapter exists, and no page errors. `test/speech/align.test.js` and `align-worker.test.js` cover the pure parts on synthetic data; `align-model.test.js` runs the real model through Node WASM on clip1 and skips when `models/` lacks the weights.
+- **Errors.** `TranscriptError` (`token`); `AlignmentError` when the clip (or segment) is shorter than one model frame (25 ms), when it has fewer frames than the text has letters (checked before the Viterbi runs) or when the Viterbi cannot fit the tokens; `AlignerTimeout`; load and runtime failures. In the words flow a box's own problems are found first (`boxProblem`), and per-box errors come back on that box's result entry, never as a failed request.
+- **Worker** (`worker.js` wires `worker-core.js` `createAlignerHandler({ post, fetchModel, createSession, models })` to `self`).
+  - The messages are `load`, `align`, `suggest`, `detect` (`{ mono, sampleRate, clipKey, opts, wantEmissions }`), `alignWords` (`{ mono, sampleRate, segments, clipKey, opts, wantEmissions }`) and `dispose`.
+  - They run strictly one at a time from a promise queue, because two overlapping `session.run()` calls on one WebGPU session never return (reproduced: two concurrent `align()` calls hung the worker for good).
+  - On dequeue it posts `{ type: 'progress', id, phase: 'start' }`. Then it posts `download` and `compile` progress, and `{ phase, done, total }` after each 30 s chunk of the model run (a clip under 30 s gets a single 1/1 when the model finishes). The phase is `'detect'` for a `detect` request and `'align'` for the others. Last comes `result` or `error { name, message, token }`.
+  - `detect` returns `detectWordsFromEmissions`' result plus `model`, `backend`, `emissionsReused` and `ms { model, detect }`.
+  - `alignWords` returns `syllablesFromSegments` with `segmentAligner`, plus `model`, `backend`, `emissionsReused` and `ms { model, align }`.
+  - **Emissions cache.** The worker keeps the model output of the last `EM_CACHE_SIZE` (8) clips, least recently used first. The key is `emissionsKey(clipKey, mono, sampleRate)`: clip id, sample count, sample rate and a hash of 64 samples, so audio replaced under the same id re-runs the model.
+    - Any request with the same key reuses them (`emissionsReused: true`, `ms.model` 0), including one sent while that clip's first run is still going.
+    - A failed run is never reused. `dispose` and a model change clear the cache.
+    - With `wantEmissions: true`, `detect` and `alignWords` also return `emissions: { logp, T, V, vocab }`, a copy transferred to the client.
+- **Client** (`client.js`).
+  - `new AlignerClient({ model = DEFAULT_MODEL, baseUrl = null, backend = 'auto' })`.
+  - `.load({ onProgress })` → `info { model, backend, fallbackReason, cached, bytes, ms }`. `.ready` is true once it has finished.
+  - `.detectWords(mono, sampleRate, { clipKey, onProgress, opts: { letterMass, separatorProb }, timeoutMs })` → the worker's `detect` result.
+  - `.alignWords(mono, sampleRate, segments, { clipKey, onProgress, opts: { marginS }, timeoutMs })` → the worker's `alignWords` result, plus `local`.
+  - `.hasEmissions(mono, sampleRate, clipKey)` → whether this clip's model output is kept here. It needs a clipKey.
+  - `.align(mono, sampleRate, transcript, { clipKey, onProgress, opts, timeoutMs })` (whole clip) → `cutsFromAlignment`'s result plus `alignment`, `model`, `backend`, `emissionsReused`, `ms { model, align }`.
+  - `.suggest(mono, sampleRate, { clipKey, onProgress, timeoutMs })`: a greedy decode of the whole clip. It is never applied automatically, and it is poor on the example speaker.
+  - `.dispose()`.
+  - Samples are always copied, never transferred away from the caller.
+  - **Kept model output.** The client keeps each clip's emissions on the main thread, in an LRU of `EM_CACHE_SIZE` (8) keyed by model and `emissionsKey`, about 170 KB for the 27 s rant. The first `detectWords` or `alignWords` for a clip (with a clipKey) fills it, through `wantEmissions`.
+    - From then on `alignWords` runs synchronously on the main thread inside the call, with no `load()`, no worker and no queue. The result has `local: true`, `emissionsReused: true` and `ms.model` 0.
+    - So a typed word never waits behind another clip's model run (review 2026-12-18: 23 s on WASM).
+    - `dispose()` clears the kept output; a timeout teardown keeps it (the same model reloads).
+  - **Timeout.** `alignTimeoutMs(seconds, backend)` = 20 s + clip length × (1 s on WebGPU, 4 s on WASM). It counts from the worker's `start` message, so time queued behind other clips never counts. It applies to `align`, `suggest`, `detectWords`, and `alignWords` when the call goes to the worker; `load` and `dispose` have none. `timeoutMs: 0` disables it. On expiry the worker is terminated, every pending request rejects with `AlignerTimeout`, `info` is cleared, and the next call reloads the model (about 1 s from Cache Storage).
+- **Entry points** (`index.js`). None of them waits for a download: the caller loads the aligner (`load()`) and calls again when it is ready.
+  - `detectWordsWithAligner(mono, sampleRate, { aligner, clipKey, onProgress, timeoutMs, previous })` → `{ segments, source, fallbackReason, model?, backend?, emissionsReused?, ms?, reconciled? }`.
+    - It returns the model's segments when `aligner.ready` and the model finds some.
+    - Otherwise it returns `detectWordsEnvelope`'s with `source: 'envelope'` and a `fallbackReason`: null when no aligner was ready, the error's message when the model failed, or `'the model heard no words'` when the model found none and the envelope did (sung or processed vocals).
+    - When neither finds any (steady noise, silence) the result is `{ segments: [], source: 'aligner', fallbackReason: null }`.
+    - With `previous`, the segments go through `reconcileSegments(previous, detected)` and the result carries `reconciled { kept, added, trimmed, dropped }`.
+  - `syllablesForWords(mono, sampleRate, segments, { aligner, clipKey, onProgress, timeoutMs, wait = true })` → `syllablesFromSegments`' result plus `fallbackReason`. From the aligner it also carries `model`, `backend`, `emissionsReused`, `ms` and `local`.
+    - It calls the aligner only when some box passes `boxNeedsAlignment` and the aligner is ready or already holds this clip's output (`hasEmissions`). Otherwise it returns the envelope result with `fallbackReason: null`.
+    - When the aligner call fails, it returns the envelope result with the error as `fallbackReason`.
+    - `wait: false` matters only when the clip's output is not kept and the worker must run the model. It then returns the envelope result at once, plus `pending`: a promise of what `wait: true` would have returned.
+  - `proposeCutsWithAligner(mono, sampleRate, transcript, { aligner, clipKey, onProgress, timeoutMs })` is the old whole-clip entry point, kept. It returns `{ ...aligner result, source: 'aligner' }` when the aligner is ready and the transcript has syllables. Otherwise, or when alignment throws, it returns `{ ...proposeCuts(...), source: 'envelope', fallbackReason, token }`:
+    - `fallbackReason` is null when no aligner was ready, `'no transcript'` when one was ready but the transcript has no syllables, or the error's message (for a timeout, `'aligner did not answer within N s; it will reload on the next call'`).
+    - `token` is the TranscriptError's.
+- **Measured, words** (`tools/eval-words.mjs`, Chrome WebGPU, RTX 3060, 2026-12-19, default model; report `.smoke/words/detect/eval-words.json`).
+  - **Detection on clip1** (truth word starts 0.445 1.158 1.685 2.085 2.170 2.495, end 3.300). The model gives 6 segments, but not the 6 words:
+    - the previous phrase's "fuck" tail that the crop keeps (0.13–0.45 s);
+    - mother;
+    - fuck | er (the separator reaches p 0.55 between them);
+    - "son of a" as one segment;
+    - bitch.
+
+    The nearest segment edge to each truth edge is off by 0 11 21 −379 329 4 −35 ms, 5 of 7 within 40 ms; the starts of "of" and "a" lie inside the merged segment. The envelope detector gives 0 11 95 −305 329 4 −35 ms (4 of 7).
+  - **Detection on vox_full.**
+    - Against whisper: the model gives 50 segments for whisper's 46 words (23 one-to-one, 9 merged, 3 split, 15 extra).
+    - Against the dev set: of its 48 words, 26 stand alone in a segment, 21 share one, 1 is split and none is missed. 10 of the 13 segments holding no word are the music after 23.3 s.
+    - The envelope detector gives 53 segments and isolates 15 of the 48.
+  - **Detection cost.** On WebGPU the model run takes 287 ms (clip1) and 738 ms (vox_full); the whole request takes 304 and 784 ms. Detection from the emissions takes 16 and 44 ms, and the envelope detector 15 and 47 ms.
+  - **Syllables on clip1.** With the detected segments typed `(skip) | mother | fuck | er | son of a | bitch`, the errors against truth are 1 −12 11 −5 21 −6 36 4 −35 ms: 7 of 9 within 30 ms, all within 40 ms. The last edge is the detected segment's own end. The old whole-clip `align()` gives 15 −12 −37 −5 21 −6 36 4 −20 ms. With the truth word segments typed, the errors are 0 −12 0 −5 0 0 0 0 0 ms: only moth|er and fuck|er are aligned there. The Clips screen with the real model gives the same 1 −12 11 −5 21 −6 36 4 −35 ms (`tools/e2e/clips.mjs --only=words`, cold and warm).
+  - **Syllables on the rant** (vox_full), with the detected segments typed from the dev set, "God damn it" included:
+    - 46 of 50 dev-set onsets lie inside their own slice (20 of the 24 in boxes of several syllables). The anchor median is 32.2 ms, and 38 anchors lie within 50 ms.
+    - The whole-clip `align()` of the same words on the same emissions gets 39 of 50 (17 of 24), 40.9 ms and 32, and loses the last six syllables. Per segment, only "of" of that tail misses.
+    - Typed as whole words (each word in its first syllable's segment, no merges), 45 of 50.
+  - **Negative result: the aligner is no better than the envelope inside a segment.** With no aligner (`envelopeSplit` inside the same typed segments):
+    - clip1 gives 1 −12 11 −5 21 −6 −3 4 −35 ms, 8 of 9 within 30 ms ("a" −3 instead of 36).
+    - The rant gives 50 of 50 onsets in their own slice (24 of 24), an anchor median of 33.1 ms and 36 within 50 ms.
+
+    So on these two clips the per-segment aligner keeps fewer onsets in their slices than the envelope split, and is only slightly better on anchors (38 against 36 within 50 ms). Its four rant misses are boxes it is unsure of ("go" 0.03, "of" 0.00). A confidence gate tuned on these two clips was not adopted: there is no held-out data, and anchors got worse. See OPEN (d).
+  - **Speed of the per-segment step.**
+    - After `detectWords`, `alignWords` is local: every box of the rant in one call takes 43 ms on the main thread (cold envelope analysis; about 3 ms warm in Node), and clip1 takes 6 ms.
+    - A typed word on clip1 answered in 6.1 ms while vox_full was being detected under a new key (778 ms).
+    - A clip first seen by `alignWords` costs one worker run (774 ms, 724 ms of it the model), then 43 ms locally with the same slices.
+    - With `wait: false`, the envelope split arrives in 16 ms and the aligner's slices 791 ms later, identical to `wait: true`.
+  - **In the app** (`tools/e2e/clips.mjs --only=words`, real model, 31 keystrokes for clip1).
+    - Cold (browser cache cleared, the model fetched from the local mirror): the labeler opens on the envelope's words 34 ms after Add clip, the model's words replace them at 2.0 s, and the slices are built at 2.2 s.
+    - Warm: the model wins the 250 ms race, the labeler opens on its words at 172 ms, and the slices are built at 241 ms.
+  - **Background noise** (Node, on the review's signals; `.smoke/words/detect/review-probe-after.txt`).
+    - clip1 with white noise about 20 dB under the speech: the last word ends 78 ms early (it was 100 ms late).
+    - With 1 s of that noise padded before and after: 43 ms early, from either detector (it was 159 ms late from the model's segments and 408 ms from the envelope's). But only 3 and 2 of 7 edges lie within 40 ms, because the padded noise hides clip1's short pauses.
+    - Noise alone, silence, and hum with clicks give no segments.
+- **Measured, whole clip** (`tools/eval-align.mjs`, Chrome, RTX 3060, 2026-12-18; default model, identical on both backends). This is the old flow, still the model gate.
+  - clip1 boundaries against `.smoke/accept/m2-truth/truth.json` are 15 −12 −37 −5 21 −6 36 4 −20 ms, 7 of 9 within 30 ms. proposeCuts gets 3 of 9, up to 367 ms off. Refinement takes the aligner from 5 to 7 of 9.
+  - vox_full: 39 of 50 dev-set vowel onsets lie inside their own slice with the full transcript, 35 of 46 with the owner's; the anchor median is 40.9 ms. vox_vocals: 35 of 50.
+  - Model time on the 27 s rant is 0.73 s on WebGPU and 22.9 s on WASM. A reload from Cache Storage takes 0.5–0.9 s. A re-align after a transcript edit takes 0 ms in the model and about 5 ms to align.
+  - The other models were worse on clip1 or the dev set, or fell off WebGPU (numbers in `index.js`).
+- **Gates.**
+  - `node tools/eval-align.mjs` exits 1 when the default model fails any of these:
+    - clip1 at least 7 of 9 boundaries within 30 ms;
+    - deterministic output;
+    - a second load from Cache Storage;
+    - the right `TranscriptError` token (`Жfucker`);
+    - a transcript edit reusing the emissions;
+    - concurrent requests (an edit during vox_full's first run, plus clip1) reusing them with clip1's cuts unchanged;
+    - a WebGPU-labelled run spending under 5 s in the model on vox_full;
+    - WebGPU actually used when an adapter exists;
+    - no page errors.
+  - `node tools/eval-words.mjs` (port 8441, one Chrome, closed in `finally`; `--rescore` re-scores a saved run) exits 1 when any of these fails:
+    - detection is deterministic across model runs;
+    - the model output is reused;
+    - `alignWords` after detection runs on the main thread;
+    - a typed word does not wait for another clip's detection;
+    - `wait: false` gives the envelope result and then the aligner's identical result;
+    - a new clip key costs one worker run and is then local;
+    - syllables are deterministic;
+    - a wrong box leaves the other segments unchanged;
+    - the typed rant keeps "God damn it";
+    - the clip json built from typed segments validates, round-trips and has 8 syllables;
+    - detection does not fall back to the envelope;
+    - the page logs no errors.
+
+    It has no accuracy threshold, and it exits 0 without running when `fixtures/` or `models/` is absent.
+  - The accuracy gate is `test/speech/words-model.test.js` (Node WASM; skips without the weights or the fixture). It checks:
+    - clip1 gives 5–7 non-overlapping segments, with every truth word edge except the starts of "of" and "a" within 40 ms;
+    - the truth segments give the oracle labels, with moth|er and fuck|er within 20 ms;
+    - a wrong box leaves the other segments' slices bit-identical.
+  - The pure parts on synthetic data are covered by `test/speech/align.test.js` and `align-worker.test.js`, and for words by `words.test.js`, `words-worker.test.js` (a real `worker-core` run in-process, the client's kept output, and a hung run on another clip) and `clip-words.test.js`. `align-model.test.js` runs the whole-clip aligner through Node WASM on clip1 and skips when `models/` lacks the weights.
 - **Known limits.**
-  - One Viterbi path covers the whole clip, so a stretch the model hears badly drags every later word. On vox_full the last six syllables ("pid son of a bitch Fuck") land 0.7–4 s off with every model; aligning 18.5–21.6 s alone puts each within about 0.3 s. Per-phrase alignment or trimming the clip is the next accuracy step.
-  - Nothing detects a wrong transcript. Words aligned to the wrong audio, to silence or to music still return confident-looking slices. Per-syllable confidence is the model's letter probability, not a reliability signal (correct "of"/"a" on clip1 score 0.01), and the frame-gap and duration signals were measured and do not separate the cases either.
+  - **Detection does not find exactly the words.**
+    - Words that run together share a segment (clip1's "son of a"); the user types them all in one box.
+    - The separator fires inside words as strongly as between them. On clip1 it fires inside "mother" (0.94 s, p 0.75) and at fuck|er (0.55) as strongly as at er|son (0.60), and fuck | er come out as two segments. The user types such a split word as its parts (`fuck` | `er`) or merges it.
+    - Audio left by the crop and music become extra segments: in vox_full, 10 of the 13 segments holding no dev-set word are the music after 23.3 s, with letters such as "ting". The user skips them.
+    - Requiring a band-envelope dip as well as the separator cost more real splits than it saved, so it was not adopted. On the 44-word tuning set in the `align/words.js` header, isolated words fell from 27 to 11–15.
+  - **Background noise.** Noise within about 23 dB of the speech hides every pause (`activityEnvelope`'s `SILENCE_MAX_DB` cap). In the padded-noise case the model's word splits come from the separator alone ("mother" in three pieces) and the envelope's islands run on. This was not tuned further: `activityEnvelope` also drives `proposeCuts`, and these are synthetic signals with no held-out data.
+  - **The whole-clip aligner drifts.** One Viterbi path covers the whole clip, so a stretch the model hears badly drags every later word. On vox_full the last six syllables ("pid son of a bitch Fuck") land 0.7–4 s off with every model. The words flow contains this by aligning each box in its own segment (above); only `align()` and `proposeCutsWithAligner` still have it.
+  - **Nothing detects a wrong box.** A wrong word in a box still gets confident-looking slices, but only inside its own segment. Per-syllable confidence is the model's letter probability, not a reliability signal: the correct "of" and "a" on clip1 score 0.01. The frame-gap and duration signals were measured and do not separate the cases either.
   - onnxruntime-web prints its node-assignment warnings through `console.error`, so an e2e "no console errors" check must filter them (`tools/e2e/clips.mjs` does).
   - `AlignerClient.load()` cancelled by `dispose()` and called again can see the old load's cleanup clear `_loading` after the new load started; no failure seen.
-  - On a CPU about 4× slower than the test host, WASM runs may pass `alignTimeoutMs` and fall back to envelope cuts every time; pass a larger `timeoutMs` then.
-- **Example transcripts.** clip1 (a crop of the vocal stem at 2.600 s) is "mother fucker son of a bitch". For vox_full the owner's transcript is "Mother fucker son of a bitch. Get in the fuck in hole. Why won't the nail go through the fuck in floor. You're a nail! You're a nail! Go in the hole! Go in the fuck in hole you stew pid son of a bitch! Fuck!". Against `fixtures/vox_align_whisper.json` and a greedy decode of the model's emissions, the audio opens with "God damn it. Fuck." (0.2–2.9 s), which the owner's text leaves out (harmless: leading audio is garbage to the Viterbi); whisper hears "MOTHER FUCKIN" where the owner wrote "fucker" (unresolved); "fucking" is typed "fuck in" and "stupid" "stew pid" as decided; after about 23.5 s the raw file holds music and the stem quiet non-transcript voicing. The whisper fixture is not a reliable boundary reference (it puts MOTHER at 0.02 s on clip1).
+  - On a CPU about 4× slower than the test host, WASM runs may pass `alignTimeoutMs` and fall back to the envelope every time (envelope words, envelope splits); pass a larger `timeoutMs` then.
+- **Example transcripts.** clip1 (a crop of the vocal stem at 2.600 s) is "mother fucker son of a bitch". For vox_full the owner's transcript is "Mother fucker son of a bitch. Get in the fuck in hole. Why won't the nail go through the fuck in floor. You're a nail! You're a nail! Go in the hole! Go in the fuck in hole you stew pid son of a bitch! Fuck!". Against `fixtures/vox_align_whisper.json` and a greedy decode of the model's emissions, the audio opens with "God damn it. Fuck." (0.2–2.9 s), which the owner's text leaves out (harmless: leading audio is garbage to the Viterbi); whisper hears "MOTHER FUCKIN" where the owner wrote "fucker" (unresolved); "fucking" is typed "fuck in" and "stupid" "stew pid" as decided; after about 23.5 s the raw file holds music and the stem quiet non-transcript voicing. The whisper fixture is not a reliable boundary reference (it puts MOTHER at 0.02 s on clip1). In the words flow the leading audio is just more detected segments, which a user types or skips. `tools/eval-words.mjs` types the rant's segments from the dev set, so "God damn it" gets boxes of its own.
 
 ### engine/*
 - `loadRubberBand(wasmSource)` → `rb`. `wasmSource` is a `WebAssembly.Module`, an `ArrayBuffer` or a `Uint8Array`. Compile with `WebAssembly.compile(bytes)`, never `compileStreaming`, so a wrong MIME type still works.
@@ -509,13 +708,46 @@ These also override anything above that disagrees.
 **Owner decisions, 2026-12-18**
 - **Beat drag and nudge warp, keeping detail** (departs from spec "Grid verification", where neighbours re-interpolate between the pins). Dragging a beat still moves its neighbours between the nearest pins (or the song ends), but each neighbour keeps its own offset from the old grid: the move is a smooth taper that is largest at the dragged beat and zero at the pins. Refined beats keep their refinement. Nudge (±1 / ±10 ms keys and buttons) moves only the selected beat. Alt+drag gives the old straight-line re-spacing between pins. Implemented as `gridEdit.dragBeat` (`mode: 'taper'`) and `nudgeBeat`.
 - **Hold wins** (departs from spec "Placement loop": Hold "writes no event", and has "no audible effect" in Overlap). An explicit H always keeps the previous syllable sounding through the held steps (Stretch stretches through them, Overlap sustains), even when no later event in the voice follows within the section. Natural length applies only when no H was pressed. project.json records it so a reload plays the same: still no new event, but a `hold` field on the held placement (see project.json, `loop.hold()` and the render plan's Hold rule). A hold never shortens a syllable.
-- **Cuts come from word recognition** (departs from spec "Speech analysis" step 2, "Cuts are proposed from the loudness envelope", and from step 1's "no speech model"; the labels still come from the spelling-rule splitter). With a transcript, the cuts come from an in-browser wav2vec2-family CTC forced aligner (by measurement the default is HuBERT large, which shares wav2vec2's architecture and vocabulary; ONNX through onnxruntime-web, WebGPU when available, else WASM), run against the typed transcript. The weights download once from Hugging Face and stay in the browser's Cache Storage; they are never committed. The transcript tokens the user types are the units: syllables typed as separate words (`fuck in`, `stew pid`) are split there, and an ordinary multi-syllable word (`mother`) is split where the syllabifier splits its letters, timed by the aligner's per-letter times. The envelope `proposeCuts` stays as the fallback when the model is not loaded yet, fails, or there is no transcript. Implemented in `src/speech/align/` and `cutsFromAlignment` (see "speech/align/*" for the architecture and measurements).
+- **Cuts come from word recognition. Superseded the same day by "Words first" (next item):** the Clips screen no longer aligns a typed transcript against the whole clip. What still holds from this decision:
+  - the model choice;
+  - the model is downloaded once from Hugging Face, kept in Cache Storage and never committed;
+  - it runs on WebGPU, else WASM;
+  - the tokens the user types are the units;
+  - the envelope is the fallback.
+
+  The original text follows for the record (departs from spec "Speech analysis" step 2, "Cuts are proposed from the loudness envelope", and from step 1's "no speech model"; the labels still come from the spelling-rule splitter). With a transcript, the cuts come from an in-browser wav2vec2-family CTC forced aligner (by measurement the default is HuBERT large, which shares wav2vec2's architecture and vocabulary; ONNX through onnxruntime-web, WebGPU when available, else WASM), run against the typed transcript. The weights download once from Hugging Face and stay in the browser's Cache Storage; they are never committed. The transcript tokens the user types are the units: syllables typed as separate words (`fuck in`, `stew pid`) are split there, and an ordinary multi-syllable word (`mother`) is split where the syllabifier splits its letters, timed by the aligner's per-letter times. The envelope `proposeCuts` stays as the fallback when the model is not loaded yet, fails, or there is no transcript. Implemented in `src/speech/align/` and `cutsFromAlignment` (see "speech/align/*" for the architecture and measurements).
+- **Words first: the Clips flow is audio first** (supersedes "Cuts come from word recognition"). It departs from spec "Speech analysis" steps 1–3: the transcript is no longer typed first, the cuts no longer come from the loudness envelope alone, and labels are no longer assigned to the cuts in order. The owner: "Make it just detect words, and have an interface for the user to quickly type the word, click to next, type the word, click to next."
+  1. **Detect.** When a clip is added on the Clips screen (or on Detect words / Detect again), its word segments are found with no transcript.
+     - With the speech model loaded, they come from the letter and word-separator structure of its emissions (`detectWordsFromEmissions`). Otherwise, or when the model finds nothing, they come from the loudness envelope (`detectWordsEnvelope`).
+     - Both detectors refine the edges to the audio by the same rules (`finishSegments`).
+     - Non-speech should not become a word, but a false word is cheap: the user skips it.
+     - Adding a clip never waits for the model. The envelope's words come first while the model loads, and the model's replace them or are offered over them (UI.md).
+  2. **Label.** The labeler plays the current word and the user types it: type, Enter, type, Enter, keyboard only. It also offers Back, Replay, Skip, Merge with next, edge drags and 'Word 3 of 6', and a click on a word reopens the labeler at that word (UI.md "Clips screen").
+  3. **Syllables.**
+     - Each space-separated token in a box is one unit: "fuck in" is two, and "son of a" in one box is three. A token of several syllables is split by the syllabifier.
+     - The boundaries inside a box come from forced alignment of that box's text against that segment's emissions alone, plus 0.1 s either side, never the whole clip. So one wrong word cannot drag the rest, and the long-rant tail failure is gone.
+     - The segment edges are the outer cuts.
+     - Without the model, the envelope splits the box inside its segment.
+  4. **Saved.** The segments and typed text persist in the clip json (`word_segments`, `word_source`), so reopening keeps the labels and hand-moved edges, and the transcript is derived from the typed words.
+     - Old clip files without word data still load.
+     - On Detect words, their boxes are prefilled from their labelled slices by time. A clip with only a transcript is prefilled from it in order, when the word count matches.
+
+  The ticks, slice table, cut editing, vowel-onset anchors and audition are unchanged. The model's greedy spelling shows only as a faint guess and is used only when the user takes it (Tab), so spec "After v1: Automatic transcription" stays out of v1. Implemented in `speech/words.js`, `speech/align/words.js`, `detectWordsWithAligner` / `syllablesForWords` (`speech/align/index.js`) and the Clips screen; see "speech/*", "speech/align/*", clip json and UI.md. The New Project screen does not follow it yet (Known gaps).
 - **Semitone ticks** (an addition to spec "Pitch"). Each syllable can be ticked up or down in whole semitones, ±1 per tick, and the ticks add on top of whatever pitch target is active: Chord, Key-snap, Melody, Natural or Manual. There are two levels, and they add: a per-syllable default in the clip json (`syllables[i].transpose_st`, which applies to every placement of the syllable) and a per-placement tick in project.json (place event `transpose_st`). So a placement's final shift = the mode's shift + the syllable tick + the placement tick. A syllable the modes leave unshifted (unvoiced, voiced < 20%) is shifted by its ticks alone. Each level is limited to ±24. See project.json, clip json, "core/pitchTarget.js" and `AppState.setSyllableTranspose`.
 - **The vowel-onset anchor stays.** It was kept even though it scores worse than the old steepest-rise rule against the dev set's onset labels (auto-slice anchors: vox_full median error 30.7 → 40.9 ms, within 50 ms 33 → 31; stem median 27.3 → 33.1 ms). Those labels mark syllable onsets, not vowel onsets, so they measure a different point than the rule asks for. The owner accepted the worse dev-set score, so this closes the former OPEN (b).
 
 **OPEN (owner questions, not decisions)**
 - **(a) Pitch of syllables with `f0_confident: false`.** They are still shifted from their unreliable source pitch: Chord, Key-snap and Melody targets use `f0_hz` whatever `f0_confident` says (`pitchTargetIn` never reads it). On clip1, 'a' (c1s7, 306.6 Hz, not confident) is shifted from a pitch that is probably wrong. The spec does not say what low confidence should do. The core track's proposal is a check in `pitchTargetIn`, after the voiced check, for syllables with `f0_confident === false` that are not typed (`f0_manual`). It is not applied.
 - **(c) Unpinned taper drag reaches the song ends, as decided.** With no pins, a drag moves beats all the way to the grid ends, because the decision says "between the nearest pins (or the song ends)". On an unpinned drag the taper scores no better than linear for onset alignment (`.smoke/fix/grid/p6-dragspan.json`). If a drag should stop disturbing distant aligned beats, the decision text must change, for example to limit the reach to N bars or to stop at strong clear onsets.
+- **(d) Does the per-segment aligner earn its place?** The decision asks for forced alignment inside each segment, and that is what runs whenever the model is loaded. On the two test clips, though, the envelope split inside the same typed segments did as well or better (`tools/eval-words.mjs`, "Measured, words"):
+  - clip1: 8 of 9 boundaries within 30 ms of truth, against the aligner's 7;
+  - the rant: 50 of 50 dev-set onsets in their own slice, against the aligner's 46;
+  - anchors on the rant: the aligner is slightly better, 38 within 50 ms against 36, with a median of 32.2 ms against 33.1.
+
+  The options are:
+  - keep it as decided, since more varied speech may favour it;
+  - use it only for boxes where the model is confident (not tuned: no held-out data, and anchors got worse in the one try);
+  - keep the model for detection and the guesses, and split boxes with the envelope only.
 - **Cursor lower bound.** The loop clamps the cursor at song time 0 (`min(0, grid.posAt(0))`), so a pickup before beat 0 stays reachable, while the editor's `rules.clampCursor` floors at beat 0. `test/audio/exporter.test.js` places a pickup at beat −0.25 with `setCursor` and relies on the song-time-0 bound. If the owner wants beat 0, that test must place its pickup with `putEvent` or `state.edit`.
 - **Placing at the song end.** At `end` the cursor stays put, so Space, R, X and a tray pick keep replacing the placement there (`tools/e2e/editor.mjs` asserts this). Should they be refused instead?
 
@@ -547,5 +779,14 @@ These also override anything above that disagrees.
   - The Renderer drops every entry's raw and shaped buffers on each `clips` event, including a semitone tick (`reason: 'transpose'`), whose audio is unchanged. Nothing refits (the FitClient cache survives; one tick costs one miss), but every entry is re-shaped. `_onState` would need the event detail to skip it.
   - `AppState._gridProbePoints` leaves out hold ends (`pos + hold`), so a grid map that moved only a hold's end would read as the identity and the hold would not rescale. No current grid edit can do that.
   - The `AppState.applyGridEdit` docstring still says the grid screen's `remapWith()` makes a 'grid remap' edit of its own; it no longer does.
-  - Which cuts were placed or moved by hand is screen memory only. After a reload the Clips screen cannot offer to keep them, only ask before replacing the saved cuts. Keeping them would need a clip json field (for example `syllables[i].start_manual`).
+  - Hand-moved cuts.
+    - Word edges dragged in the labeler persist (`word_segments[].start_manual` / `end_manual`), and Detect again keeps those words exactly. Hand anchors (`anchor_manual`), typed pitches and ticks persist on their syllables.
+    - A syllable cut moved by hand inside a word has no flag of its own. It survives only while that word's edges, text and skip are unchanged (`spliceWordSlices` keeps the word's slices, including after a reload, because the saved `word_segments` are the basis). Retyping the word, or moving one of its edges, splits it again.
+  - **The New Project screen is still transcript first.** `screens/newProject.js` asks for a typed transcript per clip, runs the envelope `proposeCuts` and saves slices with no `word_segments`. So a new project's clips open in Clips as old clips: a read-only transcript, plus Detect words (L), which asks first and prefills the boxes from those slices. Only Add clip on the Clips screen is audio first, as "Words first" asks.
+  - **The screen and the engine disagree on a box with a problem** of kind `number`, `fit` or `empty` (`boxProblem`: a digit, more syllables than fit, an empty segment).
+    - The Clips screen makes no slices for it and leaves it out of the transcript (`wordsWithSlices`).
+    - `syllablesFromSegments` and `transcriptFromSegments` still give it slices and a place in the transcript. An `empty` box's slices have zero length, and `buildClip` drops them with a warning.
+    - A `letters` box (`!!!`) is left out by both sides.
+    - So `validateClip` on a screen-saved clip with such a box warns "the transcript is not the typed words" as well as the box's own warning. The comment in `validateWordSegments` ("its slices are still built") describes `syllablesFromSegments`, not what the screen saves.
+    - Nothing under `src/` calls `validateClip`, so the user never sees the extra warning.
   - The Clips screen's tick undo reads `loop._undo` / `loop._redo`, which are private to `core/loop.js`. A public peek (`loop.peekUndo()` / `peekRedo()`) would make it safe against renames; until then a rename silently drops it to its 'set'/'skip' paths.

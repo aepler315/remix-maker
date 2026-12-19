@@ -26,18 +26,52 @@
 // new id of the slice they overlapped most (one AppState.edit per change), so
 // a region inserted before "bitch" does not silently turn its placements into
 // the region.
+//
+// WORDS FIRST (owner decision 2026-12-18: "Make it just detect words, and have
+// an interface for the user to quickly type the word, click to next, type the
+// word, click to next"). A clip's slices come from its word segments:
+//   DETECT  adding a clip finds its words with no transcript
+//           (detectWordsWithAligner: the CTC model when it is loaded, else the
+//           loudness envelope). A model that still has to download never holds
+//           the user up: the envelope's words come first, and the model's
+//           replace them when it lands unless the user has started typing (then
+//           they are offered in the pending bar).
+//   LABEL   the labeler (a row above the waveform) plays the current word and
+//           the box takes its text: type, Enter, type, Enter. Shift+Enter goes
+//           back, ↑ replays, Tab takes the model's faint guess, Alt+S skips
+//           (not a word; Enter on an empty box does the same), Alt+M merges with
+//           the next word, Esc / Ctrl+Enter / Done closes it. Edges drag on the
+//           waveform. Clicking a word chip reopens it at that word.
+//   SYLLABLES every change rebuilds the clip at once from the segments
+//           (syllablesFromSegments: each typed token is a unit, a word of
+//           several syllables is split by the envelope inside its own segment),
+//           then the aligner refines the boxes of several syllables against
+//           their own segment's emissions (syllablesForWords) and that lands in
+//           the same undo step. Segments whose edges, text and skip are unchanged
+//           keep the slices they have (spliceWordSlices), so a hand-moved cut,
+//           anchor, note or tick in one word survives relabelling another, and
+//           a cut edit in the slice editor moves the edge of the word it belongs
+//           to (syncSegmentsToSlices).
+// The clip json keeps word_segments / word_source and the transcript is
+// derived from the boxes. An old clip without them shows its slices as before
+// and offers 'Detect words'; its boxes are prefilled from its labelled slices
+// (prefillFromSlices), else from its transcript when the counts match.
 
 import { h, fill, Disposer, toast, loadCss, modal, fileDrop, fmtBytes } from '../dom.js';
 import { TimelineView } from '../canvas/timeline.js';
 import { peaksOf } from '../canvas/peaks.js';
 import { monoOf } from '../state.js';
 import { syllabify } from '../../speech/syllabify.js';
-import { proposeCuts, activityEnvelope } from '../../speech/cuts.js';
+import { activityEnvelope } from '../../speech/cuts.js';
 import { buildClip } from '../../speech/clip.js';
+import { measureSlice } from '../../speech/measure.js';
+import {
+  detectWordsEnvelope, syllablesFromSegments, prefillSegmentText, transcriptFromSegments, cleanBoxText, boxProblem,
+} from '../../speech/words.js';
 import { F0_MIN_HZ, F0_MAX_HZ } from '../../speech/measure.js';
 import { hzToMidi, midiToHz, midiName, nameToPc, keyPrefersFlats } from '../../core/music.js';
 import { clipIdOf, findEvent, putEvent, removeEvent, transposeSt, TRANSPOSE_MAX_ST } from '../../core/project.js';
-import { MODELS, DEFAULT_MODEL } from '../../speech/align/models.js';
+import { MODELS, DEFAULT_MODEL, modelUrl } from '../../speech/align/models.js';
 import { decodeFile } from '../../audio/decode.js';
 
 // Guarded so node:test can import the pure helpers below.
@@ -457,7 +491,7 @@ export const sliceKey = (s) => `${s.start.toFixed(4)}|${s.end.toFixed(4)}`;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * The count chip. It compares the transcript's syllables with the word
+ * The count chip. It compares the typed words' syllables (the transcript) with the word
  * slices; matching counts alone say nothing about where the cuts are, so
  * they read neutral. The check mark appears only when the user has also
  * heard or edited every slice (reviewed = how many of the current slices).
@@ -465,10 +499,10 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
  */
 export function countChipState(labels, slices, reviewed = 0) {
   const L = plural(labels, 'label'), S = plural(slices, 'slice');
-  if (!labels) return { text: `${S} · no transcript`, cls: 'warn', title: 'Type the transcript to label the slices' };
+  if (!labels) return { text: `${S} · no words`, cls: 'warn', title: 'No words typed yet: press L (Detect words) and type each word' };
   const diff = slices - labels;
-  if (diff > 0) return { text: `${L} · ${S}: ${diff} unlabeled`, cls: 'warn', title: 'More slices than transcript syllables: merge a cut or extend the transcript' };
-  if (diff < 0) return { text: `${L} · ${S}: ${plural(-diff, 'label')} left over`, cls: 'warn', title: 'Fewer slices than transcript syllables: add a cut where one is missing' };
+  if (diff > 0) return { text: `${L} · ${S}: ${diff} unlabeled`, cls: 'warn', title: 'More slices than syllables in the typed words: merge a cut, or press L and type the word with a dot where the cut is (mo.ther)' };
+  if (diff < 0) return { text: `${L} · ${S}: ${plural(-diff, 'label')} left over`, cls: 'warn', title: 'Fewer slices than syllables in the typed words: add a cut where one is missing, or press L and fix the word' };
   const done = Math.min(reviewed, slices);
   if (slices && done >= slices) return { text: `${L} · ${S} ✓`, cls: 'good', title: 'Counts match and every slice has been heard or edited' };
   return {
@@ -477,18 +511,15 @@ export function countChipState(labels, slices, reviewed = 0) {
   };
 }
 
-// ---- aligner and ticks (owner decisions 2026-12-18) ---------------------------
+// ---- confidence and ticks (owner decisions 2026-12-18) ---------------------------
 
 /** The aligner's per-syllable confidence (the model's probability for the
- *  syllable's letters) under this is flagged. It is not a boundary check:
- *  the aligner track measured correct "of"/"a" on clip1 at 0.01 and misplaced
- *  syllables at 0.07-0.32 (src/speech/align/index.js), so the flag only says
- *  "listen to this one". */
+ *  syllable's letters) under this is shown as uncertain. It is not a boundary
+ *  check: the aligner track measured correct "of"/"a" on clip1 at 0.01 and
+ *  misplaced syllables at 0.07-0.32 (src/speech/align/index.js), and the words
+ *  track 'of' 0.00 and 'go' 0.03 in the rant, so it only says "listen to this
+ *  one". Never an error. */
 export const LOW_CONF = 0.05;
-
-/** A hand cut is kept by a re-align when a handle is this close to it after
- *  the rebuild (zero-crossing trims move edges by well under a millisecond). */
-export const HAND_EPS_S = 0.002;
 
 /** '+2', '−1', '0': a syllable's default ticks as the slice table shows them. */
 export function tickText(st) {
@@ -501,79 +532,483 @@ export function isLowConf(c) {
   return Number.isFinite(c) && c < LOW_CONF;
 }
 
-/**
- * Hand cuts kept through a re-align. `bounds` are the proposal's slice edges
- * in order (speech start, the cuts, speech end). `hand` entries are a time
- * (a moved cut inside the speech) or { t, edge: 'start'|'end'|null, added }
- * (edge: an outer edge the user dragged; added: a cut the user clicked in).
- *
- * A hand outer edge replaces the proposed speech start or end. A moved hand
- * cut only ever replaces a proposed interior cut (the nearest free one,
- * pairs taken closest first), so the slice count holds while there are
- * enough; further moved cuts are added as extra cuts. An added hand cut is
- * an extra slice the user asked for: it replaces no proposed cut. A hand cut never moves the
- * speech start or end, so no audio is cut off. A hand cut outside the
- * (possibly hand-set) speech span or within minGap of its ends cannot be a
- * cut there: it is dropped and counted in `dropped`, never silently. A
- * proposed cut closer than minGap to a hand one goes.
- * @returns {{ bounds: number[], kept: number, dropped: number }}
- */
-export function mergeKeptCuts(bounds, hand, { minGap = MIN_SLICE_S } = {}) {
-  if (bounds.length < 2) return { bounds: bounds.slice(), kept: 0, dropped: 0 };
-  let start = bounds[0], end = bounds[bounds.length - 1];
-  let kept = 0, dropped = 0;
-  const cuts = [];
-  for (const raw of hand) {
-    const h = typeof raw === 'number' ? { t: raw, edge: null } : raw;
-    if (!h || !Number.isFinite(h.t)) continue;
-    if (h.edge === 'start') { start = h.t; kept++; } else if (h.edge === 'end') { end = h.t; kept++; } else cuts.push(h);
-  }
-  cuts.sort((a, b) => a.t - b.t);
-  const inner = [];
-  for (const h of cuts) {
-    if (h.t - start < minGap || end - h.t < minGap) dropped++;
-    else { inner.push(h); kept++; }
-  }
-  // Interior proposed cuts still inside the span; each moved hand cut takes
-  // the nearest free one (closest pairs first). An added one takes none.
-  const prop = bounds.slice(1, -1).filter((t) => t - start >= minGap && end - t >= minGap);
-  const pairs = [];
-  inner.forEach((h, i) => { if (!h.added) prop.forEach((p, j) => pairs.push({ i, j, d: Math.abs(h.t - p) })); });
-  pairs.sort((a, b) => a.d - b.d);
-  const usedH = new Set(), usedP = new Set();
-  for (const p of pairs) {
-    if (usedH.has(p.i) || usedP.has(p.j)) continue;
-    usedH.add(p.i); usedP.add(p.j);
-  }
-  const pts = [
-    ...inner.map((h) => ({ t: h.t, hand: true })),
-    ...prop.filter((_, j) => !usedP.has(j)).map((t) => ({ t, hand: false })),
-  ].sort((a, b) => a.t - b.t);
-  const res = [];
-  for (const b of pts) {
-    const prev = res[res.length - 1];
-    if (prev && b.t - prev.t < minGap) {
-      if (b.hand && !prev.hand) res[res.length - 1] = b;
-      else if (b.hand && prev.hand) res.push(b); // two hand cuts: the user's call
-      continue;
-    }
-    res.push(b);
-  }
-  return { bounds: [start, ...res.map((b) => b.t), end], kept, dropped };
+// ---- word segments (owner decision 2026-12-18, words first) --------------------
+
+/** A dragged word edge keeps its segment at least this long (seconds). */
+export const MIN_SEGMENT_S = 0.03;
+/** Two segment edges this close are one shared cut (finishSegments' convention). */
+const EDGE_EPS_S = 2e-6;
+const r6 = (x) => Math.round(x * 1e6) / 1e6;
+
+/** Identity of a word segment: its slices were built from exactly this. */
+export function segKey(s) {
+  return `${Number(s.start).toFixed(6)}|${Number(s.end).toFixed(6)}|${s.skip ? 1 : 0}|${cleanBoxText(s.text)}`;
+}
+
+/** Plain copies in time order. */
+export function cloneSegments(list) {
+  return (Array.isArray(list) ? list : []).map((s) => ({ ...s })).sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+/** How many syllables (slices) a box makes: its tokens are the units. */
+export function boxSyllables(text) {
+  return syllabify(cleanBoxText(text)).syllables.length;
+}
+
+/** Segment i with the box text `text` (cleaned). Text keeps the segment as a
+ *  word (un-skips it); '' leaves skip as it is. Returns new segments. */
+export function setSegmentText(segs, i, text) {
+  const out = segs.map((s) => ({ ...s }));
+  const s = out[i];
+  if (!s) return out;
+  s.text = cleanBoxText(text);
+  if (s.text) delete s.skip;
+  return out;
+}
+
+/** Segment i marked "not a word" (skip: no slices, not in the transcript), or back. */
+export function setSegmentSkip(segs, i, skip = true) {
+  const out = segs.map((s) => ({ ...s }));
+  const s = out[i];
+  if (!s) return out;
+  if (skip) s.skip = true; else delete s.skip;
+  return out;
+}
+
+/** "Skip rest": every segment from i on that has no text is not a word (the
+ *  music after the speech); typed ones stay. */
+export function skipRest(segs, i) {
+  return segs.map((s, k) => (k >= i && !cleanBoxText(s.text) ? { ...s, skip: true } : { ...s }));
+}
+
+/** Segments i and i + 1 as one: its box holds both texts ("son" + "of a" =
+ *  "son of a"), its edges are the outer ones (with their manual flags).
+ *  Returns null when there is no next segment. */
+export function mergeWithNext(segs, i) {
+  const a = segs[i], b = segs[i + 1];
+  if (!a || !b) return null;
+  const m = { start: a.start, end: Math.max(a.end, b.end), text: cleanBoxText(`${a.skip ? '' : a.text || ''} ${b.skip ? '' : b.text || ''}`) };
+  if (a.skip && b.skip) m.skip = true;
+  if (a.start_manual) m.start_manual = true;
+  if (b.end_manual) m.end_manual = true;
+  const g = cleanBoxText(`${a.guess || ''} ${b.guess || ''}`);
+  if (g) m.guess = g;
+  return [...segs.slice(0, i).map((s) => ({ ...s })), m, ...segs.slice(i + 2).map((s) => ({ ...s }))];
 }
 
 /**
- * Hand times -> mergeKeptCuts entries: a time at the clip's first handle
- * (speech start) or last (speech end, both kind 'edge') is that outer edge,
- * any other is an interior cut.
+ * Where segment i's `side` edge may go: between its neighbour and its own
+ * other edge, keeping minLen. An edge shared with the neighbour (no pause
+ * between the words) is one cut and moves both.
+ * @returns {{ lo: number, hi: number, shared: boolean }}
  */
-export function handEntryKinds(times, handles, eps = HAND_EPS_S) {
-  const first = handles[0], last = handles[handles.length - 1];
-  return times.map((t) => {
-    if (first?.kind === 'edge' && first.left < 0 && Math.abs(first.t - t) <= eps) return { t, edge: 'start' };
-    if (last?.kind === 'edge' && last.right < 0 && Math.abs(last.t - t) <= eps) return { t, edge: 'end' };
-    return { t, edge: null };
+export function edgeLimits(segs, i, side, { duration = Infinity, minLen = MIN_SEGMENT_S } = {}) {
+  const s = segs[i];
+  if (side === 'start') {
+    const p = segs[i - 1];
+    const shared = !!p && Math.abs(p.end - s.start) <= EDGE_EPS_S;
+    return { lo: shared ? p.start + minLen : p ? p.end : 0, hi: s.end - minLen, shared };
+  }
+  const n = segs[i + 1];
+  const shared = !!n && Math.abs(n.start - s.end) <= EDGE_EPS_S;
+  return { lo: s.start + minLen, hi: shared ? n.end - minLen : n ? n.start : duration, shared };
+}
+
+/** Segment i's edge dragged to t (clamped by edgeLimits); the moved edges get
+ *  start_manual / end_manual so a later detection can keep them. */
+export function moveSegmentEdge(segs, i, side, t, opts = {}) {
+  const out = segs.map((s) => ({ ...s }));
+  const s = out[i];
+  if (!s || !Number.isFinite(t)) return out;
+  const { lo, hi, shared } = edgeLimits(out, i, side, opts);
+  const v = r6(Math.max(lo, Math.min(hi, t)));
+  if (side === 'start') {
+    s.start = v; s.start_manual = true;
+    if (shared) { out[i - 1].end = v; out[i - 1].end_manual = true; }
+  } else {
+    s.end = v; s.end_manual = true;
+    if (shared) { out[i + 1].start = v; out[i + 1].start_manual = true; }
+  }
+  return out;
+}
+
+/**
+ * A segment's state as far as the screen can tell without the model: the
+ * engine's own box checks (boxProblem: no letters, a number typed as digits,
+ * an empty segment, more syllables than fit), so the screen, the engine and
+ * validateClip say the same thing. The aligner adds unspellable letters.
+ * A box with a problem makes no slices (buildWords).
+ * @returns {{ status: 'ok'|'skipped'|'unlabeled'|'error', error: { name: string, message: string, token: string|null, kind: string }|null, count: number }}
+ */
+export function segmentStatus(seg) {
+  if (!seg) return { status: 'unlabeled', error: null, count: 0 };
+  if (seg.skip) return { status: 'skipped', error: null, count: 0 };
+  const text = cleanBoxText(seg.text);
+  if (!text) return { status: 'unlabeled', error: null, count: 0 };
+  const n = syllabify(text).syllables.length;
+  const p = boxProblem(seg);
+  if (p) return { status: 'error', error: { name: p.name, message: p.message, token: p.token, kind: p.kind }, count: n };
+  return { status: 'ok', error: null, count: n };
+}
+
+/** The words that make slices: typed, not skipped, and no box problem
+ *  (boxProblem). A word the aligner could not align still has its envelope
+ *  split, so it keeps its slices. */
+export function wordsWithSlices(segs) {
+  return (segs || []).filter((s) => !s.skip && cleanBoxText(s.text) && !boxProblem(s));
+}
+
+/** Index of the first segment from `from` on with no text that is not skipped, else -1. */
+export function firstUnlabeled(segs, from = 0) {
+  for (let k = Math.max(0, from); k < (segs?.length || 0); k++) if (!segs[k].skip && !cleanBoxText(segs[k].text)) return k;
+  return -1;
+}
+
+/** 'Word 3 of 6'. */
+export function labelerProgressText(i, n) {
+  return n ? `Word ${Math.min(n, i + 1)} of ${n}` : 'No words';
+}
+
+/** Each slice's segment (the one it overlaps most, skipped segments never),
+ *  -1 when it overlaps none. */
+export function assignToSegments(slices, segs) {
+  return (slices || []).map((x) => {
+    let best = -1, bo = 0;
+    (segs || []).forEach((s, j) => {
+      if (s.skip) return;
+      const o = Math.min(x.end, s.end) - Math.max(x.start, s.start);
+      if (o > bo) { bo = o; best = j; }
+    });
+    return best;
   });
+}
+
+/**
+ * The word slices for a set of segments, keeping what is already there:
+ * a segment whose edges, text and skip are those of a `basis` segment keeps
+ * the old slices it overlaps (when their count is its box's syllable count),
+ * so hand-moved inner cuts, anchors, notes and ticks stay. Every other
+ * labelled segment takes its `fresh` slices (key -> { slices }), and the old
+ * slices' manual fields carry over by time (carryManual). Keys in `replace`
+ * take their fresh slices even when unchanged (the aligner's refinement).
+ * @param {{ oldWords: Array<Object>, basis: Array<Object>|null, segs: Array<Object>,
+ *   fresh: Map<string, { slices: Array<{ start: number, end: number }> }>, replace?: Set<string>|null }} p
+ * @returns {{ words: Array<Object>, keptKeys: string[], madeKeys: string[] }}
+ *   words: buildClip inputs (kind 'word') in time order, one per syllable of every labelled box
+ */
+export function spliceWordSlices({ oldWords = [], basis = null, segs = [], fresh = new Map(), replace = null }) {
+  const byBasis = slicesByBasis(oldWords, basis);
+  const kept = [], made = [], keptKeys = [], madeKeys = [];
+  for (const s of segs) {
+    if (s.skip) continue;
+    const n = boxSyllables(s.text);
+    if (!n) continue;
+    const key = segKey(s);
+    const old = byBasis.get(key);
+    const f = fresh.get(key);
+    const oldOk = !!old && old.length === n;
+    if (oldOk && !(replace?.has(key) && f?.slices?.length === n)) {
+      kept.push(...old.map((x) => ({ ...x })));
+      keptKeys.push(key);
+    } else if (f?.slices?.length === n) {
+      made.push(...f.slices.map((x) => ({ start: x.start, end: x.end, kind: 'word' })));
+      madeKeys.push(key);
+    } else {
+      // No slices of the right count anywhere (never for a build of these
+      // segments): equal parts keep the labels in step.
+      const step = (s.end - s.start) / n;
+      for (let k = 0; k < n; k++) made.push({ start: s.start + k * step, end: s.start + (k + 1) * step, kind: 'word' });
+      madeKeys.push(key);
+    }
+  }
+  carryManual(oldWords, made);
+  return { words: [...kept, ...made].sort((a, b) => a.start - b.start || a.end - b.end), keptKeys, madeKeys };
+}
+
+/** segKey -> the old word slices of each word of `basis` (the words they were built from). */
+function slicesByBasis(oldWords, basis) {
+  const byBasis = new Map();
+  if (Array.isArray(basis) && basis.length) {
+    const own = assignToSegments(oldWords, basis);
+    basis.forEach((b, j) => { if (!b.skip) byBasis.set(segKey(b), oldWords.filter((_, k) => own[k] === j)); });
+  }
+  return byBasis;
+}
+
+/**
+ * The labelled words of `segs` that spliceWordSlices will keep as they are
+ * (same edges, text and skip as a basis word holding one old slice per
+ * syllable): only the others need new slices, so a build after one typed
+ * word splits one word, not the whole clip.
+ * @returns {Set<string>} segKeys
+ */
+export function keptWordKeys({ oldWords = [], basis = null, segs = [] }) {
+  const byBasis = slicesByBasis(oldWords, basis);
+  const out = new Set();
+  for (const s of segs) {
+    if (s.skip) continue;
+    const n = boxSyllables(s.text);
+    const key = segKey(s);
+    if (n && byBasis.get(key)?.length === n) out.add(key);
+  }
+  return out;
+}
+
+/** fresh slices per segment key from a syllablesFromSegments result for `segs`
+ *  (same order): { slices, conf, status, error, method }. */
+export function freshBySegment(segs, result) {
+  const m = new Map();
+  (segs || []).forEach((s, i) => {
+    const info = result?.segments?.[i];
+    if (!info) return;
+    const a = info.first ?? 0, n = info.count ?? 0;
+    m.set(segKey(s), {
+      slices: (result.slices || []).slice(a, a + n),
+      conf: (result.confidence || []).slice(a, a + n),
+      status: info.status, error: info.error ?? null, method: info.method ?? null,
+    });
+  });
+  return m;
+}
+
+/**
+ * After a cut edit in the slice editor: the word segment whose outer slice
+ * edge moved follows it (and gets start_manual / end_manual). Old word
+ * slices belong to the segment they overlap most; each new slice to the old
+ * slice it overlaps most (a moved cut keeps both slices' identities).
+ * @returns {Array<Object>} segs itself when nothing moved, else new segments
+ */
+export function syncSegmentsToSlices(segs, oldWords, newWords) {
+  if (!Array.isArray(segs) || !segs.length || !oldWords?.length) return segs;
+  const own = assignToSegments(oldWords, segs);
+  const n = segs.length;
+  const olo = new Array(n).fill(Infinity), ohi = new Array(n).fill(-Infinity);
+  const lo = new Array(n).fill(Infinity), hi = new Array(n).fill(-Infinity);
+  oldWords.forEach((x, k) => { const j = own[k]; if (j >= 0) { olo[j] = Math.min(olo[j], x.start); ohi[j] = Math.max(ohi[j], x.end); } });
+  for (const x of newWords || []) {
+    let best = -1, bo = 0;
+    oldWords.forEach((o, k) => {
+      const v = Math.min(x.end, o.end) - Math.max(x.start, o.start);
+      if (v > bo) { bo = v; best = k; }
+    });
+    const j = best >= 0 ? own[best] : -1;
+    if (j >= 0) { lo[j] = Math.min(lo[j], x.start); hi[j] = Math.max(hi[j], x.end); }
+  }
+  let changed = false;
+  const out = segs.map((s, j) => {
+    if (!Number.isFinite(olo[j]) || !Number.isFinite(lo[j])) return s;
+    const x = { ...s };
+    if (Math.abs(lo[j] - olo[j]) > 1e-6) { x.start = r6(lo[j]); x.start_manual = true; changed = true; }
+    if (Math.abs(hi[j] - ohi[j]) > 1e-6) { x.end = r6(hi[j]); x.end_manual = true; changed = true; }
+    return x;
+  });
+  return changed ? out : segs;
+}
+
+/**
+ * Boxes prefilled from an old clip's labelled slices: each word slice's
+ * syllable goes to the segment it overlaps most, and a segment's box is its
+ * syllables in order, a word's syllables joined back into the word (with
+ * dots when the syllabifier would split it otherwise), so the box makes the
+ * same slices and spliceWordSlices can keep them. Boxes that already hold
+ * text are left alone; segments that get nothing stay empty.
+ * @returns {{ segs: Array<Object>, applied: boolean, words: number, lost: number }}
+ *   words: syllables placed; lost: labelled slices that overlap no segment
+ */
+export function prefillFromSlices(segs, json) {
+  const ws = (json?.syllables || []).filter((s) => (s.kind ?? 'word') === 'word' && s.label).sort((a, b) => a.start - b.start);
+  if (!segs?.length || !ws.length) return { segs, applied: false, words: 0, lost: 0 };
+  const own = assignToSegments(ws, segs);
+  const out = segs.map((s) => ({ ...s }));
+  let words = 0, lost = 0, applied = false;
+  out.forEach((s, j) => {
+    if (s.skip || cleanBoxText(s.text)) return;
+    const mine = ws.filter((_, k) => own[k] === j);
+    if (!mine.length) return;
+    const tokens = [];
+    for (let k = 0; k < mine.length;) {
+      let e = k + 1;
+      while (e < mine.length && mine[e].word != null && mine[e].word === mine[k].word) e++;
+      const labels = mine.slice(k, e).map((x) => String(x.label).replace(/[\s.]+/g, ''));
+      const joined = labels.join('');
+      const same = syllabify(joined).syllables.map((x) => x.label);
+      tokens.push(same.length === labels.length && same.every((x, q) => x === labels[q]) ? joined : labels.join('.'));
+      k = e;
+    }
+    s.text = cleanBoxText(tokens.join(' '));
+    words += mine.length;
+    applied = true;
+  });
+  own.forEach((j) => { if (j < 0) lost++; });
+  return { segs: applied ? out : segs, applied, words, lost };
+}
+
+const overlapS = (a, b) => Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
+const labelledWords = (json) => (json?.syllables || []).filter((s) => (s.kind ?? 'word') === 'word' && s.label).sort((a, b) => a.start - b.start);
+
+/** Index of the segment of `segs` that overlaps `s` most (-1 when none does). */
+export function bestOverlap(segs, s) {
+  let best = -1, bo = 0;
+  if (!s) return -1;
+  (segs || []).forEach((x, j) => { const o = overlapS(x, s); if (o > bo) { bo = o; best = j; } });
+  return best;
+}
+
+/**
+ * An old clip's prefilled words (prefillFromSlices) take the span of the
+ * labelled slices they were filled from as their edges, so a word confirmed
+ * unchanged keeps its hand cuts AND they lie inside it: a later retype splits
+ * inside those edges and cannot overlap a neighbour. Words without slices are
+ * clamped off the snapped ones (a sliver under MIN_SEGMENT_S is dropped).
+ * @returns {Array<Object>} new segments in time order
+ */
+export function snapToSlices(segs, json) {
+  const out = cloneSegments(segs);
+  const ws = labelledWords(json);
+  if (!out.length || !ws.length) return out;
+  const own = assignToSegments(ws, out);
+  const lo = out.map(() => Infinity), hi = out.map(() => -Infinity);
+  ws.forEach((x, k) => { const j = own[k]; if (j >= 0) { lo[j] = Math.min(lo[j], x.start); hi[j] = Math.max(hi[j], x.end); } });
+  const snapped = out.map((s, j) => Number.isFinite(lo[j]) && !!cleanBoxText(s.text));
+  out.forEach((s, j) => { if (snapped[j]) { s.start = r6(lo[j]); s.end = r6(hi[j]); } });
+  const res = [];
+  for (let j = 0; j < out.length; j++) {
+    const s = out[j];
+    const prev = res[res.length - 1];
+    if (prev && s.start < prev.end) s.start = prev.end;
+    if (!snapped[j]) {
+      const k = snapped.indexOf(true, j + 1);
+      if (k >= 0 && s.end > out[k].start) s.end = out[k].start;
+      if (s.end - s.start < MIN_SEGMENT_S) continue;
+    }
+    if (s.end <= s.start) continue;
+    res.push(s);
+  }
+  return res;
+}
+
+/** Empty new words that lie mostly over words the user skipped stay skipped. */
+export function carrySkips(segs, oldSegs) {
+  const skipped = (oldSegs || []).filter((s) => s.skip);
+  if (!skipped.length) return segs;
+  return segs.map((s) => {
+    if (s.skip || cleanBoxText(s.text)) return s;
+    const o = skipped.reduce((a, k) => a + overlapS(s, k), 0);
+    return o >= 0.5 * (s.end - s.start) ? { ...s, skip: true } : s;
+  });
+}
+
+/** Typed boxes that made no slices (a box with a problem: "bitch5") go to the
+ *  empty new word they overlap most, so new words never lose what was typed. */
+export function carryUnbuilt(segs, oldSegs, json) {
+  const typed = (oldSegs || []).filter((s) => !s.skip && cleanBoxText(s.text));
+  if (!typed.length) return segs;
+  const ws = (json?.syllables || []).filter((x) => (x.kind ?? 'word') === 'word');
+  const own = assignToSegments(ws, typed);
+  const out = segs.map((s) => ({ ...s }));
+  typed.forEach((o, j) => {
+    if (own.includes(j)) return;
+    const k = bestOverlap(out, o);
+    if (k >= 0 && !out[k].skip && !cleanBoxText(out[k].text)) out[k].text = cleanBoxText(o.text);
+  });
+  return out;
+}
+
+/** carryOneToOne: a pair's words must each cover this much of the other. */
+const CARRY_COVER = 0.75;
+
+/**
+ * The model's words onto words the user has started on, when that is
+ * unambiguous: every typed or skipped old word has exactly one new word that
+ * covers most of it (CARRY_COVER) and that it covers most of, and no two old
+ * words share one. The new word then takes the old one's box as typed (and its
+ * skip). Returns null otherwise (a word split or joined, an edge dragged by
+ * hand): the model's words are then offered, not swapped in.
+ * @returns {Array<Object>|null}
+ */
+export function carryOneToOne(detected, oldSegs) {
+  const segs = cloneSegments(detected).map((s) => ({ ...s, text: cleanBoxText(s.text) }));
+  const worked = (oldSegs || []).filter((s) => s.skip || cleanBoxText(s.text));
+  if ((oldSegs || []).some((s) => s.start_manual || s.end_manual)) return null;
+  const used = new Set();
+  for (const o of worked) {
+    const j = bestOverlap(segs, o);
+    if (j < 0 || used.has(j)) return null;
+    const v = overlapS(segs[j], o);
+    if (v < CARRY_COVER * (o.end - o.start) || v < CARRY_COVER * (segs[j].end - segs[j].start)) return null;
+    used.add(j);
+    if (o.skip) { segs[j].skip = true; segs[j].text = ''; } else { segs[j].text = cleanBoxText(o.text); delete segs[j].skip; }
+  }
+  return segs;
+}
+
+/**
+ * Newly detected words for a clip that may already have words or slices:
+ * the boxes are prefilled from its labelled slices (prefillFromSlices), else
+ * from its transcript (prefillSegmentText: by time with the slices, else in
+ * order); typed boxes that made no slices and skips carry over by time. The
+ * basis (the words the current slices count as built from) is the clip's own
+ * word_segments when it has them, so a word whose edges or text changed is
+ * split again inside its new edges and one that came out the same keeps its
+ * slices; an old clip's prefilled words snap to their hand cuts (snapToSlices).
+ * @param {Array<Object>} detected new segments ({ start, end, text: '' ...})
+ * @param {Object} json the clip json
+ * @param {{ oldSegs?: Array<Object>|null, prefill?: boolean }} [opts]
+ *   prefill false: boxes already carried (carryOneToOne), no prefill
+ * @returns {{ segs: Array<Object>, basis: Array<Object>|null, prefill: 'slices'|'transcript'|null, method: string|null }}
+ */
+export function planWords(detected, json, { oldSegs = null, prefill = true } = {}) {
+  let segs = cloneSegments(detected);
+  let how = null, method = null;
+  if (prefill) {
+    const pre = prefillFromSlices(segs, json);
+    if (pre.applied) { segs = pre.segs; how = 'slices'; method = 'time'; } else if (json?.transcript) {
+      const p2 = prefillSegmentText(segs, json.transcript, { syllables: json.syllables });
+      if (p2.applied) { segs = p2.segments; how = 'transcript'; method = p2.method; }
+    }
+    segs = carrySkips(carryUnbuilt(segs, oldSegs, json), oldSegs);
+  }
+  const built = Array.isArray(json?.word_segments);
+  if (!built && how === 'slices') segs = snapToSlices(segs, json);
+  return { segs, basis: built ? cloneSegments(json.word_segments) : cloneSegments(segs), prefill: how, method };
+}
+
+/**
+ * The word-source chip: which detector found the words and why it fell back.
+ * info: { source: 'aligner'|'envelope', fallbackReason, model, backend, loading, low, envelopeSplits }.
+ * @returns {{ text: string, cls: ''|'warn', title: string }|null}
+ */
+export function wordSourceState(info) {
+  if (!info?.source) return null;
+  const low = info.low ? ` · ${info.low} uncertain` : '';
+  const lowTitle = info.low ? ` ${info.low} syllable${info.low === 1 ? '' : 's'} the model barely heard: listen to ${info.low === 1 ? 'it' : 'them'} (uncertain, not wrong).` : '';
+  const split = info.envelopeSplits ? ` ${info.envelopeSplits} word${info.envelopeSplits === 1 ? '' : 's'} of several syllables split by the envelope inside the word (the model was not ready).` : '';
+  if (info.source === 'aligner') {
+    const model = MODELS[info.model]?.label || info.model || 'speech model';
+    return {
+      text: `Words: model${low}`, cls: '',
+      title: `Words found by the speech model (${model}${info.backend ? `, ${info.backend}` : ''}); syllables inside each typed word are aligned against that word alone.${lowTitle}${split}`,
+    };
+  }
+  const why = info.fallbackReason;
+  const offered = why === MODEL_OFFERED, kept = why === MODEL_KEPT;
+  const short = info.loading ? (why === MODEL_RUNNING ? 'model working…' : 'model loading…')
+    : offered ? 'model words offered'
+      : kept ? 'kept over the model'
+        : !why ? 'no model'
+          : /cancel/i.test(why) ? 'model cancelled'
+            : /heard no words/i.test(why) ? 'model heard no words'
+              : /did not answer/i.test(why) ? 'model timed out'
+                : 'model unavailable';
+  const tail = info.loading ? ' The model is still working: its words replace these when they are ready (what you typed carries over).'
+    : offered ? ' The model\'s words are offered above: Use them (Alt+U) or Keep mine (Alt+K).'
+      : kept ? ' You kept these over the model\'s words.'
+        : ' Skip what is not a word and merge words the envelope split.';
+  return {
+    text: `Words: envelope (${short})${low}`,
+    cls: info.loading || offered || kept ? '' : 'warn',
+    title: `Words found from the loudness envelope (pauses and dips), not the speech model${why && !offered && !kept ? `: ${why}` : ''}.${tail}${lowTitle}${split}`,
+  };
 }
 
 /**
@@ -642,89 +1077,36 @@ export function historyInvalidated(detail, json, ownJson) {
   return json !== ownJson;
 }
 
-/**
- * The cut-source chip: which method made the current cuts and why.
- * info: { source: 'aligner'|'envelope', fallbackReason, token, model, backend,
- *   transcript (the one aligned), low (low-confidence count), kept }.
- * @returns {{ text: string, cls: ''|'good'|'warn', title: string, stale: boolean }|null}
- */
-export function cutSourceState(info, transcriptNow = '') {
-  if (!info?.source) return null;
-  const stale = (info.transcript ?? '') !== (transcriptNow ?? '');
-  const staleNote = stale ? ' The transcript changed since: press Re-align to align it again (your cuts stay until you do).' : '';
-  if (info.source === 'aligner') {
-    const model = MODELS[info.model]?.label || info.model || 'speech model';
-    const low = info.low ? ` · ${info.low} low` : '';
-    return {
-      text: `Cuts: aligner${low}${info.dropped ? ` · ${info.dropped} hand dropped` : ''}${stale ? ' · transcript changed' : ''}`,
-      cls: stale || info.dropped ? 'warn' : '',
-      title: `Cuts from word recognition against the transcript (${model}${info.backend ? `, ${info.backend}` : ''}).${info.kept ? ` ${info.kept} cut${info.kept === 1 ? '' : 's'} you placed or moved by hand kept.` : ''}${droppedText(info)}${info.low ? ` ${info.low} syllable${info.low === 1 ? '' : 's'} with low letter confidence: listen to ${info.low === 1 ? 'it' : 'them'}.` : ''}${staleNote}`,
-      stale,
-    };
-  }
-  if (info.aligning) {
-    return { text: 'Cuts: envelope (aligning…)', cls: '', title: 'Envelope cuts for now: the aligner is loading or running for this clip and replaces them when it finishes (unless you edit the cuts first).', stale };
-  }
-  const why = info.fallbackReason || 'no aligner';
-  if (why === NOT_ALIGNED) {
-    return { text: `Cuts: envelope (not aligned yet)${stale ? ' · transcript changed' : ''}`, cls: 'warn', title: 'Envelope cuts: this clip has not been aligned to its transcript yet. Press Re-align.', stale };
-  }
-  const short = fallbackShort(why, info.token);
-  return {
-    text: `Cuts: envelope (${short})${stale ? ' · transcript changed' : ''}`,
-    cls: 'warn',
-    title: `Cuts from the loudness envelope, not word recognition: ${why}.${info.token ? ` Retype "${info.token}" (numbers as words, letters A-Z) and press Re-align.` : ''}${/cannot hold|too short for/i.test(why) ? ' The transcript has more letters than the clip has time for: shorten it to what this clip says.' : ''}${info.kept ? ` ${info.kept} cut${info.kept === 1 ? '' : 's'} you placed or moved by hand kept.` : ''}${droppedText(info)}${staleNote}`,
-    stale,
-  };
-}
+/** A clip whose last word build took longer (ms) is built when the labeler rests or closes. */
+const FAST_BUILD_MS = 60;
+/** ...rests this long (ms). */
+const BUILD_IDLE_MS = 2500;
 
-/** Must Propose ask before replacing a clip's cuts? Yes when the clip has
- *  cuts (two or more word slices) that no proposal of this session made
- *  (`known` = the screen has cut-source info for it): their hand-placed
- *  ones are not recorded in the clip json, so a reload forgot them. */
-export function savedCutsUnknown(json, known) {
-  if (known) return false;
-  return (json?.syllables || []).filter((s) => (s.kind ?? 'word') === 'word').length >= 2;
-}
+/** fallbackReason of envelope words found while the model downloads. */
+export const MODEL_LOADING = 'the speech model is loading';
+/** ...while the model (loaded or in the browser cache) finds the words behind them. */
+export const MODEL_RUNNING = 'the speech model is finding the words';
+/** ...once the model's words arrived and are offered in the pending bar. */
+export const MODEL_OFFERED = 'the speech model\'s words are offered';
+/** ...after Keep mine. */
+export const MODEL_KEPT = 'you kept these over the speech model\'s words';
+/** A loaded model gets this long (ms) to find a new clip's words before the
+ *  envelope's are shown instead (its words then replace them): no swap and no
+ *  second play of word 1 when it is quick (WebGPU: about 150 ms on clip1). */
+export const MODEL_RACE_MS = 250;
 
-/** Longest word the chip names in full; a longer one is cut with '…' so
- *  the rest of the chip ('· transcript changed') stays visible. */
-export const CHIP_TOKEN_MAX = 14;
-
-/** The chip's short cause for an envelope fallback reason. */
-export function fallbackShort(why, token = null) {
-  if (token) {
-    const s = String(token);
-    return `cannot spell "${s.length > CHIP_TOKEN_MAX ? `${s.slice(0, CHIP_TOKEN_MAX - 1)}…` : s}"`;
-  }
-  if (/no transcript|no words to align/i.test(why)) return 'no transcript';
-  if (/cancel/i.test(why)) return 'aligner cancelled';
-  if (/did not answer/i.test(why)) return 'aligner timed out';
-  if (/cannot hold|too short for/i.test(why)) return 'transcript too long';
-  if (/too short to align/i.test(why)) return 'clip too short to align';
-  return 'aligner unavailable';
-}
-
-function droppedText(info) {
-  const n = info?.dropped || 0;
-  return n ? ` ${n} hand cut${n === 1 ? '' : 's'} outside the proposed speech dropped (Ctrl+Z brings ${n === 1 ? 'it' : 'them'} back).` : '';
-}
-
-/** fallbackReason of a clip added while the aligner had not run on it yet. */
-export const NOT_ALIGNED = 'not aligned yet';
-
-/** The progress line while the aligner loads or runs. */
+/** The progress line while the model loads or runs. */
 export function alignProgressText(p, totalBytes = 0) {
   if (!p) return '';
   if (p.phase === 'download') {
     const total = p.total || totalBytes;
-    if (p.cached) return `Aligner model from cache (${fmtBytes(total)})`;
-    return `Downloading aligner model ${fmtBytes(p.loaded || 0)} / ${fmtBytes(total)}`;
+    if (p.cached) return `Speech model from cache (${fmtBytes(total)})`;
+    return `Downloading speech model ${fmtBytes(p.loaded || 0)} / ${fmtBytes(total)}`;
   }
-  if (p.phase === 'compile') return 'Preparing the aligner model…';
-  if (p.phase === 'align') return p.chunks > 1 ? `Aligning… ${p.chunk}/${p.chunks}` : 'Aligning…';
-  if (p.phase === 'suggest') return 'Listening for words…';
-  return `Starting the aligner (${fmtBytes(totalBytes)} the first time)…`;
+  if (p.phase === 'compile') return 'Preparing the speech model…';
+  if (p.phase === 'detect') return p.total > 1 ? `Finding words… ${p.done}/${p.total}` : 'Finding words…';
+  if (p.phase === 'align') return p.total > 1 ? `Splitting syllables… ${p.done}/${p.total}` : 'Splitting syllables…';
+  return `Starting the speech model (${fmtBytes(totalBytes)} the first time)…`;
 }
 
 // ---- screen -----------------------------------------------------------------
@@ -737,31 +1119,50 @@ export default function create(state, app) {
   const picker = h('div.clip-picker', { role: 'tablist', 'aria-label': 'Clips' });
   const addBtn = h('button.btn.small.add-clip-btn', { onclick: () => toggleAddPanel(), title: 'Add a speech clip to the project' }, '+ Add clip');
   const placedChip = h('span.chip.placed-chip.hidden');
-  const transcript = h('input.transcript', {
-    type: 'text', spellcheck: false, placeholder: 'Transcript (a dot inside a word splits it by hand: moth.er)',
-    'aria-label': 'Transcript',
-  });
+  // The clip's words (owner decision 2026-12-18): one chip per detected word
+  // segment, the typed text (the transcript is derived from them). A click
+  // opens the labeler at that word. An old clip without words shows its
+  // transcript read-only here.
+  const wordStrip = h('div.word-strip', { role: 'list', 'aria-label': 'Words' });
   const countChip = h('span.chip.count-chip');
   const MODEL_BYTES = MODELS[DEFAULT_MODEL]?.bytes || 0;
-  const reproposeBtn = h('button.btn.small.repropose-btn', {
-    onclick: () => propose(),
-    title: `Propose cuts by recognising the transcript's words (a ${fmtBytes(MODEL_BYTES)} speech model, downloaded once and cached in the browser); without a transcript, or while the model is unavailable, from the loudness envelope`,
-  }, 'Propose cuts');
-  const sourceChip = h('span.chip.cut-source.hidden');
-  const suggestBtn = h('button.btn.small.suggest-btn.hidden', { onclick: () => suggest(), title: 'Let the speech model suggest a transcript for you to accept or edit' }, 'Suggest transcript');
+  const detectBtn = h('button.btn.small.primary.detect-btn', {
+    onclick: () => labelOrDetect(),
+    title: `Find the words in this clip (a ${fmtBytes(MODEL_BYTES)} speech model, downloaded once and cached in the browser; the loudness envelope until it is ready), then type each one (L)`,
+  }, 'Detect words');
+  const redetectBtn = h('button.btn.small.ghost.redetect-btn.hidden', { onclick: () => redetect(), title: 'Find the words again (the boxes are prefilled from the current slices)' }, 'Detect again');
+  const sourceChip = h('span.chip.cut-source.word-source.hidden');
+  // A click on these never takes the focus from the labeler's box: the next
+  // typed word must not turn into screen hotkeys.
+  const noFocusSteal = { onmousedown: (e) => e.preventDefault() };
   const alignBar = h('progress.align-bar', { max: 1, value: 0 });
   const alignText = h('span.align-text.small.muted');
-  const alignCancel = h('button.btn.small.ghost.align-cancel', { onclick: () => cancelAlign(), title: 'Stop loading or running the aligner (Esc)' }, 'Cancel');
+  const alignCancel = h('button.btn.small.ghost.align-cancel', { ...noFocusSteal, onclick: () => { cancelAlign(); focusBox(); }, title: 'Stop loading or running the speech model; the envelope\'s words stay' }, 'Cancel');
   const alignStatus = h('span.align-status.hidden', { role: 'status' }, alignBar, alignText, alignCancel);
-  const suggestInput = h('input.suggest-input', { type: 'text', spellcheck: false, 'aria-label': 'Suggested transcript' });
-  const suggestBar = h('div.suggest-bar.hidden', { role: 'status' },
-    h('span.small', null, 'Heard:'), suggestInput,
-    h('button.btn.small.primary.suggest-use', { onclick: () => useSuggestion(), title: 'Use this transcript (as edited here) and align the cuts to it' }, 'Use and align'),
-    h('button.btn.small.ghost.suggest-dismiss', { onclick: () => hideSuggestion() }, 'Dismiss'));
+  // The model's words, held when they arrived after the user had started on
+  // the envelope's and could not be carried over word for word.
   const pendingBar = h('div.pending-bar.hidden', { role: 'status' },
     h('span.small.pending-text', null, ''),
-    h('button.btn.small.primary.pending-apply', { onclick: () => applyPending() }, 'Apply'),
-    h('button.btn.small.ghost.pending-drop', { onclick: () => dropPending() }, 'Drop'));
+    h('button.btn.small.primary.pending-apply', { ...noFocusSteal, onclick: () => applyOffer(), title: 'Use the speech model\'s words; what you typed goes into their boxes (Alt+U)' }, 'Use them'),
+    h('button.btn.small.ghost.pending-drop', { ...noFocusSteal, onclick: () => dropOffer(), title: 'Keep the envelope\'s words (Alt+K)' }, 'Keep mine'));
+
+  // The labeler: type the word, Enter, type the word, Enter.
+  const labBox = h('input.lab-input', { type: 'text', spellcheck: false, autocomplete: 'off', 'aria-label': 'The word you hear' });
+  const labProgress = h('span.lab-progress.num');
+  const labSpan = h('span.lab-span.small.muted.num');
+  const labNote = h('span.lab-note.small');
+  const labBtn = (cls, label, title, fn) => h(`button.btn.small.${cls}`, { ...noFocusSteal, title, onclick: () => { fn(); focusBox(); } }, label);
+  const labBack = labBtn('ghost.lab-back', '← Back', 'The previous word (Shift+Enter)', () => labBackStep());
+  const labReplay = labBtn('ghost.lab-replay', '↻ Replay', 'Play this word again (↑)', () => playSegment(lab?.index ?? 0));
+  const labSkip = labBtn('ghost.lab-skip', 'Skip', 'Not a word: no slices, left out of the transcript (Alt+S, or Enter on an empty box)', () => labSkipStep());
+  const labMerge = labBtn('ghost.lab-merge', 'Merge →', 'Join this word with the next one into one box (Alt+M)', () => labMergeStep());
+  const labRest = labBtn('ghost.lab-rest', 'Skip rest', 'This word and every word after it that has no text are not words (music after the speech) (Alt+R)', () => labSkipRestStep());
+  const labNext = labBtn('primary.lab-next', 'Next →', 'Keep the word and go to the next one (Enter)', () => labNextStep());
+  const labDone = labBtn('ghost.lab-done', 'Done', 'Close the labeler (Esc or Ctrl+Enter)', () => closeLabeler());
+  const labeler = h('div.labeler.hidden', { role: 'group', 'aria-label': 'Label the words' },
+    labProgress, labBox, labNext, labBack, labReplay, labSkip, labMerge, labRest, labDone,
+    h('span.lab-info', null, labSpan, labNote));
+
   const tapBtn = h('button.btn.small.tap-btn', { onclick: () => (tap?.running ? finishTap() : startTap()), title: 'Play the clip and tap any key on each syllable (T)' }, 'Tap to split');
   const speedBtns = [1, 0.5].map((r) => h('button.btn.small.speed-btn', { onclick: () => setSpeed(r), dataset: { rate: String(r) }, title: r === 1 ? 'Tap at normal speed' : 'Tap at half speed (tape: an octave lower)' }, r === 1 ? '1×' : '½×'));
   const snapBox = h('input.snap-box', { type: 'checkbox', checked: true, onchange: () => { snapTaps = snapBox.checked; } });
@@ -784,13 +1185,13 @@ export default function create(state, app) {
   const tableWrap = h('div.slices-table-wrap', null, table);
   const empty = h('div.clips-empty.hidden', null, h('p.muted', null, 'This project has no speech clip yet.'));
 
-  // Add-clip panel: a file and its transcript.
-  const addZone = h('div.add-zone', null, h('div.add-zone-text', null, 'Drop a speech clip here or click to choose (WAV, FLAC, MP3, Ogg, M4A)'));
-  const addTranscript = h('input.add-transcript', { type: 'text', spellcheck: false, placeholder: 'Transcript, e.g. moth.er fuck.er son of a bitch', 'aria-label': 'Transcript of the new clip' });
+  // Add-clip panel: just the audio. Its words are found when it is added.
+  const ADD_TEXT = 'Drop a speech clip here or click to choose (WAV, FLAC, MP3, Ogg, M4A): its words are found for you to type';
+  const addZone = h('div.add-zone', null, h('div.add-zone-text', null, ADD_TEXT));
   const addGo = h('button.btn.primary.small.add-go', { disabled: true, onclick: () => addClipNow() }, 'Add clip');
   const addStatus = h('span.muted.small.add-status');
   const addPanel = h('div.add-panel.hidden', null, addZone,
-    h('div.row', null, addTranscript, addGo, h('button.btn.small.ghost', { onclick: () => toggleAddPanel(false) }, 'Cancel'), addStatus));
+    h('div.row', null, addGo, h('button.btn.small.ghost', { onclick: () => toggleAddPanel(false) }, 'Cancel'), addStatus));
   let addFile = null;
   d.add(fileDrop(addZone, {
     accept: '.wav,.flac,.mp3,.ogg,.oga,.opus,.m4a,.aac,.webm,audio/*', id: 'clip-file-input',
@@ -799,23 +1200,34 @@ export default function create(state, app) {
       addZone.classList.add('filled');
       addZone.querySelector('.add-zone-text').textContent = `${addFile.name} · ${fmtBytes(addFile.size)}`;
       addGo.disabled = false;
-      addTranscript.focus();
+      addGo.focus(); // Enter adds it
     },
   }).dispose);
 
   // The next step of the journey (UI.md tabs: Song · Clips · Setup · Editor), as the Song screen's 'Next: Clips →'.
   const nextBtn = h('button.btn.primary.small.next-btn', { onclick: () => app.show('setup'), title: 'Choose the pitch and length defaults next (the Setup tab)' }, 'Next: Setup →');
 
+  const sliceHints = h('div.hint-list.slice-hints', null,
+    hint('Click wave', 'add cut'), hint('Drag line', 'move'), hint('× / Del', 'merge'),
+    hint('Drag green knob', 'anchor', 'Drag knob'), hint('Drag empty wave', 'select', 'Drag wave'), hint('A', 'region'),
+    hint('Click label strip', 'play slice', 'Click label'), hint('Space', 'play'), hint('T', 'tap to split'), hint('L', 'label words', null, 'hint-wide'),
+    hint('Alt+↑ / Alt+↓', 'semitone', null, 'hint-wide'), hint('Ctrl+Z / Ctrl+Y', 'undo / redo', 'Ctrl+Z / Y'), hint('Tab', 'next clip'));
+  const labelHints = h('div.hint-list.label-hints.hidden', null,
+    hint('Enter', 'next'), hint('Shift+Enter', 'back'), hint('↑', 'replay'), hint('Tab', 'take guess'),
+    hint('Enter on empty', 'not a word', 'Empty Enter'), hint('Alt+S', 'skip'), hint('Alt+M', 'merge'),
+    hint('Alt+R', 'skip rest', null, 'hint-wide'),
+    hint('Drag edge', 'move edge'), hint('Click word', 'go to it'), hint('Esc', 'done'));
+
   const el = h('section.screen.clips-screen', null,
     h('div.clips-bar', null, picker, addBtn, h('span.spacer'), placedChip, nextBtn),
     addPanel,
     empty,
     h('div.clips-tools', null,
-      h('label.transcript-field', null, h('span.muted.small', null, 'Transcript'), transcript),
-      suggestBtn,
+      wordStrip,
       countChip,
       h('span.tool-sep'),
-      reproposeBtn,
+      detectBtn,
+      redetectBtn,
       sourceChip,
       alignStatus,
       h('span.tap-group', null, tapBtn, ...speedBtns, h('label.snap-label.small.muted', { title: 'Move each tap to the quietest point just before it' }, snapBox, 'snap')),
@@ -824,17 +1236,11 @@ export default function create(state, app) {
       h('span.tool-sep'),
       undoBtn, redoBtn),
     tapBanner,
-    suggestBar,
     pendingBar,
+    labeler,
     host,
     tableWrap,
-    h('div.clips-hints.small.muted', null,
-      h('div.hint-list', null,
-        hint('Click wave', 'add cut'), hint('Drag line', 'move'), hint('× / Del', 'merge'),
-        hint('Drag green knob', 'anchor', 'Drag knob'), hint('Drag empty wave', 'select', 'Drag wave'), hint('A', 'region'),
-        hint('Click label strip', 'play slice', 'Click label'), hint('Space', 'play'), hint('T', 'tap to split'),
-        hint('Alt+↑ / Alt+↓', 'semitone', null, 'hint-wide'), hint('Ctrl+Z / Ctrl+Y', 'undo / redo', 'Ctrl+Z / Y'), hint('Tab', 'next clip')),
-      readout));
+    h('div.clips-hints.small.muted', null, sliceHints, labelHints, readout));
 
   // `short`: the key as shown on narrow screens (clips.css swaps it in under
   // 1500 px so the hints stay on one line at 1366x768); the full one stays the
@@ -861,22 +1267,31 @@ export default function create(state, app) {
   let lastAudition = null;
   let lastTapLag = null; // seconds taken off the last tap pass
   let ownJson = null; // the json this screen installed last (its own 'clips' events)
-  // clipId -> cut times the user placed by hand (click, drag, nudge): a
-  // re-align keeps them unless the user picks "Re-align all".
-  const handCuts = new Map();
-  const handOf = (id = clipId) => {
-    let x = handCuts.get(id);
-    if (!x) { x = []; handCuts.set(id, x); }
-    return x;
-  };
-  // clipId -> how the current cuts were proposed (cutSourceState's info),
-  // plus conf: Map sliceKey -> the aligner's confidence for that slice.
+  // clipId -> { conf: Map sliceKey -> the aligner's confidence for that slice }.
   const alignInfo = new Map();
-  let alignJob = null; // { id, clipId, json, phase, cancelled, progress }
+  let alignJob = null; // { id, kind: 'detect'|'load', clipId, cancelled, progress }
   let alignSeq = 0;
-  let pending = null; // { clipId, result, keep, transcript }: an alignment that came back after the clip changed
+  const detectQueue = []; // clip ids waiting for the model job in progress
   const alignLog = []; // progress lines as shown (debug, e2e)
   let alignerMod = null;
+  // clipId -> the clip's words state (wordsOf): { source, fallbackReason, model,
+  // backend, loading, draft, draftBasis, touched, offer, status, needsRefine }.
+  //   draft: segments found for a clip whose slices were not made from them
+  //     (an old clip), kept here until the first change commits them;
+  //   draftBasis: the segments the clip's current slices count as built from;
+  //   status: Map segKey -> { status, error, method, conf } from the last builds;
+  //   needsRefine: segKeys split by the envelope that the aligner should redo.
+  const wordState = new Map();
+  let lab = null; // the open labeler: { clipId, index, session }
+  // Keys typed between Enter on Add clip (or a first Detect words) and the
+  // labeler opening: { clipId|null, keys: [char | 'Backspace' | 'Enter'], at }.
+  // They are typed into the labeler when it opens, never taken as hotkeys.
+  let typeAhead = null;
+  let raceMs = MODEL_RACE_MS; // test hook: _raceMs
+  let labSession = 0;
+  let labStep = 0; // numbers the undo steps of word builds
+  let refining = 0; // aligner refinements in flight (debug, e2e)
+  const labLog = []; // labeler timings (debug, e2e): { kind, at, ms }
   const histories = new Map(); // clipId -> { undo: [], redo: [] }
   // clipId -> Set of sliceKey: word slices the user has heard (audition) or
   // made by hand (a cut added, moved or merged). Feeds the count chip's ✓.
@@ -924,28 +1339,42 @@ export default function create(state, app) {
 
   /**
    * One undoable slice edit. fn(items, ctx) mutates the buildClip inputs
-   * (clip order) and may return { transcript } or false (no change).
+   * (clip order) and may return { transcript, wordSegments, wordSource } or
+   * false (no change). Without wordSegments, a clip's word segments follow
+   * the cuts (syncSegmentsToSlices). `id`: the clip (default the current
+   * one). Commits with the same `coalesce` key within `coalesceMs` are one
+   * undo step.
    */
-  function commit(label, fn, { coalesce = null, review = true } = {}) {
-    const c = current();
+  function commit(label, fn, { id = clipId, coalesce = null, coalesceMs = COALESCE_MS, review = true, quiet = false } = {}) {
+    const c = id ? state.clipById(id) : null;
     if (!c) return null;
     const before = c.json;
     const items = before.syllables.map(sliceInput);
+    const beforeWords = wordList(items.map((x) => ({ ...x })));
     let text = before.transcript ?? '';
     const r = fn(items, c);
     if (r === false) return null;
     if (r && typeof r.transcript === 'string') text = r.transcript;
+    let wordSegments = null, wordSource = before.word_source ?? null;
+    if (r && Array.isArray(r.wordSegments)) {
+      wordSegments = r.wordSegments;
+      if (r.wordSource) wordSource = r.wordSource;
+    } else if (Array.isArray(before.word_segments)) {
+      wordSegments = syncSegmentsToSlices(before.word_segments, beforeWords, wordList(items));
+      // A hand edit: a refinement still to come must not overwrite it.
+      wordState.get(before.id)?.needsRefine.clear();
+    }
     const warnings = [];
     const built = buildClip({
       id: before.id, audio: before.audio, sampleRate: c.buffer.sampleRate, duration: durationOf(c),
-      transcript: text, slices: items, mono: c.mono, warnings,
+      transcript: text, slices: items, mono: c.mono, warnings, wordSegments, wordSource,
     });
     // Unknown top-level fields written by other tools survive the rebuild.
     const after = { ...before, ...built };
     if (sameClip(before, after)) return null;
-    for (const w of warnings) toast(w, 'warn', 5000);
+    if (!quiet) for (const w of warnings) toast(w, 'warn', 5000);
     // Word slices this hand edit made (new edges) count as looked at. Proposals
-    // (Re-propose, a tap pass) make slices nobody has checked yet.
+    // (a tap pass, a word build) make slices nobody has checked yet.
     if (review) {
       const old = new Set((before.syllables || []).filter((x) => (x.kind ?? 'word') === 'word').map(sliceKey));
       const seen = reviewedOf(before.id);
@@ -954,19 +1383,18 @@ export default function create(state, app) {
     const hx = hist(before.id);
     const last = hx.undo[hx.undo.length - 1];
     const now = performance.now();
-    const handBefore = handOf(before.id).slice();
     const { moves } = install(after, before);
-    pruneHand(before.id);
-    if (coalesce && last && last.coalesce === coalesce && now - last.at < COALESCE_MS) {
+    if (coalesce && last && last.coalesce === coalesce && now - last.at < coalesceMs) {
       last.at = now;
       if (moves.length) last.moves = (last.moves || []).concat(moves);
-    } else hx.undo.push({ json: before, label, coalesce, at: now, moves, restore: [], hand: handBefore });
+    } else hx.undo.push({ json: before, label, coalesce, at: now, moves, restore: [] });
     hx.redo.length = 0;
     return after;
   }
 
   function sameClip(a, b) {
-    return a.transcript === b.transcript && JSON.stringify(a.syllables) === JSON.stringify(b.syllables);
+    return a.transcript === b.transcript && JSON.stringify(a.syllables) === JSON.stringify(b.syllables)
+      && JSON.stringify(a.word_segments ?? null) === JSON.stringify(b.word_segments ?? null) && (a.word_source ?? null) === (b.word_source ?? null);
   }
 
   /**
@@ -1010,7 +1438,7 @@ export default function create(state, app) {
       });
       if (removed.length) toast(`${removed.length} placement${removed.length === 1 ? '' : 's'} of a deleted slice removed (Ctrl+Z restores ${removed.length === 1 ? 'it' : 'them'})`, 'warn', 5000);
     }
-    if (selection?.type === 'syl' && map.has(selection.id)) {
+    if (next.id === clipId && selection?.type === 'syl' && map.has(selection.id)) {
       const id = map.get(selection.id);
       selection = id ? { type: 'syl', id } : null;
     }
@@ -1025,6 +1453,7 @@ export default function create(state, app) {
   /** Undo (dir -1) or redo (dir 1) one entry of the clip's history: a cut
    *  edit (a json snapshot) or a syllable tick. */
   function step(dir) {
+    if (clipId) flushWords(clipId);
     const c = current();
     const hx = c && hist();
     const from = dir < 0 ? hx?.undo : hx?.redo, to = dir < 0 ? hx?.redo : hx?.undo;
@@ -1053,11 +1482,12 @@ export default function create(state, app) {
     } else {
       const moves = e.moves || [];
       const was = c.json; // install replaces c.json
-      const handNow = handOf(c.json.id).slice();
       // Ticks set since the snapshot (here or in the Editor) stay.
       const { removed } = install(carryTicks(was, e.json), was, { moves, dir, restore: e.restore || [] });
-      if (e.hand) handCuts.set(c.json.id, e.hand.slice());
-      to.push({ json: was, label: e.label, at: 0, moves, restore: removed, hand: handNow });
+      to.push({ json: was, label: e.label, at: 0, moves, restore: removed });
+      // The words go back with the slices; a draft of words not yet committed is gone.
+      const w = wordState.get(c.json.id);
+      if (w) { w.draft = null; w.draftBasis = null; }
     }
     flash(`${dir < 0 ? 'Undo' : 'Redo'}: ${e.label}`);
     updateTools();
@@ -1098,44 +1528,6 @@ export default function create(state, app) {
     updateTools();
   }
 
-  // ---- hand cuts ------------------------------------------------------------
-
-  /**
-   * The hand-cut list after a cut at `removeT` went away and/or one was set
-   * at `addT`. Entries are { t, added }: `added` = a cut the user clicked in
-   * (an extra slice), kept when that cut is moved later; otherwise a moved
-   * proposed cut (a correction of one).
-   */
-  function setHand(id, removeT = null, addT = null, { added = false } = {}) {
-    const old = handOf(id);
-    const gone = removeT == null ? [] : old.filter((x) => Math.abs(x.t - removeT) <= HAND_EPS_S);
-    let list = old.filter((x) => !gone.includes(x));
-    if (addT != null) {
-      const hd = nearestHandle(addT, HAND_EPS_S);
-      const t = hd ? hd.t : addT;
-      list = list.filter((x) => Math.abs(x.t - t) > HAND_EPS_S);
-      list.push({ t, added: added || gone.some((x) => x.added) });
-    }
-    handCuts.set(id, list.sort((a, b) => a.t - b.t));
-  }
-
-  /** The clip's hand cuts for mergeKeptCuts: one at the current speech start
-   *  or end is that outer edge, any other an interior cut. */
-  function handEntries(id) {
-    const list = handOf(id);
-    if (!list.length) return [];
-    const kinds = id === clipId ? handEntryKinds(list.map((x) => x.t), geometry().handles) : list.map((x) => ({ t: x.t, edge: null }));
-    return kinds.map((k, i) => ({ ...k, added: !k.edge && !!list[i].added }));
-  }
-
-  /** Hand cuts that are no longer handles of the clip are dropped. */
-  function pruneHand(id) {
-    const hs = geometry().handles;
-    const list = handOf(id);
-    if (!list.length) return;
-    handCuts.set(id, list.filter((x) => hs.some((hd) => Math.abs(hd.t - x.t) <= HAND_EPS_S)));
-  }
-
   const wordList = (items) => items.filter((s) => s.kind === 'word').sort((a, b) => a.start - b.start);
 
   function addCut(t) {
@@ -1157,7 +1549,6 @@ export default function create(state, app) {
       }
       items.push(right);
     });
-    setHand(c.json.id, null, t, { added: true });
     selection = { type: 'cut', t };
   }
 
@@ -1180,7 +1571,6 @@ export default function create(state, app) {
       if (!transposeSt(a.transpose_st) && transposeSt(b.transpose_st)) a.transpose_st = transposeSt(b.transpose_st);
       items.splice(items.indexOf(b), 1);
     });
-    if (current()) setHand(current().json.id, handle.t, null);
     if (selection?.type === 'cut') selection = null;
   }
 
@@ -1189,8 +1579,6 @@ export default function create(state, app) {
     const L = handle.left >= 0 ? g.words[handle.left] : null;
     const R = handle.right >= 0 ? g.words[handle.right] : null;
     const ls = L?.start, rs = R?.start;
-    // commit prunes hand cuts that are no longer handles: read the flag first.
-    const wasAdded = !!current() && handOf(current().json.id).some((x) => x.added && Math.abs(x.t - handle.t) <= HAND_EPS_S);
     commit(handle.kind === 'cut' ? 'Move cut' : 'Move edge', (items) => {
       const words = wordList(items);
       const a = L ? words.find((s) => Math.abs(s.start - ls) < 1e-9) : null;
@@ -1198,7 +1586,6 @@ export default function create(state, app) {
       if (a) a.end = t;
       if (b) b.start = t;
     }, { coalesce: nudge ? `nudge:${handle.left}:${handle.right}` : null });
-    if (current()) setHand(current().json.id, handle.t, t, { added: wasAdded });
     if (handle.kind === 'cut') selection = { type: 'cut', t };
   }
 
@@ -1284,54 +1671,52 @@ export default function create(state, app) {
     });
   }
 
-  function editTranscript(text) {
-    commit('Edit transcript', () => ({ transcript: text }), { coalesce: 'transcript' });
+  // ---- words: detect, label, syllables (owner decision 2026-12-18) -------------
+
+  const clipKeyOf = (c) => `${c.json.id}|${c.json.audio}`;
+  const hasWordSlices = (json) => (json?.syllables || []).some((s) => (s.kind ?? 'word') === 'word');
+
+  /** The clip's words state (see wordState). */
+  function wordsOf(id = clipId) {
+    let w = wordState.get(id);
+    if (!w) {
+      const j = state.clipById(id)?.json;
+      w = {
+        source: j?.word_source ?? null, fallbackReason: null, model: null, backend: null, loading: false,
+        draft: null, draftBasis: null, touched: false, offer: null, status: new Map(), needsRefine: new Set(),
+        refining: false, refineAgain: false, buildMs: 0, deferred: false, flushTimer: 0,
+      };
+      wordState.set(id, w);
+    }
+    return w;
   }
 
-  // ---- proposing cuts: the aligner, else the envelope ---------------------------
-
-  /**
-   * Propose cuts for the current clip: from the aligner when the transcript
-   * has syllables (the model loads on this first need), else from the
-   * loudness envelope. Cuts the user placed or moved by hand are kept unless
-   * they choose "Re-align all".
-   */
-  async function propose() {
-    const c = current();
-    if (!c) return;
-    if (alignJob) { flash('The aligner is busy (Esc cancels)'); return; }
-    const n = handOf(c.json.id).length;
-    let keep = true;
-    if (n) {
-      const choice = await modal({
-        title: 'Propose cuts again',
-        body: h('p.muted', null, `${plural(n, 'cut')} in this clip ${n === 1 ? 'was' : 'were'} placed or moved by hand. Keep ${n === 1 ? 'it' : 'them'} and propose the rest, or replace every cut?${savedCutsUnknown(c.json, alignInfo.has(c.json.id)) ? ' The cuts saved with the project count as proposed: they are replaced either way (Ctrl+Z brings them back).' : ''}`),
-        actions: [{ label: 'Cancel', value: null }, { label: 'Re-align all', value: 'all' }, { label: `Keep my ${plural(n, 'cut')}`, value: 'keep', kind: 'primary' }],
-      });
-      if (!choice || !current() || current().json.id !== c.json.id) return;
-      keep = choice === 'keep';
-    } else if (savedCutsUnknown(c.json, alignInfo.has(c.json.id))) {
-      // Cuts from a saved project (or set from outside the screen): which of
-      // them were placed by hand is not recorded, so never replace them unasked.
-      const nCuts = Math.max(0, geometry().words.length - 1);
-      const choice = await modal({
-        title: 'Replace the saved cuts?',
-        body: h('p.muted', null, `This clip's ${plural(nCuts, 'cut')} ${nCuts === 1 ? 'was' : 'were'} not proposed in this session, so the screen cannot tell which you placed by hand. Proposing replaces every cut (Ctrl+Z brings them back).`),
-        actions: [{ label: 'Cancel', value: null }, { label: 'Replace all cuts', value: 'all', kind: 'primary' }],
-      });
-      if (!choice || !current() || current().json.id !== c.json.id) return;
-      keep = false;
-    }
-    if (!labelsOf(current().json).length) {
-      applyProposal(envelopeResult(current(), 'no transcript'), { keep, transcript: current().json.transcript ?? '' });
-      return;
-    }
-    await runAlign({ keep });
+  /** The clip's word segments: a draft not committed yet, else the json's; null when it has none. */
+  function segsOf(id = clipId) {
+    const w = wordState.get(id);
+    if (w?.draft) return w.draft;
+    const j = state.clipById(id)?.json;
+    return Array.isArray(j?.word_segments) ? j.word_segments : null;
   }
 
-  function envelopeResult(c, reason, token = null) {
-    const labels = labelsOf(c.json).length;
-    return { ...proposeCuts(c.mono, c.buffer.sampleRate, { expected: labels || null }), source: 'envelope', fallbackReason: reason, token };
+  /** A segment's status: from the last build when known, else what the screen can tell. */
+  function statusOfSeg(id, seg) {
+    return wordState.get(id)?.status.get(segKey(seg)) || segmentStatus(seg);
+  }
+
+  function confOf(id) {
+    let a = alignInfo.get(id);
+    if (!a) { a = { conf: new Map() }; alignInfo.set(id, a); }
+    return a.conf;
+  }
+
+  /** Word slices of the current json per segment index (overlap). */
+  function slicesBySegment(json, segs) {
+    const ws = (json?.syllables || []).filter((s) => (s.kind ?? 'word') === 'word').sort((a, b) => a.start - b.start);
+    const own = assignToSegments(ws, segs || []);
+    const out = (segs || []).map(() => []);
+    ws.forEach((s, k) => { if (own[k] >= 0) out[own[k]].push(s); });
+    return out;
   }
 
   async function alignModule() {
@@ -1346,124 +1731,760 @@ export default function create(state, app) {
     return state.services.aligner;
   }
 
-  /** Loads the model (progress in the tools row). Throws on failure or cancel. */
-  async function loadAligner(job) {
-    const mod = await alignModule();
-    if (job.cancelled) throw new Error('cancelled');
-    const a = alignerClient(mod);
-    if (!a.ready) await a.load({ onProgress: (p) => showProgress(job, p) });
-    return a;
+  /** Is the model in the browser cache, so loading it takes a second rather than a download? */
+  async function modelCached(mod, a) {
+    try { return await mod.isModelCached(modelUrl(a?.model || DEFAULT_MODEL, a?.baseUrl ?? null)); } catch { return false; }
   }
 
-  async function runAlign({ keep = true } = {}) {
+  /** 'Detect words' for a clip without words, else the labeler at the first word still to type. */
+  function labelOrDetect() {
     const c = current();
-    if (!c || alignJob) return;
-    const job = { id: ++alignSeq, kind: 'align', clipId: c.json.id, json: c.json, transcript: c.json.transcript || '', keep, cancelled: false, progress: null };
-    alignJob = job;
-    showProgress(job, { phase: 'start' });
-    let result;
-    try {
-      const aligner = await loadAligner(job);
-      if (job.cancelled) return;
-      showProgress(job, { phase: 'align' });
-      result = await alignerMod.proposeCutsWithAligner(c.mono, c.buffer.sampleRate, job.transcript, {
-        aligner, clipKey: `${c.json.id}|${c.json.audio}`, onProgress: (p) => showProgress(job, p),
+    if (!c || tap?.running) return;
+    const segs = segsOf(c.json.id);
+    if (segs?.length) { const k = firstUnlabeled(segs); openLabeler(c.json.id, k >= 0 ? k : 0); return; }
+    detectClip(c.json.id, { ask: true });
+  }
+
+  /** Find the words again. Typed words go back into the new boxes (planWords:
+   *  where their slices fall, a word that comes out the same keeps its cuts);
+   *  words whose edges were dragged by hand come back exactly (the detector's
+   *  `previous`, reconcileSegments). */
+  async function redetect() {
+    const c = current();
+    if (!c) return;
+    const segs = segsOf(c.json.id) || [];
+    const typed = segs.filter((s) => cleanBoxText(s.text)).length;
+    const hand = segs.filter((s) => s.start_manual || s.end_manual).length;
+    if (typed || hand) {
+      const ok = await modal({
+        title: 'Find the words again?',
+        body: h('p.muted', null, `${typed ? `The ${plural(typed, 'typed word')} go back into the new words' boxes where their slices fall, and a word that comes out the same keeps its cuts. ` : ''}${hand ? `${plural(hand, 'word')} whose edges you dragged ${hand === 1 ? 'stays' : 'stay'} as ${hand === 1 ? 'it is' : 'they are'}. ` : ''}Ctrl+Z restores the rest once you change something.`),
+        actions: [{ label: 'Cancel', value: null }, { label: 'Detect again', value: true, kind: 'primary' }],
       });
+      if (!ok || current()?.json.id !== c.json.id) return;
+    }
+    if (lab) closeLabeler();
+    detectClip(c.json.id, { again: true });
+  }
+
+  const RACE_LOST = Symbol('race');
+
+  /**
+   * Finds a clip's words. A clip with no words yet gets the envelope's at
+   * once (detectWordsEnvelope, a few ms) and the labeler opens on them; the
+   * model (loaded, in the browser cache or downloading) runs behind them and
+   * its words replace them when they land (modelWords). A loaded model gets
+   * MODEL_RACE_MS first, so a quick one shows its own words straight away
+   * (keys typed meanwhile wait in typeAhead). Detect again waits for the
+   * model (the progress line, Cancel / Esc), except behind a download.
+   */
+  async function detectClip(cid, { ask = false, again = false } = {}) {
+    const c0 = state.clipById(cid);
+    if (!c0) return;
+    if (ask && hasWordSlices(c0.json) && !Array.isArray(c0.json.word_segments)) {
+      const n = c0.json.syllables.filter((s) => (s.kind ?? 'word') === 'word').length;
+      const ok = await modal({
+        title: 'Label this clip word by word?',
+        body: h('p.muted', null, `Its words are found in the audio and their boxes prefilled from the ${plural(n, 'labelled slice')} it has. A word you confirm unchanged keeps its cuts; a word you change gets new ones (Ctrl+Z restores them).`),
+        actions: [{ label: 'Cancel', value: null }, { label: 'Detect words', value: true, kind: 'primary' }],
+      });
+      if (!ok) return;
+    }
+    const c = state.clipById(cid);
+    if (!c) return;
+    const sr = c.buffer.sampleRate;
+    const fresh = !(segsOf(cid)?.length);
+    if (fresh && cid === clipId && !typeAhead) typeAhead = { clipId: cid, keys: [], at: performance.now() };
+    const envelope = (why) => ({ ...detectWordsEnvelope(c.mono, sr), source: 'envelope', fallbackReason: why });
+    if (alignJob) {
+      if (alignJob.clipId !== cid && !detectQueue.includes(cid)) detectQueue.push(cid);
+      // Behind another clip's model job (a download, or a slow WASM run): the
+      // envelope's words now, so the labeler opens at once; the model's
+      // follow on this clip's turn (modelWords).
+      if (fresh && alignJob.clipId !== cid && !wordsOf(cid).loading) deliverWords(cid, envelope(MODEL_LOADING), { loading: true });
+      else flash('The speech model is busy with another clip: this one is next');
+      updateTools();
+      return;
+    }
+    const job = { id: ++alignSeq, kind: 'detect', clipId: cid, cancelled: false, progress: null, behind: false };
+    alignJob = job;
+    const ahead = () => { job.behind = true; if (!wordsOf(cid).loading) deliverWords(cid, envelope(MODEL_RUNNING), { loading: true }); };
+    // The model is not loaded: the envelope's words before anything is awaited.
+    if (wordsOf(cid).loading) job.behind = true;
+    else if (fresh && !state.services?.aligner?.ready) ahead();
+    showProgress(job, { phase: 'start' });
+    let r = null;
+    try {
+      const mod = await alignModule();
+      if (job.cancelled) return;
+      const aligner = alignerClient(mod);
+      const opts = { aligner, clipKey: clipKeyOf(c), onProgress: (p) => showProgress(job, p) };
+      if (again) opts.previous = (segsOf(cid) || []).filter((s) => s.start_manual || s.end_manual);
+      if (!aligner.ready) {
+        const cached = await modelCached(mod, aligner);
+        if (job.cancelled) return;
+        if (!cached) {
+          // A download: the envelope's words now (unless they are in), the model's when it lands.
+          if (!wordsOf(cid).loading) { job.behind = true; deliverWords(cid, envelope(MODEL_LOADING), { loading: true }); } else wordsOf(cid).fallbackReason = MODEL_LOADING;
+          job.kind = 'load';
+          updateTools();
+        }
+        try {
+          await aligner.load({ onProgress: (p) => showProgress(job, p) });
+        } catch (e) {
+          if (job.cancelled) return;
+          endJob(job);
+          if (wordsOf(cid).loading) modelFailed(cid, e);
+          else { console.warn('speech model unavailable:', e); deliverWords(cid, envelope(`the speech model is unavailable: ${e?.message || e}`)); }
+          return;
+        }
+        if (job.cancelled) return;
+        job.kind = 'detect';
+        r = await mod.detectWordsWithAligner(c.mono, sr, opts);
+      } else if (fresh && !wordsOf(cid).loading) {
+        // Loaded: a short head start, then the envelope's words while it finishes.
+        const run = mod.detectWordsWithAligner(c.mono, sr, opts);
+        const first = await Promise.race([run, new Promise((res) => setTimeout(() => res(RACE_LOST), raceMs))]);
+        if (job.cancelled) return;
+        if (first === RACE_LOST) { ahead(); r = await run; } else r = first;
+      } else {
+        r = await mod.detectWordsWithAligner(c.mono, sr, opts);
+      }
     } catch (e) {
       if (job.cancelled) return;
-      console.warn('aligner unavailable:', e);
-      result = envelopeResult(c, `aligner unavailable: ${e?.message || e}`);
+      if (wordsOf(cid).loading) { endJob(job); modelFailed(cid, e); return; }
+      console.warn('speech model unavailable:', e);
+      r = envelope(`the speech model is unavailable: ${e?.message || e}`);
     }
     if (job.cancelled) return;
     endJob(job);
-    // A fallback after a timeout or a dispose in another screen still says why.
-    if (result.source !== 'aligner' && !result.fallbackReason) result.fallbackReason = 'the aligner was not ready';
-    deliver(job, result);
+    // A clip showing the envelope's words: the model's replace them, or are carried or offered.
+    if (wordsOf(cid).loading) modelWords(cid, r); else deliverWords(cid, r);
   }
-
-  /** Apply a finished proposal, or hold it when the clip changed meanwhile. */
-  function deliver(job, result) {
-    const c = state.clipById(job.clipId);
-    if (!c) return;
-    if (c.json === job.json && clipId === job.clipId) { applyProposal(result, job); return; }
-    pending = { clipId: job.clipId, result, keep: job.keep, transcript: job.transcript, changed: c.json !== job.json };
-    updateTools();
-  }
-
-  function applyPending() {
-    const p = pending;
-    pending = null;
-    if (!p || p.clipId !== clipId || !current()) { updateTools(); return; }
-    applyProposal(p.result, p);
-  }
-
-  function dropPending() { pending = null; updateTools(); }
 
   /**
-   * Proposed slices -> the clip, one undo step. Manual pitch, anchors and
-   * ticks carry over (carryManual); with `keep`, the hand cuts replace the
-   * proposed edges nearest them (mergeKeptCuts).
+   * The model's words after the envelope's went in. Untouched: they replace
+   * them. Started on: carried over word for word when every typed or skipped
+   * word has one clear match (carryOneToOne; the box being typed in keeps its
+   * text), else offered in the pending bar (Use them / Keep mine).
    */
-  function applyProposal(result, { keep = true, transcript = null } = {}) {
-    const c = current();
-    if (!c || !result?.slices?.length) return;
-    const id = c.json.id;
-    const hand = keep ? handEntries(id) : [];
-    let kept = 0, dropped = 0;
-    const labels = labelsOf(c.json).length;
-    const after = commit(result.source === 'aligner' ? 'Align cuts' : 'Propose cuts', (items) => {
-      let fresh = result.slices.map((x) => ({ start: x.start, end: x.end, kind: 'word' }));
-      if (hand.length) {
-        const m = mergeKeptCuts([fresh[0].start, ...fresh.map((x) => x.end)], hand);
-        kept = m.kept;
-        dropped = m.dropped;
-        fresh = [];
-        for (let i = 0; i + 1 < m.bounds.length; i++) if (m.bounds[i + 1] - m.bounds[i] > 1e-6) fresh.push({ start: m.bounds[i], end: m.bounds[i + 1], kind: 'word' });
-      }
-      carryManual(wordList(items), fresh);
-      const regions = items.filter((x) => x.kind === 'region');
-      items.length = 0;
-      items.push(...fresh, ...regions);
-    }, { review: false });
-    if (!keep) handCuts.set(id, []);
-    else pruneHand(id);
-    const words = geometry().words;
-    const conf = new Map();
-    if (result.source === 'aligner' && Array.isArray(result.confidence) && result.confidence.length === words.length) {
-      words.forEach((w, i) => { if (Number.isFinite(result.confidence[i])) conf.set(sliceKey(w), result.confidence[i]); });
+  function modelWords(cid, r) {
+    const w = wordsOf(cid);
+    w.loading = false;
+    for (const id of wordState.keys()) if (id !== cid) scheduleRefine(id);
+    const c = state.clipById(cid);
+    if (!c) return;
+    if (r?.source !== 'aligner') {
+      w.fallbackReason = r?.fallbackReason || 'the model heard no words';
+      if (!(segsOf(cid)?.length)) dropTypeAhead(cid, 'no words were found');
+      refreshAll();
+      return;
     }
-    alignInfo.set(id, {
-      source: result.source, fallbackReason: result.fallbackReason ?? null, token: result.token ?? null,
-      model: result.model ?? null, backend: result.backend ?? null, ms: result.ms ?? null,
-      transcript: transcript ?? c.json.transcript ?? '', kept, dropped, conf,
-    });
-    const n = words.length;
-    const droppedNote = dropped ? ` ${plural(dropped, 'hand cut')} fell outside the proposed speech and ${dropped === 1 ? 'was' : 'were'} dropped (Ctrl+Z brings ${dropped === 1 ? 'it' : 'them'} back).` : '';
-    if (result.source === 'aligner') {
-      const low = [...conf.values()].filter(isLowConf).length;
-      toast(`${after ? 'Aligned' : 'Alignment matches the current cuts:'} ${plural(n, 'slice')} from the transcript${kept ? `, ${plural(kept, 'hand cut')} kept` : ''}${low ? ` · ${low} with low letter confidence: listen to ${low === 1 ? 'it' : 'them'}` : ''}.${droppedNote}`, dropped ? 'warn' : undefined, dropped ? 7000 : undefined);
-    } else {
-      const why = cutSourceState(alignInfo.get(id), c.json.transcript)?.title || '';
-      toast(`${after ? `Proposed ${plural(n, 'slice')}` : 'The proposal matches the current cuts'} from the loudness envelope. ${why}${labels && n !== labels ? ` ${n} slices for ${labels} syllables: fix the cuts by hand.` : ''}${droppedNote}`, 'warn', 6000);
-      if (result.token) selectToken(result.token);
-    }
+    if (!w.touched && !boxDirty(cid)) { deliverWords(cid, r, { swap: true }); return; }
+    flushWords(cid);
+    const json = state.clipById(cid).json;
+    const carried = Array.isArray(json.word_segments) ? carryOneToOne(detectedSegs(r), segsOf(cid)) : null;
+    if (carried) { deliverWords(cid, { ...r, segments: carried }, { swap: true, carried: true, build: true }); return; }
+    w.offer = r;
+    w.fallbackReason = MODEL_OFFERED;
+    labLog.push({ kind: 'offer', at: performance.now(), clipId: cid, words: r.segments?.length || 0 });
     refreshAll();
   }
 
-  /** Select a word the model cannot spell in the transcript field. */
-  function selectToken(token) {
-    const v = transcript.value;
-    const i = v.toLowerCase().indexOf(String(token).toLowerCase());
-    if (i < 0) return;
-    transcript.focus();
-    try { transcript.setSelectionRange(i, i + String(token).length); } catch { /* not focusable */ }
+  function modelFailed(cid, e) {
+    const w = wordsOf(cid);
+    w.loading = false;
+    w.fallbackReason = `the speech model is unavailable: ${e?.message || e}`;
+    console.warn('speech model unavailable:', e);
+    if (!(segsOf(cid)?.length)) dropTypeAhead(cid, 'no words were found');
+    toast(`The speech model did not load (${e?.message || e}): the words come from the envelope`, 'warn', 6000);
+    refreshAll();
   }
+
+  const offerShown = () => !!(clipId && wordState.get(clipId)?.offer);
+
+  /** "Use them" (Alt+U): the model's words, what was typed in their boxes
+   *  (planWords), built now; the labeler stays on the word it was on. */
+  function applyOffer() {
+    const c = current();
+    const w = c && wordState.get(c.json.id);
+    if (!w?.offer) return;
+    const r = w.offer;
+    w.offer = null;
+    const cid = c.json.id;
+    if (lab?.clipId === cid) applyBox();
+    flushWords(cid);
+    // An old hand-labelled clip keeps its draft until each word is confirmed.
+    deliverWords(cid, r, { swap: true, build: Array.isArray(state.clipById(cid)?.json.word_segments), accepted: true });
+    focusBox();
+  }
+
+  /** "Keep mine" (Alt+K). */
+  function dropOffer() {
+    const c = current();
+    const w = c && wordState.get(c.json.id);
+    if (w?.offer) { w.offer = null; w.fallbackReason = MODEL_KEPT; }
+    refreshAll();
+    focusBox();
+  }
+
+  /** Has the user typed in the labeler box something not committed yet? */
+  function boxDirty(cid) {
+    if (!lab || lab.clipId !== cid) return false;
+    const s = segsOf(cid)?.[lab.index];
+    return cleanBoxText(labBox.value) !== cleanBoxText(s?.skip ? '' : s?.text);
+  }
+
+  /** A detection result's segments as empty boxes (edges rounded, the model's guess kept). */
+  function detectedSegs(r) {
+    return cloneSegments((r?.segments || []).map((s) => {
+      const x = { start: r6(s.start), end: r6(s.end), text: '' };
+      if (s.guess) x.guess = String(s.guess);
+      if (Number.isFinite(s.confidence)) x.confidence = s.confidence;
+      if (s.skip) x.skip = true;
+      if (s.text) x.text = cleanBoxText(s.text);
+      if (s.start_manual) x.start_manual = true;
+      if (s.end_manual) x.end_manual = true;
+      return x;
+    }));
+  }
+
+  /**
+   * Detected words -> the clip (planWords: boxes prefilled, skips carried, and
+   * the basis its slices count as built from). A clip with slices keeps them
+   * as a draft until the first change (words confirmed unchanged keep their
+   * cuts), unless `build` (the model's words accepted or carried word for
+   * word: built now, a word whose edges changed split again inside them);
+   * a clip without slices is built at once.
+   * The labeler: a first detection opens it (word 1 when boxes were
+   * prefilled, else the first word to type) and types what was typed ahead;
+   * new words for a clip being labelled keep it on the word overlapping the
+   * one it was on, with the box as typed (it plays again only when that word
+   * moved); "Use them" with nothing left to type closes it.
+   */
+  function deliverWords(cid, r, { swap = false, loading = false, build = false, carried = false, accepted = false } = {}) {
+    const c = state.clipById(cid);
+    if (!c) return;
+    const w = wordsOf(cid);
+    const oldSegs = segsOf(cid);
+    const builtBefore = Array.isArray(c.json.word_segments);
+    const wasOpen = lab?.clipId === cid;
+    const oldCur = wasOpen ? oldSegs?.[lab.index] || null : null;
+    const dirty = wasOpen && boxDirty(cid) ? labBox.value : null;
+    Object.assign(w, { source: r.source, fallbackReason: r.fallbackReason ?? null, model: r.model ?? null, backend: r.backend ?? null, loading, touched: false, offer: null });
+    const plan = planWords(detectedSegs(r), c.json, { oldSegs, prefill: !carried });
+    const segs = plan.segs;
+    const how = plan.prefill;
+    if (hasWordSlices(c.json) && !build) {
+      w.draft = segs;
+      w.draftBasis = plan.basis;
+    } else {
+      w.draft = null;
+      w.draftBasis = null;
+      // The envelope's words and the model's that replace them untouched are one undo step.
+      if (!swap || !w.detectKey || accepted || carried) w.detectKey = `detect:${cid}:${++labStep}`;
+      buildWords(cid, segs, { label: accepted ? 'Use the model words' : carried ? 'The speech model\'s words' : 'Detect words', coalesce: w.detectKey });
+    }
+    labLog.push({ kind: swap ? 'swap' : 'detected', at: performance.now(), clipId: cid, source: r.source, words: segs.length, prefill: how, carried, accepted });
+    if (!segs.length) {
+      if (loading) { refreshAll(); return; } // the envelope heard nothing: the model's words may still come
+      if (wasOpen) closeLabeler();
+      dropTypeAhead(cid, 'no words were found');
+      toast(`No words found in this clip${r.fallbackReason ? ` (${r.fallbackReason})` : ''}`, 'warn', 5000);
+      refreshAll();
+      return;
+    }
+    const src = r.source === 'aligner' ? 'the speech model' : 'the loudness envelope';
+    const check = plan.method === 'order' ? ': check each box, they were filled in order' : ': check each with Enter';
+    toast(carried ? `The speech model's words replace the envelope's (${plural(segs.length, 'word')}, what you typed kept)`
+      : accepted ? `The speech model's ${plural(segs.length, 'word')} are in, with what you typed`
+        : swap ? `The speech model found ${plural(segs.length, 'word')}: they replace the envelope's${how ? ' (boxes prefilled again)' : ''}`
+          : `${plural(segs.length, 'word')} found by ${src}${how ? `, boxes prefilled from the ${how === 'slices' ? 'labelled slices' : 'transcript'}${check}` : ': type each one, Enter for the next'}`);
+    if (clipId !== cid || tap?.running) { refreshAll(); return; }
+    const k = firstUnlabeled(segs);
+    if (wasOpen) {
+      if (accepted && k < 0) { closeLabeler(); return; }
+      const at = how === 'slices' && !builtBefore ? 0 : Math.max(0, bestOverlap(segs, oldCur));
+      const s = segs[at];
+      const moved = !oldCur || Math.abs(s.start - oldCur.start) > 0.03 || Math.abs(s.end - oldCur.end) > 0.03;
+      goTo(at, { commitBox: false, play: moved });
+      if (dirty != null && lab) { labBox.value = dirty; try { labBox.setSelectionRange(dirty.length, dirty.length); } catch { /* detached */ } refreshAll(); }
+    } else if (!swap || !oldSegs?.length) openLabeler(cid, how ? 0 : k >= 0 ? k : 0);
+    else if (accepted && k >= 0) openLabeler(cid, k);
+    else refreshAll();
+  }
+
+  /** A key typed before the labeler opened (typeAhead): kept for it, never a hotkey. */
+  function bufferKey(e) {
+    const ta = typeAhead;
+    if (!ta || lab || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return false;
+    if (performance.now() - ta.at > 120000) { typeAhead = null; return false; }
+    const k = e.key;
+    let n = 0; // characters in the box being typed (since the last Enter)
+    for (const x of ta.keys) n = x === 'Enter' ? 0 : x === 'Backspace' ? Math.max(0, n - 1) : n + 1;
+    if (k === 'Escape') { typeAhead = null; return false; }
+    // Every Enter counts, a leading one too: an empty Enter skips a word (a breath before the first), and dropping
+    // it would put every later word one box early. The Enter that added the clip came before typeAhead was armed.
+    if (k === 'Enter') { if (!e.repeat) ta.keys.push('Enter'); return true; }
+    if (k === 'Backspace') { if (n > 0) ta.keys.push('Backspace'); return true; }
+    if (k === ' ') { if (n > 0) ta.keys.push(' '); return true; }
+    if (k.length === 1) { ta.keys.push(k); return true; }
+    return false;
+  }
+
+  /** The keys typed ahead, typed into the labeler that just opened on clip cid. */
+  function applyTypeAhead(cid) {
+    const ta = typeAhead;
+    if (!ta || (ta.clipId != null && ta.clipId !== cid)) return;
+    typeAhead = null;
+    if (!lab || lab.clipId !== cid || !ta.keys.length) return;
+    labLog.push({ kind: 'typeahead', at: performance.now(), clipId: cid, keys: ta.keys.length });
+    for (const k of ta.keys) {
+      if (!lab) break;
+      if (k === 'Enter') { labNextStep(); continue; }
+      const a = labBox.selectionStart ?? labBox.value.length, b = labBox.selectionEnd ?? a;
+      if (k === 'Backspace') { if (a !== b) labBox.setRangeText('', a, b, 'end'); else if (a > 0) labBox.setRangeText('', a - 1, a, 'end'); } else labBox.setRangeText(k, a, b, 'end');
+    }
+  }
+
+  /** Forget what was typed ahead for clip cid (no labeler will open for it). */
+  function dropTypeAhead(cid, why) {
+    const ta = typeAhead;
+    if (!ta || (ta.clipId != null && ta.clipId !== cid)) return;
+    typeAhead = null;
+    const text = ta.keys.filter((x) => x.length === 1).join('');
+    if (text.trim()) toast(`What you typed ("${text.trim().slice(0, 30)}") was dropped: ${why}`, 'warn', 5000);
+  }
+
+  /**
+   * Segments -> the clip, at once (syllablesFromSegments: a box of several
+   * syllables is split by the envelope inside its segment). Segments whose
+   * slices are unchanged keep them (spliceWordSlices). Every build of one
+   * labeler session is one undo step. Boxes of several syllables are then
+   * refined by the aligner when it is loaded (scheduleRefine).
+   */
+  function buildWords(cid, segs, { label = 'Label words', coalesce = null } = {}) {
+    const c = state.clipById(cid);
+    if (!c) return null;
+    const w = wordsOf(cid);
+    const t0 = performance.now();
+    clearTimeout(w.flushTimer);
+    w.flushTimer = 0;
+    w.deferred = false;
+    const sorted = cloneSegments(segs);
+    const basis = w.draft ? w.draftBasis : (Array.isArray(c.json.word_segments) ? c.json.word_segments : null);
+    // Only the words that do not keep their slices are split (the rest would
+    // be thrown away): one typed word costs one word's split.
+    const keep = keptWordKeys({ oldWords: wordList(c.json.syllables.map(sliceInput)), basis, segs: sorted });
+    const todo = sorted.filter((s) => !s.skip && cleanBoxText(s.text) && !keep.has(segKey(s)));
+    const res = syllablesFromSegments(c.mono, c.buffer.sampleRate, todo);
+    const fresh = freshBySegment(todo, res);
+    // A box with a problem (a digit, no letters, more syllables than fit) makes
+    // no slices and stays out of the transcript, so the labels stay one per
+    // slice and no 7 ms slice reaches the song; its chip is red until fixed.
+    const made = wordsWithSlices(sorted);
+    const transcript = transcriptFromSegments(made);
+    // One undo step per labeler action (a staged batch on a long clip is one).
+    const key = coalesce ?? (lab?.clipId === cid ? `label:${lab.session}:${++labStep}` : `words:${cid}:${++labStep}`);
+    let info = null;
+    const after = commit(label, (items) => {
+      const regions = items.filter((x) => x.kind === 'region');
+      info = spliceWordSlices({ oldWords: wordList(items), basis, segs: made, fresh });
+      items.length = 0;
+      items.push(...info.words, ...regions);
+      return { transcript, wordSegments: sorted, wordSource: w.source || c.json.word_source || 'envelope' };
+    }, { id: cid, coalesce: key, coalesceMs: Infinity, review: false, quiet: true });
+    w.draft = null;
+    w.draftBasis = null;
+    const kept = new Set(info?.keptKeys || []);
+    for (const s of sorted) {
+      const k = segKey(s), f = fresh.get(k);
+      if (!f) continue;
+      const prev = w.status.get(k);
+      w.status.set(k, { status: f.status, error: f.error, method: kept.has(k) && prev ? prev.method : f.method, count: boxSyllables(s.text) });
+    }
+    for (const k of info?.madeKeys || []) if ((fresh.get(k)?.slices.length || 0) > 1) w.needsRefine.add(k);
+    const live = new Set(sorted.map(segKey));
+    for (const k of [...w.needsRefine]) if (!live.has(k)) w.needsRefine.delete(k);
+    for (const k of [...w.status.keys()]) if (!live.has(k)) w.status.delete(k);
+    w.buildMs = performance.now() - t0;
+    labLog.push({ kind: 'build', at: performance.now(), ms: Math.round(w.buildMs * 10) / 10, clipId: cid, changed: !!after, split: todo.length });
+    scheduleRefine(cid);
+    return after;
+  }
+
+  /**
+   * A labeler change to the words. On a clip whose last build was quick it
+   * is built at once; on a long clip (buildClip measures every slice, about
+   * 4 ms a syllable) it waits in the draft until the labeler closes, moves to
+   * another clip, or rests for BUILD_IDLE_MS, so typing never waits on it.
+   */
+  function stageWords(cid, segs) {
+    const w = wordsOf(cid);
+    w.touched = true;
+    if (!(w.buildMs > FAST_BUILD_MS)) { buildWords(cid, segs); return; }
+    if (!w.draft) {
+      const j = state.clipById(cid)?.json;
+      w.draftBasis = Array.isArray(j?.word_segments) ? cloneSegments(j.word_segments) : null;
+    }
+    w.draft = cloneSegments(segs);
+    w.deferred = true;
+    clearTimeout(w.flushTimer);
+    w.flushTimer = setTimeout(() => flushWords(cid), BUILD_IDLE_MS);
+    labLog.push({ kind: 'staged', at: performance.now(), clipId: cid });
+  }
+
+  /** Builds words the labeler staged (stageWords). */
+  function flushWords(cid) {
+    const w = wordState.get(cid);
+    if (!w) return;
+    clearTimeout(w.flushTimer);
+    w.flushTimer = 0;
+    if (!w.deferred || !w.draft || !state.clipById(cid)) return;
+    buildWords(cid, w.draft);
+    refreshSoon();
+  }
+
+  /** The aligner redoes the envelope-split boxes when it is loaded; never awaited by the labeler. */
+  function scheduleRefine(cid) {
+    const w = wordState.get(cid);
+    if (!w?.needsRefine.size || w.draft) return;
+    if (w.refining) { w.refineAgain = true; return; }
+    // On a long clip its rebuild would land mid-typing: it waits for the labeler to close.
+    if (lab?.clipId === cid && w.buildMs > FAST_BUILD_MS) return;
+    const aligner = state.services?.aligner;
+    const c = state.clipById(cid);
+    if (!c || typeof aligner?.alignWords !== 'function') return;
+    // The model's output for this clip, kept from its detection, refines on
+    // the main thread even after a timeout teardown left the worker unloaded.
+    let kept = false;
+    try { kept = !!aligner.hasEmissions?.(c.mono, c.buffer.sampleRate, clipKeyOf(c)); } catch { kept = false; }
+    if (!aligner.ready && !kept) return;
+    refine(cid, aligner);
+  }
+
+  async function refine(cid, aligner) {
+    const w = wordsOf(cid);
+    const c = state.clipById(cid);
+    const snap = cloneSegments(segsOf(cid) || []);
+    if (!c || !snap.length) return;
+    w.refining = true;
+    refining++;
+    updateTools();
+    const t0 = performance.now();
+    let res = null;
+    try {
+      const mod = await alignModule();
+      res = await mod.syllablesForWords(c.mono, c.buffer.sampleRate, snap, { aligner, clipKey: clipKeyOf(c) });
+    } catch (e) { console.warn('syllable refinement failed:', e); }
+    w.refining = false;
+    refining--;
+    if (res && !res.fallbackReason && state.clipById(cid) && !w.draft) applyRefine(cid, snap, res);
+    else if (res?.fallbackReason) { w.needsRefine.clear(); w.refineFailed = res.fallbackReason; }
+    labLog.push({ kind: 'refine', at: performance.now(), ms: Math.round(performance.now() - t0), clipId: cid });
+    if (w.refineAgain) { w.refineAgain = false; scheduleRefine(cid); }
+    refreshSoon();
+  }
+
+  /** The aligner's slices for the boxes still waiting for them (and unchanged since the request). */
+  function applyRefine(cid, snap, res) {
+    const w = wordsOf(cid);
+    const c = state.clipById(cid);
+    const fresh = freshBySegment(snap, res);
+    const cur = cloneSegments(segsOf(cid) || []);
+    const live = new Set(cur.map(segKey));
+    const replace = new Set([...w.needsRefine].filter((k) => live.has(k) && fresh.has(k)));
+    for (const k of [...w.needsRefine]) if (!live.has(k)) w.needsRefine.delete(k);
+    if (!replace.size) return;
+    // The refinement belongs to the word step that asked for it (on top unless something came since).
+    const top = hist(cid).undo[hist(cid).undo.length - 1];
+    const key = top && /^(label|words|detect):/.test(top.coalesce || '') ? top.coalesce : `refine:${cid}:${++labStep}`;
+    const made = wordsWithSlices(cur);
+    commit('Label words', (items) => {
+      const regions = items.filter((x) => x.kind === 'region');
+      const info = spliceWordSlices({ oldWords: wordList(items), basis: made, segs: made, fresh, replace });
+      items.length = 0;
+      items.push(...info.words, ...regions);
+      return { transcript: transcriptFromSegments(made), wordSegments: cur, wordSource: c.json.word_source || w.source || 'envelope' };
+    }, { id: cid, coalesce: key, coalesceMs: Infinity, review: false, quiet: true });
+    // Confidence per refined slice (shown as uncertain when low, never an error).
+    const conf = confOf(cid);
+    const per = slicesBySegment(state.clipById(cid).json, cur);
+    cur.forEach((s, j) => {
+      const k = segKey(s);
+      if (!replace.has(k)) return;
+      const f = fresh.get(k);
+      per[j].forEach((syl, q) => { const v = f.conf?.[q]; if (Number.isFinite(v)) conf.set(sliceKey(syl), v); else conf.delete(sliceKey(syl)); });
+      w.status.set(k, { status: f.status, error: f.error, method: f.method, count: boxSyllables(s.text) });
+      w.needsRefine.delete(k);
+    });
+  }
+
+  // ---- the labeler ---------------------------------------------------------------
+
+  /**
+   * buildClip's first measure of a clip analyses the whole clip (its pitch
+   * frames, vowels and voice register: 113 ms for the 27 s vox_full, then
+   * cached per sample array): done while the first word plays, not on the
+   * first Enter.
+   */
+  function prewarm(c) {
+    if (!c || warmed.has(c.mono)) return;
+    warmed.add(c.mono);
+    const sr = c.buffer.sampleRate;
+    const run = () => { try { measureSlice(c.mono, sr, { start: 0, end: Math.min(c.mono.length / sr, 0.05) }); } catch (e) { console.warn(e); } };
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 400 }); else setTimeout(run, 30);
+  }
+
+  function openLabeler(cid, index = 0) {
+    if (tap?.running) return;
+    if (cid !== clipId) selectClip(cid);
+    prewarm(state.clipById(cid));
+    const segs = segsOf(cid);
+    if (!segs?.length) return;
+    range = null;
+    view?.setSelection(null);
+    const fresh = !lab || lab.clipId !== cid;
+    if (fresh) lab = { clipId: cid, index: 0, session: ++labSession };
+    goTo(index, { commitBox: !fresh });
+    applyTypeAhead(cid);
+  }
+
+  /** The labeler at word i: its box, the view on it, and it plays. */
+  function goTo(i, { commitBox = true, play = true } = {}) {
+    if (!lab) return;
+    if (commitBox) applyBox();
+    const segs = segsOf(lab.clipId) || [];
+    if (!segs.length) { closeLabeler(); return; }
+    lab.index = Math.max(0, Math.min(segs.length - 1, i));
+    setBoxFrom(segs[lab.index]);
+    ensureSegVisible(segs[lab.index]);
+    refreshAll();
+    focusBox();
+    if (play) playSegment(lab.index);
+  }
+
+  function setBoxFrom(s) {
+    const v = s && !s.skip ? s.text || '' : '';
+    labBox.value = v;
+    labBox.dataset.value = v;
+    labBox.dataset.key = s ? segKey(s) : '';
+    try { labBox.select(); } catch { /* not attached */ }
+  }
+
+  function focusBox() {
+    if (lab && el.isConnected && document.activeElement !== labBox) labBox.focus({ preventScroll: true });
+  }
+
+  /** The box's text onto the current word, when it changed (navigation: '' clears, it does not skip). */
+  function applyBox() {
+    if (!lab) return false;
+    const segs = segsOf(lab.clipId);
+    const s = segs?.[lab.index];
+    if (!s) return false;
+    const v = cleanBoxText(labBox.value);
+    if (v === cleanBoxText(s.skip ? '' : s.text)) return false;
+    stageWords(lab.clipId, setSegmentText(segs, lab.index, v));
+    return true;
+  }
+
+  /** Enter: keep the word (an empty box: not a word) and go to the next; on the last word, finish. */
+  function labNextStep() {
+    if (!lab) return;
+    const t0 = performance.now();
+    const cid = lab.clipId, i = lab.index;
+    const segs = segsOf(cid);
+    const s = segs?.[i];
+    if (!s) return;
+    const v = cleanBoxText(labBox.value);
+    if (!v) {
+      if (!s.skip) {
+        stageWords(cid, setSegmentSkip(setSegmentText(segs, i, ''), i, true));
+        flash('Not a word: skipped (Shift+Enter goes back)');
+      }
+    } else {
+      // A prefilled box confirmed as it is still makes the clip's words (an
+      // old clip's draft): unchanged words keep their slices.
+      if (!applyBox() && wordsOf(cid).draft && !wordsOf(cid).deferred) stageWords(cid, segsOf(cid));
+      if (!wordsOf(cid).deferred) markHeard(cid, i);
+    }
+    const n = (segsOf(cid) || []).length;
+    if (i >= n - 1) closeLabeler();
+    else goTo(i + 1, { commitBox: false });
+    labLog.push({ kind: 'next', at: performance.now(), ms: Math.round((performance.now() - t0) * 10) / 10, clipId: cid, index: i });
+  }
+
+  /** A one-syllable word confirmed after it played: its slice counts as heard. */
+  function markHeard(cid, i) {
+    const c = state.clipById(cid);
+    const segs = segsOf(cid);
+    if (!c || !segs?.[i] || boxSyllables(segs[i].text) !== 1) return;
+    const mine = slicesBySegment(c.json, segs)[i];
+    if (mine.length === 1) reviewedOf(cid).add(sliceKey(mine[0]));
+  }
+
+  function labBackStep() {
+    if (!lab) return;
+    if (lab.index <= 0) { applyBox(); playSegment(0); flash('This is the first word'); return; }
+    goTo(lab.index - 1);
+  }
+
+  /** Skip (not a word) and go on; on a skipped word, keep it again. */
+  function labSkipStep() {
+    if (!lab) return;
+    const cid = lab.clipId, i = lab.index;
+    const segs = segsOf(cid);
+    const s = segs?.[i];
+    if (!s) return;
+    if (s.skip) {
+      stageWords(cid, setSegmentSkip(segs, i, false));
+      goTo(i, { commitBox: false });
+      return;
+    }
+    stageWords(cid, setSegmentSkip(setSegmentText(segs, i, ''), i, true));
+    if (i >= segs.length - 1) closeLabeler();
+    else goTo(i + 1, { commitBox: false });
+  }
+
+  /** This word and the next in one box. */
+  function labMergeStep() {
+    if (!lab) return;
+    applyBox();
+    const cid = lab.clipId, i = lab.index;
+    const m = mergeWithNext(segsOf(cid) || [], i);
+    if (!m) { flash('This is the last word: nothing to merge it with'); return; }
+    stageWords(cid, m);
+    goTo(i, { commitBox: false });
+  }
+
+  /** Every word from here on with no text is not a word (the music tail); then finish. */
+  function labSkipRestStep() {
+    if (!lab) return;
+    applyBox();
+    const cid = lab.clipId, i = lab.index;
+    const segs = segsOf(cid) || [];
+    const n = segs.slice(i).filter((s) => !s.skip && !cleanBoxText(s.text)).length;
+    if (n) stageWords(cid, skipRest(segs, i));
+    flash(`${plural(n, 'word')} skipped`);
+    closeLabeler();
+  }
+
+  function acceptGuess() {
+    if (!lab) return;
+    const s = segsOf(lab.clipId)?.[lab.index];
+    if (!s?.guess || cleanBoxText(labBox.value)) return;
+    labBox.value = s.guess;
+    labBox.select();
+  }
+
+  /** A word edge dragged on the waveform (a shared edge moves both words). */
+  function moveSegEdge(i, side, t) {
+    if (!lab) return;
+    applyBox();
+    const cid = lab.clipId;
+    const next = moveSegmentEdge(segsOf(cid) || [], i, side, t, { duration: durationOf(state.clipById(cid)) });
+    stageWords(cid, next);
+    goTo(i, { commitBox: false });
+  }
+
+  /** Close the labeler (the box's text kept) and show the slice table. */
+  function closeLabeler() {
+    if (!lab) return;
+    applyBox();
+    const cid = lab.clipId;
+    lab = null;
+    flushWords(cid);
+    scheduleRefine(cid);
+    if (playing?.kind === 'segment') stopPlayback();
+    if (document.activeElement === labBox) labBox.blur();
+    refreshAll();
+    const segs = segsOf(cid) || [];
+    const typed = segs.filter((s) => !s.skip && cleanBoxText(s.text)).length;
+    const skipped = segs.filter((s) => s.skip).length;
+    const left = segs.length - typed - skipped;
+    const errors = segs.filter((s) => statusOfSeg(cid, s).status === 'error').length;
+    const sl = (state.clipById(cid)?.json.syllables || []).filter((s) => (s.kind ?? 'word') === 'word').length;
+    labLog.push({ kind: 'closed', at: performance.now(), clipId: cid });
+    if (segs.length) {
+      toast(`${plural(typed, 'word')} · ${plural(sl, 'syllable')}${skipped ? ` · ${skipped} skipped` : ''}${left ? ` · ${left} still to type (no slices yet)` : ''}${errors ? ` · ${plural(errors, 'word')} with a problem (red)` : ''}`, errors || left ? 'warn' : undefined, errors || left ? 5000 : undefined);
+    }
+  }
+
+  function playSegment(i) {
+    const segs = segsOf(lab?.clipId ?? clipId);
+    const s = segs?.[i];
+    if (!s || tap?.running || !current()) return;
+    startPlayback(s.start, s.end, { kind: 'segment' });
+    lastSegmentPlay = { index: i, start: s.start, end: s.end, at: Math.round(performance.now()) };
+  }
+
+  /** Keep word s in view: the whole clip when it is short, else a window around it. */
+  function ensureSegVisible(s) {
+    const c = current();
+    if (!view || !s || !c) return;
+    const dur = durationOf(c);
+    const span = view.t1 - view.t0;
+    if (dur <= 8) { if (span < dur - 1e-6) view.setTimeRange(0, dur, { animate: 120 }); return; }
+    const pad = Math.max(0.3, (s.end - s.start) * 0.4);
+    if (s.start - pad >= view.t0 && s.end + pad <= view.t1 && span <= 12) return;
+    const wdt = Math.min(dur, Math.max(6, (s.end - s.start) * 3));
+    const a = Math.max(0, Math.min(dur - wdt, (s.start + s.end) / 2 - wdt / 2));
+    view.setTimeRange(a, a + wdt, { animate: 120 });
+  }
+
+  let lastSegmentPlay = null;
+  const warmed = new WeakSet(); // sample arrays prewarm has measured
+
+  /** Alt+U / Alt+K (the model's offer), Alt+S / Alt+M / Alt+R (skip, merge,
+   *  skip rest) from the box or the screen. True when the key was one of them. */
+  function altLabelerKey(e) {
+    const key = /^Key[A-Z]$/.test(e.code || '') ? e.code.slice(3).toLowerCase() : String(e.key || '').toLowerCase();
+    if (key === 'u' && offerShown()) { applyOffer(); return true; }
+    if (key === 'k' && offerShown()) { dropOffer(); return true; }
+    if (!lab) return false;
+    if (key === 's') { focusBox(); labSkipStep(); return true; }
+    if (key === 'm') { focusBox(); labMergeStep(); return true; }
+    if (key === 'r') { focusBox(); labSkipRestStep(); return true; }
+    return false;
+  }
+
+  // While labelling, a click anywhere on the screen (a pause in the waveform,
+  // the regions lane, a bar, a gap between buttons) keeps the focus in the
+  // box: the next typed word must not go to the screen's hotkeys. Fields and
+  // the add panel take the focus as usual.
+  el.addEventListener('mousedown', (e) => {
+    if (lab && !e.target?.closest?.('input, textarea, select, .add-panel')) e.preventDefault();
+  });
+
+  labBox.addEventListener('keydown', (e) => {
+    if (!lab || e.isComposing) return;
+    const k = e.key;
+    if (k === 'Enter') {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (e.ctrlKey || e.metaKey) closeLabeler();
+      else if (e.shiftKey) labBackStep();
+      else labNextStep();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zZyY]$/.test(k) && !boxDirty(lab.clipId)) {
+      e.preventDefault();
+      if (k === 'y' || k === 'Y' || e.shiftKey) redo(); else undo();
+      refreshAll();
+      return;
+    }
+    if (k === 'ArrowUp' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); playSegment(lab.index); return; }
+    if (k === 'Tab') { e.preventDefault(); acceptGuess(); return; }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && altLabelerKey(e)) { e.preventDefault(); return; }
+    // The shell has already blurred the box on Escape.
+    if (k === 'Escape') { e.preventDefault(); closeLabeler(); }
+  });
 
   function showProgress(job, p) {
     if (alignJob !== job || job.cancelled) return;
     job.progress = p;
     alignStatus.classList.remove('hidden');
-    if (p.phase === 'download' && (p.total || MODEL_BYTES)) { alignBar.max = p.total || MODEL_BYTES; alignBar.value = p.cached ? alignBar.max : (p.loaded || 0); } else if (p.phase === 'align' && p.chunks > 1) { alignBar.max = p.chunks; alignBar.value = p.chunk; } else alignBar.removeAttribute('value');
+    if (p.phase === 'download' && (p.total || MODEL_BYTES)) { alignBar.max = p.total || MODEL_BYTES; alignBar.value = p.cached ? alignBar.max : (p.loaded || 0); } else if ((p.phase === 'detect' || p.phase === 'align') && p.total > 1) { alignBar.max = p.total; alignBar.value = p.done; } else alignBar.removeAttribute('value');
     const text = alignProgressText(p, MODEL_BYTES);
     alignText.textContent = text;
     alignStatus.title = text;
@@ -1477,11 +2498,13 @@ export default function create(state, app) {
     alignJob = null;
     alignStatus.classList.add('hidden');
     updateTools();
+    const next = detectQueue.shift();
+    if (next && state.clipById(next)) setTimeout(() => detectClip(next), 0);
   }
 
-  /** Stops a load or alignment in progress: the worker is ended (the next
-   *  request loads the model again, from the browser cache when the download
-   *  finished) and the cuts stay as they are. */
+  /** Stops the model load or run: the worker is ended (the next request
+   *  loads it again, from the browser cache when the download finished) and
+   *  the envelope's words stand in. */
   function cancelAlign() {
     const job = alignJob;
     if (!job) return false;
@@ -1489,55 +2512,30 @@ export default function create(state, app) {
     alignJob = null;
     alignStatus.classList.add('hidden');
     try { state.services?.aligner?.dispose?.(); } catch (e) { console.warn(e); }
-    toast(job.kind === 'suggest' ? 'Suggestion cancelled' : 'Aligner cancelled: the cuts are unchanged');
+    const w = wordsOf(job.clipId);
+    // Behind the envelope's words (a download, or the model finding a new
+    // clip's words): they stay as they are, with what was typed on them.
+    if (job.kind === 'load' || job.behind || w.loading) {
+      w.loading = false;
+      w.fallbackReason = job.kind === 'load' ? 'the model download was cancelled' : 'the speech model was cancelled';
+      toast('Speech model cancelled: the envelope\'s words stay');
+      if (!(segsOf(job.clipId)?.length)) dropTypeAhead(job.clipId, 'the speech model was cancelled');
+      // The clips queued behind a download keep (or get) the envelope's words: nothing restarts it.
+      for (const id of job.kind === 'load' ? detectQueue.splice(0) : []) {
+        const q = state.clipById(id);
+        if (!q) continue;
+        const wq = wordsOf(id);
+        if (wq.loading) { wq.loading = false; wq.fallbackReason = 'the model download was cancelled'; } else deliverWords(id, { ...detectWordsEnvelope(q.mono, q.buffer.sampleRate), source: 'envelope', fallbackReason: 'the model download was cancelled' });
+      }
+      refreshAll();
+    } else {
+      const c = state.clipById(job.clipId);
+      if (c) deliverWords(job.clipId, { ...detectWordsEnvelope(c.mono, c.buffer.sampleRate), source: 'envelope', fallbackReason: 'the speech model was cancelled' });
+    }
+    const next = detectQueue.shift();
+    if (next && state.clipById(next)) setTimeout(() => detectClip(next), 0);
     updateTools();
     return true;
-  }
-
-  // ---- suggested transcript -----------------------------------------------------
-
-  async function suggest() {
-    const c = current();
-    if (!c || alignJob) return;
-    const job = { id: ++alignSeq, kind: 'suggest', clipId: c.json.id, json: c.json, cancelled: false, progress: null };
-    alignJob = job;
-    showProgress(job, { phase: 'start' });
-    try {
-      const aligner = await loadAligner(job);
-      if (job.cancelled) return;
-      showProgress(job, { phase: 'suggest' });
-      const r = await aligner.suggest(c.mono, c.buffer.sampleRate, { clipKey: `${c.json.id}|${c.json.audio}`, onProgress: (p) => showProgress(job, p.phase === 'align' ? { ...p, phase: 'suggest' } : p) });
-      if (job.cancelled) return;
-      endJob(job);
-      const text = String(r?.text || '').trim().toLowerCase();
-      if (!text) { toast('The model heard no words in this clip', 'warn'); return; }
-      suggestion = { clipId: job.clipId, text };
-      suggestInput.value = text;
-      updateTools();
-      if (clipId === job.clipId) { suggestInput.focus(); suggestInput.select(); }
-    } catch (e) {
-      if (job.cancelled) return;
-      endJob(job);
-      toast(`No suggestion: ${e?.message || e}`, 'warn', 5000);
-    }
-  }
-
-  let suggestion = null; // { clipId, text }
-
-  function hideSuggestion() { suggestion = null; updateTools(); }
-
-  /** The suggestion (as edited in its field) becomes the transcript and is aligned. Never over typed text. */
-  function useSuggestion() {
-    const c = current();
-    const v = suggestInput.value.trim();
-    if (!c || !v || suggestion?.clipId !== c.json.id) return;
-    if ((c.json.transcript || '').trim()) { toast('This clip has a transcript now; the suggestion was not used', 'warn'); hideSuggestion(); return; }
-    suggestion = null;
-    commit('Use suggested transcript', () => ({ transcript: v }));
-    transcript.value = v;
-    refreshAll();
-    // Through propose(): hand cuts or saved cuts ask first, as Re-align does.
-    propose();
   }
 
   // ---- tap to split -------------------------------------------------------
@@ -1804,6 +2802,8 @@ export default function create(state, app) {
   // ---- clips: picker, add -------------------------------------------------
 
   function selectClip(id, { keepView = false } = {}) {
+    if (lab && lab.clipId !== id) closeLabeler();
+    if (typeAhead && typeAhead.clipId != null && typeAhead.clipId !== id) typeAhead = null;
     const c = id ? state.clipById(id) : null;
     if (tap?.running) { tap.running = false; tap = null; }
     stopPlayback();
@@ -1864,42 +2864,35 @@ export default function create(state, app) {
     return `c${n + 1}`;
   }
 
+  /** Adds the chosen file as a clip with no slices and starts finding its words. */
   async function addClipNow() {
     if (!addFile || !state.isOpen) return;
     const file = addFile;
-    const text = addTranscript.value.trim();
     addGo.disabled = true;
     addStatus.textContent = 'Decoding…';
+    // From here until the labeler opens, typed keys are the first word (typeAhead), not hotkeys.
+    const ta = { clipId: null, keys: [], at: performance.now() };
+    typeAhead = ta;
     try {
       const buffer = await decodeAudio(file);
-      addStatus.textContent = 'Cutting…';
       const mono = monoOf(buffer);
-      const labels = syllabify(text).syllables;
-      const prop = proposeCuts(mono, buffer.sampleRate, { expected: labels.length || null });
       const id = nextClipId();
       const fileName = uniqueFileName(file.name);
-      const json = buildClip({ id, audio: fileName, sampleRate: buffer.sampleRate, transcript: text, slices: prop.slices, labels, mono });
+      const json = buildClip({ id, audio: fileName, sampleRate: buffer.sampleRate, transcript: '', slices: [], mono });
+      if (typeAhead === ta) ta.clipId = id;
       state.addClip({ json, buffer, file, fileName });
+      labLog.push({ kind: 'added', at: performance.now(), clipId: id });
       addFile = null;
-      addTranscript.value = '';
       addZone.classList.remove('filled');
-      addZone.querySelector('.add-zone-text').textContent = 'Drop a speech clip here or click to choose (WAV, FLAC, MP3, Ogg, M4A)';
+      addZone.querySelector('.add-zone-text').textContent = ADD_TEXT;
       addStatus.textContent = '';
       toggleAddPanel(false);
-      alignInfo.set(id, { source: 'envelope', fallbackReason: labels.length ? NOT_ALIGNED : 'no transcript', token: null, transcript: text, kept: 0, conf: new Map() });
+      if (lab) closeLabeler();
       selectClip(id);
-      const words = json.syllables.length;
-      if (labels.length) {
-        // Envelope cuts at once; the aligner replaces them when it is done
-        // (the model loads on this first need), unless the clip is edited first.
-        if (alignJob) toast(`Added ${fileName}: ${words} envelope slices. The aligner is busy with another clip: press Re-align here when it is done`, 'warn', 6000);
-        else {
-          toast(`Added ${fileName}: ${words} envelope slices for now; aligning to the transcript…`);
-          runAlign({ keep: true });
-        }
-      } else toast(`Added ${fileName}: ${words} slices. No transcript: type one, or let the model suggest one`);
+      detectClip(id);
     } catch (e) {
       console.warn('add clip failed:', e);
+      if (typeAhead === ta) typeAhead = null;
       addStatus.textContent = '';
       toast(e.message || String(e), 'error', 6000);
     } finally {
@@ -1923,19 +2916,95 @@ export default function create(state, app) {
   const refreshAll = () => {
     renderPicker();
     const c = current();
+    if (lab && (!c || lab.clipId !== c.json.id || !segsOf(lab.clipId)?.length)) lab = null;
+    if (lab) lab.index = Math.min(lab.index, segsOf(lab.clipId).length - 1);
     empty.classList.toggle('hidden', !!c);
     el.classList.toggle('no-clip', !c);
-    if (c && document.activeElement !== transcript) transcript.value = c.json.transcript || '';
-    if (!c) transcript.value = '';
+    el.classList.toggle('labeling', !!lab);
+    renderWords();
+    updateLabeler();
     updateCount();
     updatePlaced();
     updateTools();
-    refreshTable();
+    if (!lab) refreshTable();
     view?.invalidate();
   };
   const refreshSoon = (() => { let q = false; return () => { if (q) return; q = true; requestAnimationFrame(() => { q = false; refreshAll(); }); }; })();
 
   function labelsOf(json) { return syllabify(json?.transcript || '').syllables; }
+
+  /** The word chips (or an old clip's transcript, read-only). */
+  function renderWords() {
+    const c = current();
+    if (!c) { fill(wordStrip); return; }
+    const cid = c.json.id;
+    const segs = segsOf(cid);
+    if (!segs?.length) {
+      const t = c.json.transcript || '';
+      const finding = alignJob?.clipId === cid || detectQueue.includes(cid) || !!wordState.get(cid)?.loading;
+      fill(wordStrip, h('span.word-transcript.small', { class: `word-transcript small${t ? '' : ' muted'}`, title: t ? 'The transcript the slices are labelled with. Detect words to label the clip word by word.' : 'No words yet: Detect words finds them' },
+        t || (finding ? 'Finding words…' : 'No words yet')));
+      wordStrip.dataset.mode = 'transcript';
+      return;
+    }
+    wordStrip.dataset.mode = 'words';
+    const cur = lab?.clipId === cid ? lab.index : -1;
+    const chips = segs.map((s, i) => {
+      const st = statusOfSeg(cid, s);
+      const text = s.skip ? '–' : cleanBoxText(s.text);
+      const cls = ['word-chip', st.status, i === cur ? 'current' : ''].filter(Boolean).join(' ');
+      const title = st.status === 'error' ? `Word ${i + 1}: ${st.error.message}${boxProblem(s) ? ' (it makes no slices until it is fixed)' : ''}`
+        : st.status === 'skipped' ? `Word ${i + 1}: not a word (skipped)`
+          : st.status === 'unlabeled' ? `Word ${i + 1}: not typed yet${s.guess ? ` (the model heard “${s.guess}”)` : ''}`
+            : `Word ${i + 1}: ${text} (${plural(st.count ?? boxSyllables(s.text), 'syllable')})`;
+      return h('button.word-chip', {
+        class: cls, role: 'listitem', title, dataset: { index: String(i), status: st.status },
+        onmousedown: lab ? (e) => e.preventDefault() : null,
+        onclick: () => openLabeler(cid, i),
+      }, text || `${i + 1}`);
+    });
+    fill(wordStrip, chips);
+    if (cur >= 0) chips[cur]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+
+  /** The labeler row: progress, the box's placeholder, the word's state. */
+  function updateLabeler() {
+    labeler.classList.toggle('hidden', !lab);
+    sliceHints.classList.toggle('hidden', !!lab);
+    labelHints.classList.toggle('hidden', !lab);
+    tableWrap.classList.toggle('hidden', !!lab);
+    if (!lab) return;
+    const cid = lab.clipId;
+    const segs = segsOf(cid) || [];
+    const s = segs[lab.index];
+    if (!s) return;
+    labProgress.textContent = labelerProgressText(lab.index, segs.length);
+    labSpan.textContent = `${s.start.toFixed(2)}–${s.end.toFixed(2)} s`;
+    labBox.placeholder = s.skip ? 'not a word (skipped): type to keep it' : s.guess ? `${s.guess}? (Tab takes it)` : 'type the word you hear';
+    labBox.dataset.guess = s.guess || '';
+    labBox.classList.toggle('skipped', !!s.skip);
+    // The box is refilled when the word under it changed (a swap, an undo).
+    if (labBox.dataset.key !== segKey(s) && document.activeElement !== labBox) setBoxFrom(s);
+    else if (labBox.dataset.key !== segKey(s) && cleanBoxText(labBox.value) === cleanBoxText(labBox.dataset.value)) setBoxFrom(s);
+    labBack.disabled = lab.index <= 0;
+    labMerge.disabled = lab.index >= segs.length - 1;
+    labNext.textContent = lab.index >= segs.length - 1 ? 'Finish ✓' : 'Next →';
+    labSkip.textContent = s.skip ? 'Keep' : 'Skip';
+    const st = statusOfSeg(cid, s);
+    let note = '', cls = 'lab-note small';
+    if (st.status === 'error') { note = st.error.message; cls += ' error'; } else {
+      const conf = alignInfo.get(cid)?.conf;
+      const mine = slicesBySegment(c0json(cid), segs)[lab.index] || [];
+      const low = conf ? mine.filter((x) => isLowConf(conf.get(sliceKey(x)))).length : 0;
+      const w = wordState.get(cid);
+      if (low) { note = `uncertain: listen to ${low === 1 ? 'it' : 'them'}`; cls += ' warn'; } else if (w?.needsRefine.has(segKey(s)) && w.refining) note = 'splitting syllables…';
+      else if (st.count > 1) note = `${st.count} syllables`;
+    }
+    labNote.textContent = note;
+    labNote.className = cls;
+  }
+
+  const c0json = (cid) => state.clipById(cid)?.json || null;
 
   function updateCount() {
     const c = current();
@@ -1968,13 +3037,13 @@ export default function create(state, app) {
     redoBtn.disabled = !hx?.redo.length;
     undoBtn.title = hx?.undo.length ? `Undo: ${hx.undo[hx.undo.length - 1].label} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
     redoBtn.title = hx?.redo.length ? `Redo: ${hx.redo[hx.redo.length - 1].label} (Ctrl+Y)` : 'Redo (Ctrl+Y)';
-    for (const b of [reproposeBtn, tapBtn, playBtn, transcript]) b.disabled = !c;
+    for (const b of [tapBtn, playBtn]) b.disabled = !c || !!lab;
     updateSource();
-    regionBtn.disabled = !c || !range;
+    regionBtn.disabled = !c || !range || !!lab;
     const running = !!tap?.running;
     tapBtn.textContent = running ? '■ Stop (Esc)' : 'Tap to split';
     tapBtn.classList.toggle('active', running);
-    playBtn.textContent = playing && !running ? '■ Stop' : '▶ Play';
+    playBtn.textContent = playing && !running && playing.kind !== 'segment' ? '■ Stop' : '▶ Play';
     tapBanner.classList.toggle('hidden', !running);
     if (running && !tapBanner.firstChild) {
       fill(tapBanner, h('strong', null, 'Tapping'), ' · press any key on each syllable · ', h('span.tap-count.num', null, '0'), ' taps · Esc stops');
@@ -1983,35 +3052,39 @@ export default function create(state, app) {
     for (const b of speedBtns) b.classList.toggle('active', Number(b.dataset.rate) === speed);
   }
 
-  /** The cut-source chip, the Propose button's name, the suggestion and pending bars. */
+  /** The word-source chip, the Detect / Label button, the model's offer. */
   function updateSource() {
     const c = current();
-    const info = c ? alignInfo.get(c.json.id) : null;
+    const cid = c?.json.id;
+    const w = c ? wordState.get(cid) : null;
+    const segs = c ? segsOf(cid) : null;
     let low = 0;
-    if (info?.conf?.size) for (const w of geometry().words) if (isLowConf(info.conf.get(sliceKey(w)))) low++;
-    const aligning = alignJob?.kind === 'align' && alignJob.clipId === c?.json.id;
-    const st = c && info ? cutSourceState({ ...info, low, aligning: aligning && info.source !== 'aligner' }, c.json.transcript || '') : null;
+    const conf = c ? alignInfo.get(cid)?.conf : null;
+    if (conf?.size) for (const x of geometry().words) if (isLowConf(conf.get(sliceKey(x)))) low++;
+    const source = w?.source || c?.json.word_source || null;
+    const splits = segs && w && !w.refining ? segs.filter((s) => w.status.get(segKey(s))?.method === 'envelope' && boxSyllables(s.text) > 1).length : 0;
+    const st = c && segs ? wordSourceState({ source, fallbackReason: w?.fallbackReason, model: w?.model, backend: w?.backend, loading: !!w?.loading, low, envelopeSplits: splits }) : null;
     sourceChip.classList.toggle('hidden', !st);
     if (st) {
       sourceChip.textContent = st.text;
-      sourceChip.className = `chip cut-source${st.cls ? ` ${st.cls}` : ''}`;
+      sourceChip.className = `chip cut-source word-source${st.cls ? ` ${st.cls}` : ''}`;
       sourceChip.title = st.title;
-      sourceChip.dataset.source = info.source;
-      sourceChip.dataset.stale = String(st.stale);
+      sourceChip.dataset.source = source;
+      sourceChip.dataset.loading = String(!!w?.loading);
       sourceChip.dataset.low = String(low);
     }
-    const labels = c ? labelsOf(c.json).length : 0;
-    reproposeBtn.textContent = info?.source === 'aligner' || (info && labels) ? 'Re-align' : 'Propose cuts';
-    reproposeBtn.classList.toggle('attention', !!st?.stale);
-    reproposeBtn.disabled = !c || !!alignJob;
-    const busy = !!alignJob;
-    suggestBtn.classList.toggle('hidden', !c || !!labels || (suggestion?.clipId === c?.json.id));
-    suggestBtn.disabled = busy;
-    suggestBar.classList.toggle('hidden', !c || suggestion?.clipId !== c.json.id);
-    const pend = pending && c && pending.clipId === c.json.id;
-    pendingBar.classList.toggle('hidden', !pend);
-    if (pend) {
-      pendingBar.querySelector('.pending-text').textContent = `${pending.result.source === 'aligner' ? 'Aligned' : 'Proposed'} cuts are ready, but the clip changed while ${pending.result.source === 'aligner' ? 'aligning' : 'proposing'}${pending.transcript !== (c.json.transcript || '') ? ' (they follow the transcript as it was)' : ''}.`;
+    const busyHere = alignJob?.clipId === cid && alignJob?.kind === 'detect';
+    const left = segs ? segs.filter((s) => !s.skip && !cleanBoxText(s.text)).length : 0;
+    detectBtn.textContent = !segs?.length ? 'Detect words' : left ? `Label words (${left} left)` : 'Label words';
+    detectBtn.classList.toggle('primary', !segs?.length || left > 0);
+    detectBtn.classList.toggle('hidden', !!lab);
+    detectBtn.disabled = !c || busyHere || !!tap?.running || detectQueue.includes(cid);
+    redetectBtn.classList.toggle('hidden', !c || !segs?.length || !!lab);
+    redetectBtn.disabled = !c || !!alignJob;
+    const offer = c && w?.offer;
+    pendingBar.classList.toggle('hidden', !offer);
+    if (offer) {
+      pendingBar.querySelector('.pending-text').textContent = `The speech model found ${plural(offer.segments?.length || 0, 'word')} (the envelope found ${plural(segs?.length || 0, 'word')}), split differently. Use them (Alt+U)? What you typed goes into their boxes.`;
     }
   }
 
@@ -2033,6 +3106,18 @@ export default function create(state, app) {
     const fl = flats();
     const selId = selection?.type === 'syl' ? selection.id : null;
     const conf = alignInfo.get(json.id)?.conf;
+    // A word's problem (a digit, too short to split) shows on its own slices.
+    const segs = segsOf(json.id);
+    const errOf = new Map();
+    if (segs?.length) {
+      const ws = json.syllables.filter((x) => (x.kind ?? 'word') === 'word');
+      const own = assignToSegments(ws, segs);
+      ws.forEach((x, k) => {
+        const seg = own[k] >= 0 ? segs[own[k]] : null;
+        const st = seg ? statusOfSeg(json.id, seg) : null;
+        if (st?.status === 'error') errOf.set(x.id, { ...st.error, word: own[k] });
+      });
+    }
     let wordNo = 0;
     const rows = json.syllables.map((s, i) => {
       const region = s.kind === 'region';
@@ -2047,7 +3132,7 @@ export default function create(state, app) {
       });
       const label = region
         ? h('input.region-label', { type: 'text', value: s.label, spellcheck: false, dataset: { field: 'label', id: s.id, index: String(i), value: s.label }, onchange: (e) => renameRegion(i, e.target.value) })
-        : (s.label ? h('span.syl-label', null, s.label) : h('span.syl-label.warn-text', { title: 'More slices than transcript syllables' }, '?'));
+        : (s.label ? h('span.syl-label', null, s.label) : h('span.syl-label.warn-text', { title: 'More slices than syllables in the typed words (L opens the labeler)' }, '?'));
       const cf = region ? undefined : conf?.get(sliceKey(s));
       const low = isLowConf(cf);
       const confBadge = Number.isFinite(cf)
@@ -2062,13 +3147,18 @@ export default function create(state, app) {
         h('span.tick-val.num', { class: `tick-val num${st ? ' set' : ''}`, dataset: { st: String(st) }, title: st ? `${tickText(st)} st on top of the pitch target` : 'No ticks' }, tickText(st)),
         h('button.btn.small.ghost.tick-up', { title: 'One semitone up for every placement of this syllable (Alt+↑)', disabled: st >= TRANSPOSE_MAX_ST, onclick: () => tickSyllable(i, 1) }, '▲'));
       const anchorMs = Math.round((s.anchor - s.start) * 1000);
+      const err = errOf.get(s.id);
+      const errBadge = err ? h('button.link.small.seg-error', {
+        title: `Word ${err.word + 1}: ${err.message} (click to fix it in the labeler)`, dataset: { word: String(err.word) },
+        onclick: () => openLabeler(json.id, err.word),
+      }, ' ⚠') : null;
       const tr = h('tr', {
-        class: `${region ? 'region-row' : 'word-row'}${s.id === selId ? ' selected' : ''}`,
+        class: `${region ? 'region-row' : 'word-row'}${s.id === selId ? ' selected' : ''}${err ? ' seg-error-row' : ''}`,
         dataset: { id: s.id, index: String(i) },
         onclick: (e) => { if (e.target.closest('input, button')) return; select({ type: 'syl', id: s.id }); audition(i); },
       },
       h('td.num', null, region ? h('span.region-tag', null, 'R') : String(wordNo)),
-      h('td.label-cell', null, label, confBadge),
+      h('td.label-cell', null, label, confBadge, errBadge),
       h('td.num', null, fmt3(s.start)),
       h('td.num', null, fmt3(s.end)),
       h('td.num', null, `${Math.round((s.end - s.start) * 1000)} ms`),
@@ -2165,6 +3255,7 @@ export default function create(state, app) {
     const selId = selection?.type === 'syl' ? selection.id : null;
     const labels = g.labels;
     const fl = flats();
+    if (lab && lab.clipId === c.json.id) { drawWords(ctx, v, g); return; }
 
     // Word slice tints in the wave, and blocks in the slices lane.
     for (let k = 0; k < g.wordIdx.length; k++) {
@@ -2305,6 +3396,90 @@ export default function create(state, app) {
     }
   }
 
+  /** The words being labelled (with any edge drag applied). */
+  function labSegments() {
+    const segs = segsOf(lab?.clipId) || [];
+    const dg = drag;
+    if (dg?.type === 'segedge' && dg.moved) return moveSegmentEdge(segs, dg.index, dg.side, dg.t, { duration: durationOf(current()) });
+    return segs;
+  }
+
+  /** Labeler mode: a band per word over the wave, its text in the slices
+   *  lane, the syllable cuts inside it, and the current word's edges. */
+  function drawWords(ctx, v, g) {
+    const C = colors;
+    const L = v.layout;
+    const W = L.width, H = L.height;
+    const wy = L.wave.y, wh = L.wave.h;
+    const sl = L.lanes[0];
+    const cid = lab.clipId;
+    const segs = labSegments();
+    const cur = lab.index;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const x0 = v.timeToX(s.start), x1 = v.timeToX(s.end);
+      if (x1 < -2 || x0 > W + 2) continue;
+      const st = statusOfSeg(cid, s).status;
+      const col = i === cur ? C.accent : st === 'error' ? C.bad : st === 'unlabeled' ? C.warn : st === 'skipped' ? C.muted : C.clip;
+      ctx.fillStyle = col;
+      ctx.globalAlpha = i === cur ? 0.2 : st === 'skipped' ? 0.05 : 0.1;
+      ctx.fillRect(x0, wy, x1 - x0, wh);
+      ctx.globalAlpha = 1;
+      // The block in the slices lane: the typed word, else the guess (faint), else its number.
+      const y = sl.y + 3, hh = sl.h - 6, w = x1 - x0;
+      if (w < 2) continue;
+      ctx.fillStyle = C.panel2;
+      ctx.fillRect(x0 + 1, y, w - 2, hh);
+      ctx.fillStyle = col;
+      ctx.fillRect(x0 + 1, y, w - 2, i === cur ? 3 : 2);
+      if (i === cur) { ctx.strokeStyle = C.accent; ctx.lineWidth = 1.5; ctx.strokeRect(x0 + 1.75, y + 0.75, w - 3.5, hh - 1.5); }
+      const text = s.skip ? '–' : cleanBoxText(s.text);
+      const label = text || (s.guess ? `${s.guess}?` : '');
+      ctx.font = `${text ? 600 : 400} 12.5px ${C.font}`;
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = text ? (st === 'error' ? C.bad : C.text) : C.faint;
+      const maxW = w - 10;
+      if (maxW > 6) {
+        if (textWidth(ctx, label) <= maxW) ctx.fillText(label, x0 + 6, y + 17);
+        else ctx.fillText(label[0], x0 + 6, y + 17);
+      }
+      ctx.font = `10.5px ${C.mono}`;
+      ctx.fillStyle = C.faint;
+      const num = String(i + 1);
+      if (maxW > textWidth(ctx, num) + 2) ctx.fillText(num, x0 + 6, y + hh - 7);
+    }
+    // Syllable cuts inside the words (the slices the boxes made).
+    ctx.fillStyle = C.text;
+    ctx.globalAlpha = 0.45;
+    for (let k = 1; k < g.words.length; k++) {
+      const a = g.words[k - 1], b = g.words[k];
+      if (Math.abs(a.end - b.start) > 0.002) continue;
+      if (segs.some((s) => Math.abs(s.start - b.start) < 0.004 || Math.abs(s.end - a.end) < 0.004)) continue;
+      const x = v.crisp(v.timeToX(b.start), 1);
+      if (x < -2 || x > W + 2) continue;
+      ctx.fillRect(x - 0.5, wy + wh * 0.25, 1, wh * 0.5);
+    }
+    ctx.globalAlpha = 1;
+    // Every word edge; the current word's in the cursor colour with grips.
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      for (const side of ['start', 'end']) {
+        const x = v.timeToX(s[side]);
+        if (x < -6 || x > W + 6) continue;
+        const isCur = i === cur;
+        const lw = isCur ? 2 : 1;
+        ctx.fillStyle = isCur ? C.cursor : C.muted;
+        ctx.globalAlpha = isCur ? 1 : 0.6;
+        ctx.fillRect(v.crisp(x, lw) - lw / 2, wy, lw, H - wy);
+        ctx.globalAlpha = 1;
+        if (isCur) {
+          const gx = side === 'start' ? x : x - 6;
+          ctx.fillRect(gx, wy + wh / 2 - 9, 6, 18);
+        }
+      }
+    }
+  }
+
   function drawBlock(ctx, s, x0, x1, y, hh, selected, unlabeled, fl) {
     const C = colors;
     const w = x1 - x0;
@@ -2415,6 +3590,21 @@ export default function create(state, app) {
     const v = view, L = v.layout;
     const g = geometry();
     const syls = c.json.syllables;
+    if (lab && lab.clipId === c.json.id) {
+      if (p.area !== 'wave' && !(p.area === 'lane' && p.lane === 'slices')) return null;
+      const segs = segsOf(lab.clipId) || [];
+      let best = null, bd = HIT_PX + 1;
+      segs.forEach((s, i) => {
+        for (const side of ['start', 'end']) {
+          const dx = Math.abs(v.timeToX(s[side]) - p.x);
+          // The current word's edges win a tie with a neighbour's.
+          if (dx < bd || (dx === bd && i === lab.index)) { bd = dx; best = { type: 'segedge', index: i, side }; }
+        }
+      });
+      if (best && p.area === 'wave') return best;
+      const i = segs.findIndex((s) => p.time >= s.start && p.time < s.end);
+      return i >= 0 ? { type: 'seg', index: i } : null;
+    }
     if (p.area === 'wave') {
       const inKnobRow = p.y >= L.wave.y + 1 && p.y <= L.wave.y + KNOB + 5;
       let bestH = null, bh = HIT_PX + 1;
@@ -2457,7 +3647,7 @@ export default function create(state, app) {
     return null;
   }
 
-  const CURSORS = { x: 'pointer', handle: 'col-resize', anchor: 'ew-resize', redge: 'col-resize', wave: 'crosshair', slice: 'pointer', region: 'pointer' };
+  const CURSORS = { x: 'pointer', handle: 'col-resize', anchor: 'ew-resize', redge: 'col-resize', wave: 'crosshair', slice: 'pointer', region: 'pointer', segedge: 'col-resize', seg: 'pointer' };
 
   function onPointerDown(p) {
     if (p.button !== 0) return false;
@@ -2468,6 +3658,13 @@ export default function create(state, app) {
     const dur = durationOf(c);
     const g = geometry();
     const t = p.time;
+    if (hit.type === 'segedge') {
+      const s = segsOf(lab.clipId)[hit.index];
+      drag = { type: 'segedge', index: hit.index, side: hit.side, t: s[hit.side], t0: s[hit.side], grab: t - s[hit.side], moved: false };
+      view.setCursorStyle('grabbing');
+      return true;
+    }
+    if (hit.type === 'seg') { drag = { type: 'seg', index: hit.index }; view.setCursorStyle('pointer'); return true; }
     if (hit.type === 'x') drag = { type: 'x', handle: hit.handle };
     else if (hit.type === 'handle') {
       const hd = hit.handle;
@@ -2504,6 +3701,14 @@ export default function create(state, app) {
         updateTools();
         return;
       }
+      if (drag.type === 'segedge') {
+        drag.moved = true;
+        const { lo, hi } = edgeLimits(segsOf(lab?.clipId) || [], drag.index, drag.side, { duration: durationOf(current()) });
+        drag.t = Math.max(lo, Math.min(hi, p.time - drag.grab));
+        readout.textContent = `word ${drag.index + 1} ${drag.side} ${drag.t.toFixed(3)} s`;
+        view.invalidateStatic();
+        return;
+      }
       if (drag.type === 'handle' || drag.type === 'anchor' || drag.type === 'redge') {
         drag.moved = true;
         drag.t = Math.max(drag.min, Math.min(drag.max, p.time - drag.grab));
@@ -2530,6 +3735,12 @@ export default function create(state, app) {
     view.setCursorStyle(hover ? CURSORS[hover.type] : 'default');
     if (p.cancelled) { view.invalidate(); return; }
     switch (dg.type) {
+      case 'segedge':
+        if (dg.moved && Math.abs(dg.t - dg.t0) > 1e-6) moveSegEdge(dg.index, dg.side, dg.t);
+        else if (p.click) goTo(dg.index);
+        focusBox();
+        break;
+      case 'seg': if (p.click) goTo(dg.index); focusBox(); break;
       case 'x': if (p.click) mergeAt(dg.handle); break;
       case 'handle': if (dg.moved && Math.abs(dg.t - dg.t0) > 1e-6) moveHandle(dg.handle, dg.t); break;
       // A knob clicked without moving is a click on its slice: a short
@@ -2605,6 +3816,8 @@ export default function create(state, app) {
   }
 
   function onKey(e) {
+    // Typed before the labeler opened (just after Add clip): the first word, not hotkeys.
+    if (bufferKey(e)) return true;
     if (tap?.running) {
       if (e.key === 'Escape') { finishTap(); return true; }
       if (e.repeat || /^(Shift|Control|Alt|Meta|CapsLock|Tab|OS|Fn)$/.test(e.key) || e.ctrlKey || e.metaKey) return e.key === 'Tab';
@@ -2624,7 +3837,22 @@ export default function create(state, app) {
       else toast('Select a slice first (click it), then Alt+↑/↓ ticks it', 'warn');
       return true;
     }
+    if (e.altKey && !ctrl && altLabelerKey(e)) return true;
     if (e.altKey) return false;
+    // Labelling with the focus off the box (a click elsewhere, a toast): a
+    // letter goes into the box, never to a hotkey (t, l, f, a...). Space
+    // stays Replay; once a letter has refocused the box it types natively.
+    if (lab && !e.isComposing && k.length === 1 && k !== ' ' && el.isConnected) {
+      focusBox();
+      const a = labBox.selectionStart ?? labBox.value.length, b = labBox.selectionEnd ?? a;
+      labBox.setRangeText(k, a, b, 'end');
+      return true;
+    }
+    // Enter / Space on a focused button of the add panel, the model's offer or
+    // the words press it (the keyboard-only path: choose a file, Enter adds it).
+    if ((k === 'Enter' || k === ' ') && e.target?.closest?.('.clips-screen .add-panel, .clips-screen .pending-bar, .clips-screen .word-strip, .clips-screen .labeler')) return false;
+    if (lab && (k === 'Enter' || k === ' ')) { focusBox(); if (k === ' ') playSegment(lab.index); else labNextStep(); return true; }
+    if (lab && (k === 'Delete' || k === 'Backspace' || k === 'ArrowLeft' || k === 'ArrowRight')) { focusBox(); return true; }
     switch (k) {
       case 'Delete': case 'Backspace': deleteSelection(); return true;
       case ' ': {
@@ -2640,8 +3868,9 @@ export default function create(state, app) {
         else stepSelection(dir);
         return true;
       }
-      case 't': case 'T': startTap(); return true;
-      case 'a': case 'A': addRegion(); return true;
+      case 't': case 'T': if (!lab) startTap(); return true;
+      case 'a': case 'A': if (!lab) addRegion(); return true;
+      case 'l': case 'L': labelOrDetect(); return true;
       case 'Tab': switchClip(e.shiftKey ? -1 : 1); return true;
       case 'z': case 'Z': case 'f': case 'F': {
         const c = current();
@@ -2649,7 +3878,11 @@ export default function create(state, app) {
         return true;
       }
       case 'Escape':
-        if (alignJob) { cancelAlign(); return true; }
+        // Only a detection the user is waiting for (Detect again). Behind the
+        // envelope's words (a download, a new clip's words) the model goes
+        // on: its Cancel button stops it.
+        if (alignJob && alignJob.kind === 'detect' && !alignJob.behind) { cancelAlign(); return true; }
+        if (lab) { closeLabeler(); return true; }
         if (playing) stopPlayback();
         selection = null; range = null;
         view?.setSelection(null);
@@ -2662,15 +3895,14 @@ export default function create(state, app) {
 
   // ---- wiring -------------------------------------------------------------------
 
-  transcript.addEventListener('input', () => editTranscript(transcript.value));
-
   function onClips(detail) {
     const id = detail?.clipId;
     const c = id ? state.clipById(id) : null;
     // Someone else replaced this clip's json: the snapshots no longer apply.
     // Someone else replaced the json: its cuts are not the ones the
     // snapshots, hand cuts or cut-source note describe.
-    if (historyInvalidated(detail, c?.json, ownJson)) { histories.delete(id); handCuts.delete(id); alignInfo.delete(id); }
+    if (historyInvalidated(detail, c?.json, ownJson)) { histories.delete(id); alignInfo.delete(id); wordState.delete(id); if (lab?.clipId === id) lab = null; }
+    for (const k of [...wordState.keys()]) if (!state.clipById(k)) wordState.delete(k);
     if (!clipId || !state.clipById(clipId)) clipId = state.clips[0]?.json.id ?? null;
     colors = null;
     refreshSoon();
@@ -2685,7 +3917,7 @@ export default function create(state, app) {
       md.add(state.subscribe('clips', onClips));
       md.add(state.subscribe('loaded', () => {
         if (alignJob) cancelAlign();
-        histories.clear(); reviewedSlices.clear(); handCuts.clear(); alignInfo.clear(); pending = null; suggestion = null; ownJson = null;
+        histories.clear(); reviewedSlices.clear(); alignInfo.clear(); wordState.clear(); detectQueue.length = 0; lab = null; ownJson = null; typeAhead = null;
         selectClip(state.clips[0]?.json.id ?? null);
       }));
       md.add(state.subscribe('events', () => updatePlaced()));
@@ -2702,6 +3934,8 @@ export default function create(state, app) {
       setSpeed(speed);
     },
     unmount() {
+      if (lab) closeLabeler();
+      typeAhead = null;
       if (tap?.running) { tap.running = false; tap = null; }
       stopPlayback();
       drag = null;
@@ -2727,20 +3961,36 @@ export default function create(state, app) {
         tap: tap ? { running: tap.running, taps: tap.taps.slice(), t0: tap.t0, t1: tap.t1, from: tap.from, to: tap.to, rate: tap.rate } : null,
         playing: playing ? { kind: playing.kind, offset: playing.offset, end: playing.end, rate: playing.rate } : null,
         clock: () => clipTimeAt(),
-        hand: clipId ? handOf().map((x) => x.t) : [],
-        handAdded: clipId ? handOf().filter((x) => x.added).map((x) => x.t) : [],
         align: (() => {
           const info = clipId ? alignInfo.get(clipId) : null;
-          return info ? { ...info, conf: Object.fromEntries(info.conf || []) } : null;
+          return info ? { conf: Object.fromEntries(info.conf || []) } : null;
         })(),
-        alignJob: alignJob ? { kind: alignJob.kind, clipId: alignJob.clipId, progress: alignJob.progress } : null,
+        alignJob: alignJob ? { kind: alignJob.kind, clipId: alignJob.clipId, progress: alignJob.progress, behind: !!alignJob.behind } : null,
         alignLog: alignLog.slice(),
-        pending: pending ? { clipId: pending.clipId, source: pending.result.source, changed: pending.changed } : null,
-        suggestion: suggestion ? { ...suggestion } : null,
+        detectQueue: detectQueue.slice(),
+        labeler: lab ? { clipId: lab.clipId, index: lab.index, session: lab.session, box: labBox.value, focused: document.activeElement === labBox } : null,
+        typeAhead: typeAhead ? { clipId: typeAhead.clipId, keys: typeAhead.keys.slice() } : null,
+        segments: clipId ? (segsOf(clipId) || null)?.map((x) => ({ ...x, status: statusOfSeg(clipId, x).status, error: statusOfSeg(clipId, x).error })) ?? null : null,
+        words: (() => {
+          const w = clipId ? wordState.get(clipId) : null;
+          return w ? {
+            source: w.source, fallbackReason: w.fallbackReason, model: w.model, backend: w.backend, loading: w.loading,
+            draft: !!w.draft, touched: w.touched, offer: w.offer ? w.offer.segments?.length ?? 0 : null,
+            refining: w.refining, needsRefine: w.needsRefine.size, refineFailed: w.refineFailed ?? null,
+            methods: Object.fromEntries([...w.status].map(([k, x]) => [k, x.method])),
+          } : null;
+        })(),
+        refining,
+        labLog: labLog.slice(),
+        lastSegmentPlay,
       };
     },
     selectClip,
     parseNote,
+    /** Test hook (tools/e2e/clips.mjs): treat the clip as one whose builds are slow, so labeler changes are staged. */
+    _slowBuilds(id) { wordsOf(id).buildMs = 1e9; },
+    /** Test hook: how long (ms) a loaded model gets before a new clip shows the envelope's words. */
+    _raceMs(ms) { raceMs = ms; },
   };
 }
 

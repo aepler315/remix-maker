@@ -57,6 +57,19 @@ export function numberWords(n) {
 }
 
 /**
+ * The one message for a typed token with a digit in it: the aligner, the
+ * per-segment checks (speech/words.js boxProblem) and validateClip all use it.
+ * @param {string} word the typed token
+ * @returns {string} e.g. '"2": type numbers as words (for example "two")'
+ */
+export function numberMessage(word) {
+  const w = String(word);
+  const reading = /^[0-9]+$/.test(w) ? numberWords(Number(w)) : null;
+  const hint = reading ? ` (for example "${reading.join(' ').toLowerCase()}")` : '';
+  return `"${w}": type numbers as words${hint}`;
+}
+
+/**
  * The vocabulary's id lookup and conventions.
  * @param {Record<string, number>} vocab char -> id (a model's vocab.json)
  * @returns {{ id: (ch: string) => number|undefined, blank: number, separator: number|null,
@@ -107,9 +120,7 @@ export function buildTargets(words, vocab, { separator = true } = {}) {
       // A token is one unit to the slicer: "20" would get one slice where
       // "twenty" has two, and "2nd" / "70s" have no reliable reading. The
       // user types the number as the words (and syllables) they hear.
-      const reading = /^[0-9]+$/.test(word) ? numberWords(Number(word)) : null;
-      const hint = reading ? ` (for example "${reading.join(' ').toLowerCase()}")` : '';
-      throw new TranscriptError(`"${word}": type numbers as words${hint}`, { token: word, char: word.match(/[0-9]+/)[0], word: w });
+      throw new TranscriptError(numberMessage(word), { token: word, char: word.match(/[0-9]+/)[0], word: w });
     }
     const first = tokens.length;
     const units = [...word];
