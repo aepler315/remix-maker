@@ -7,9 +7,10 @@
 // the placement up or down a semitone (▲/▼, Alt+↑/↓) on top of whatever
 // pitch target is active and of the syllable's own default tick, which it
 // shows read-only beside the value. With a rest selected:
-// hard or soft, and Delete. With nothing selected it shows what Space would
+// hard or soft, and Delete. With nothing selected it shows what Enter would
 // do next. Built once; update() only rewrites values.
 
+import { noteLength, noteShort } from '../../../core/noteLength.js';
 import { h, fill } from '../../dom.js';
 import { formatPosition, stepLabel } from '../../../core/positions.js';
 import { midiName, nameToPc, keyPrefersFlats } from '../../../core/music.js';
@@ -25,8 +26,8 @@ const USED_LABEL = {
   'chord-fallback': 'chord (no melody note)', manual: 'manual', natural: 'natural',
 };
 // Short: the Length fact must fit the inspector at 1366 px (the tooltip has the full line).
-const END_LABEL = { next: 'to next', rest: 'to rest', 'hard-rest': 'cut by hard rest', natural: 'natural', 'section-end': 'natural (section end)', hold: 'held (H)' };
-const END_TITLE = { next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)', hold: 'held through the H steps (Hold wins)' };
+const END_LABEL = { next: 'to next', rest: 'to rest', 'hard-rest': 'cut by hard rest', natural: 'natural', 'section-end': 'natural (section end)', hold: 'held (H)', length: 'note length' };
+const END_TITLE = { length: 'ends at its note length', next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)', hold: 'held through the H steps (Hold wins)' };
 const MAX_WARNINGS = 2;
 
 function signed(x, digits = 1) {
@@ -82,6 +83,10 @@ export class Inspector {
     this.f.tickSylDown = sylBtn('in-tick-syl-down', '▼', -1, 'One semitone down for every placement of this syllable (Alt+Shift+↓)');
     this.f.tickSylUp = sylBtn('in-tick-syl-up', '▲', 1, 'One semitone up for every placement of this syllable (Alt+Shift+↑)');
 
+    this.f.note = h('output.in-note.num', null, '');
+    const noteBtn = (cls, text, dir, title) => h(`button.btn.small.${cls}`, { type: 'button', title, onclick: () => this.on.onNote?.(dir) }, text);
+    this.f.noteSlower = noteBtn('in-note-slower', '−', -1, 'Longer note: 16th to 8th (-)');
+    this.f.noteFaster = noteBtn('in-note-faster', '+', 1, 'Shorter note: 8th to 16th (+)');
     this.title = h('div.insp-title');
     this.facts = h('dl.insp-facts');
     this.warnings = h('ul.insp-warnings');
@@ -90,9 +95,11 @@ export class Inspector {
     this.placeForm = h('div.insp-form', null,
       field('Pitch', 'Pitch mode for this placement', this.f.pitch),
       field('Syllable', 'Swap the syllable', this.f.swap),
-      h('div.insp-pair', null, field('st', 'Semitones (Manual pitch mode)', this.f.semis), field('¢', 'Cents (Manual pitch mode)', this.f.cents)),
+      h('div.insp-row', null,
+        field('st', 'Semitones (Manual pitch mode)', this.f.semis), field('¢', 'Cents (Manual pitch mode)', this.f.cents),
+        field('Fill', 'Stretch fill %: the share of the slot the body fills', this.f.fill),
+        h('div.insp-field.insp-note', { title: 'Note length (+ shorter, - longer). Syllables right after it in the bar move with it' }, h('span', null, 'Note'), this.f.noteSlower, this.f.note, this.f.noteFaster)),
       field('Length', 'Length mode for this placement', this.f.length),
-      field('Fill %', 'Stretch fill: the share of the slot the body fills', this.f.fill),
       field('Formants', 'Formant preservation for this placement', this.f.formant));
     // In the head row, beside Delete, so a selection still fits the dock at 768 px.
     this.ticks = h('span.insp-ticks', { title: 'Semitone ticks: added on top of whatever pitch target is active (Alt+↑ / Alt+↓)' },
@@ -162,7 +169,7 @@ export class Inspector {
       const clip = loop?.activeClip;
       const ci = state.clips.findIndex((c) => c.json.id === clip);
       const n = state.clipById(clip)?.json.syllables?.length || 0;
-      fill(this.title, h('strong', null, syl ? syl.label : '—'), h('span.insp-kicker', null, 'next (Space)'));
+      fill(this.title, h('strong', null, syl ? syl.label : '—'), h('span.insp-kicker', null, 'next (Enter)'));
       let target = null;
       if (syl && song) {
         try {
@@ -246,6 +253,7 @@ export class Inspector {
     this.f.semis.title = manual ? 'Semitones added to the spoken pitch' : 'Set the pitch mode to Manual to use semitones and cents';
     this.f.cents.title = this.f.semis.title;
     this.el.classList.toggle('manual', manual);
+    this.f.note.textContent = noteShort(noteLength(state.project, event, { sections: state.sections, step: null }));
     if (document.activeElement !== this.f.length) this.f.length.value = o.length_mode ?? '';
     const ldef = state.project.defaults.length_mode === 'overlap' ? 'Overlap' : 'Stretch';
     this.f.length.options[0].textContent = `Def. ${ldef}`;

@@ -6,7 +6,7 @@
 // derived and can be rebuilt from song.json, the clip files and this.
 //
 // Event shapes:
-//   { type: 'place', voice, pos, syllable, override?, hold?, transpose_st? }
+//   { type: 'place', voice, pos, syllable, override?, hold?, len?, transpose_st? }
 //   { type: 'rest',  voice, pos, hard }
 // `hold` (optional, beats > 0) records explicit H presses after a placement
 // (owner decision "Hold wins", 2026-12-18): the syllable keeps sounding
@@ -15,6 +15,11 @@
 // there). It is relative to the event's own pos, so a drag or a propagated
 // copy keeps it; a grid remap scales it (remapEvent). An older reader that
 // does not know the field just plays natural length, as before.
+//
+// `len` (optional, beats > 0) is an explicit note length (owner decision
+// 2026-12-22, + / - in the editor): the syllable is fitted to end at pos + len,
+// or at the next event in its voice if that comes first. `hold` and `len` both
+// set where the syllable ends, so an event keeps one: `hold` when both appear.
 //
 // `transpose_st` (optional, place events only, a whole number of semitones,
 // owner decision 2026-12-18 "per-syllable semitone ticks"): the placement's
@@ -103,7 +108,9 @@ export function normalizeEvent(e) {
     out.syllable = String(e.syllable);
     if (e.override && typeof e.override === 'object' && Object.keys(e.override).length) out.override = { ...e.override };
     const hold = holdBeats(e.hold);
+    const len = holdBeats(e.len);
     if (hold > 0) out.hold = hold;
+    else if (len > 0) out.len = len;
     const tr = transposeSt(e.transpose_st);
     if (tr !== 0) out.transpose_st = tr;
   } else {
@@ -140,6 +147,11 @@ export function remapEvent(e, mapPos) {
   if (end !== null) {
     const h = holdBeats(canonicalPos(mapPos(end)) - out.pos);
     if (h > 0) out.hold = h; else delete out.hold;
+  }
+  const len = holdBeats(e.len);
+  if (len > 0) {
+    const l = holdBeats(canonicalPos(mapPos(canonicalPos(e.pos + len))) - out.pos);
+    if (l > 0) out.len = l; else delete out.len;
   }
   return out;
 }
@@ -258,6 +270,7 @@ export function validateProject(json) {
     if (!(Number.isInteger(e.voice) && e.voice >= 1)) errors.push(`event ${i}: voice must be an integer >= 1`);
     if (e.type === 'place' && !e.syllable) errors.push(`event ${i}: place without syllable`);
     if (e.hold !== undefined && (e.type !== 'place' || !(holdBeats(e.hold) > 0))) warnings.push(`event ${i}: hold ${JSON.stringify(e.hold)} ignored (a positive number of beats on a place event)`);
+    if (e.len !== undefined && (e.type !== 'place' || !(holdBeats(e.len) > 0))) warnings.push(`event ${i}: len ${JSON.stringify(e.len)} ignored (a positive number of beats on a place event)`);
     if (e.transpose_st !== undefined) {
       const t = e.transpose_st;
       if (e.type !== 'place') warnings.push(`event ${i}: transpose_st ignored (place events only)`);

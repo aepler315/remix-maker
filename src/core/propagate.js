@@ -325,6 +325,7 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
       const ev = { type: 'place', voice: e.voice, pos, syllable };
       if (e.override && Object.keys(e.override).length) ev.override = structuredClone(e.override);
       if (e.hold !== undefined) ev.hold = e.hold;
+      if (e.len !== undefined) ev.len = e.len;
       // A placement's own semitone ticks copy with it in both modes, like an
       // override (the syllable's default tick comes from the clip anyway).
       if (e.transpose_st !== undefined) ev.transpose_st = e.transpose_st;

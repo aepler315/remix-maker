@@ -23,6 +23,11 @@
 // boundary); an Overlap body sustains to at least the hold's end. Rests and
 // hard rests still cut it, as they cut any body. endReason 'hold'.
 //
+// Note length (owner decision, 2026-12-22): a placement with `len` is fitted,
+// in either length mode, to end at pos + len, shorter or longer than its
+// natural body. The next syllable in its voice still ends it if its audio
+// starts first, and rests cut it as usual. endReason 'length'.
+//
 // Note the spec's Core concepts table defines a slot anchor-to-anchor, but the
 // Length section (followed here) ends the body at the next syllable's audio
 // start, so the next lead-in is heard in full.
@@ -104,7 +109,7 @@ export function renderLengths(entry, sampleRate) {
  * PlanEntry (contract fields first, then extras):
  *   key ("voice@pos"), voice, pos, syllableId, clipId, section (index into song.sections, -1 with none),
  *   anchorTime, leadIn, naturalBody, lengthMode, bodyOut, stretch, audioStart, audioEnd,
- *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold'), fadeInMs, fadeOutMs,
+ *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold' | 'length'), fadeInMs, fadeOutMs,
  *   truncateAt, pitch (pitch.shift includes the semitone ticks; pitch.transposeSt = syllable default +
  *   placement tick, pitch.baseShift = the mode's own shift), formantPreserve, fill, warnings,
  *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
@@ -216,9 +221,11 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       warnings: [],
       missing,
       holdEnd: null,
+      lenEnd: null,
     };
-    const hb = holdBeats(e.hold);
+    const hb = holdBeats(e.hold), lb = holdBeats(e.len);
     if (hb > 0) entry.holdEnd = pos + hb;
+    else if (lb > 0) entry.lenEnd = pos + lb;
     meet[i] = entry.audioStart;
     entryAt[i] = plan.length;
     plan.push(entry);
@@ -243,7 +250,13 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       if (entry.missing) continue;
 
       const hEnd = entry.holdEnd;
-      if (entry.lengthMode === 'stretch') {
+      if (entry.lenEnd !== null) {
+        const j = k + 1 < list.length ? list[k + 1] : -1;
+        const T = g.timeAt(entry.lenEnd);
+        if (j >= 0 && (events[j].pos <= entry.lenEnd + 1e-6 || meet[j] <= T + T_EPS)) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
+        else { fitHold(entry, T); entry.endReason = 'length'; }
+        if (nextRest >= 0) restCeiling(entry, time[nextRest], events[nextRest].hard);
+      } else if (entry.lengthMode === 'stretch') {
         const j = k + 1 < list.length ? list[k + 1] : -1;
         if (j >= 0 && sec[j] === sec[i]) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
         // Hold wins: the next event in a later section, reached by the hold, is met as in-section.

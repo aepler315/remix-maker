@@ -165,7 +165,13 @@
 .insp-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 8px; margin-top: 1px; }
 .insp-field { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px; color: var(--muted); min-width: 0; }
 .editor-screen .insp-field select, .editor-screen .insp-field input { width: 100%; min-width: 0; height: 24px; padding: 1px 4px; font-size: 12px; color: var(--text); }
-.insp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; min-width: 0; }
+.insp-row { grid-column: 1 / -1; display: flex; gap: 8px; min-width: 0; }
+.insp-row label.insp-field { flex: 1 1 0; gap: 4px; }
+.insp-row .insp-field input { appearance: textfield; -moz-appearance: textfield; padding: 1px 3px; }
+.insp-row .insp-field input::-webkit-inner-spin-button { display: none; }
+.insp-field.insp-note { display: flex; gap: 4px; flex: none; }
+.insp-note .in-note { min-width: 30px; text-align: center; color: var(--text); white-space: nowrap; }
+.editor-screen .insp-note .btn.small { padding: 0 6px; }
 .ed-inspector:not(.manual) .in-semis, .ed-inspector:not(.manual) .in-cents { opacity: .55; }
 .ed-fit { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); white-space: nowrap; }
 .ed-fit:empty { display: none; }

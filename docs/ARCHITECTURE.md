@@ -214,6 +214,7 @@ Extras: `song`, `clips`, `melody.confidence_threshold`, override `cents`/`fill`/
 
 - `melody.source` is `"midi"`, `"detected"` or `null`. A new project starts with `null` (None).
 - `defaults.semitones` and `defaults.cents` (default 0) are the Manual default offset that Setup writes. They are used only when the effective pitch mode is Manual, and a placement's own `override.semitones`/`cents` wins. Every newly saved file carries them. `parseProject` replaces a non-numeric value with 0 and reports a warning; `validateProject` warns too.
+- `len` (optional, place events only, beats > 0) is an explicit note length (owner decision 2026-12-22): the body is fitted to end at `pos + len` in either length mode (`endReason: 'length'`), or at the next event in its voice if that comes first. It moves, remaps and copies like `hold`; an event keeps only one of them, `hold` when both appear. `src/core/noteLength.js` holds the note values and the edit (`noteLength`, `nextNoteLength`, `setNoteLength`).
 - `hold` (optional, place events only, beats > 0, relative to `pos`) records explicit H presses after the placement (owner decision "Hold wins"): the syllable keeps sounding to `pos + hold`. It travels with its event through drags, copies and propagation, and a grid remap scales it (`remapEvent`). An invalid `hold` drops the field, never the event.
 - Mix levels (`song_gain_db`, `vocal_gain_db`, `duck_db`) are finite numbers. `parseProject` replaces a null, string or non-finite level with its default and reports it through its `warnings` option; the shell passes that option when it opens a project, so the repair shows as a warning toast.
 - `pitch_mode` is one of `chord`, `keysnap`, `melody`, `manual`, `natural`. `length_mode` is `stretch` or `overlap`.
@@ -273,7 +274,7 @@ new PlacementLoop({ project, clips /* clip json objects in order */, grid /* Bea
 .effectiveStep -> step * (triplet ? 2/3 : 1)
 .pointerSyllable(clipId = active) -> syllable object
 // Actions. Each returns a Change: { added: Event[], removed: Event[], audition: Event|null, message: string|null }
-.placeNext({ opposite = false })   // Space; Shift+Space toggles opposite length mode
+.placeNext({ opposite = false })   // Enter; Shift+Enter toggles opposite length mode
 .repeat({ opposite = false })      // R
 .rest({ hard = false })            // X; Shift+X sets hard: true
 .fullStop()                        // Ctrl+Shift+X: a hard rest on every voice in use (and the active voice) at the cursor
@@ -318,7 +319,7 @@ PlanEntry {
   stretch,               // bodyOut / naturalBody
   audioStart,            // anchorTime - leadIn   (may be < 0: export pads)
   audioEnd,              // anchorTime + bodyOut (+ crossfade tail when ending at a next syllable)
-  endReason,             // 'next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold'
+  endReason,             // 'next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold' | 'length'
   fadeInMs, fadeOutMs,   // boundary fades (slice fades; 10 ms when meeting a neighbour)
   truncateAt,            // for overlap syllables cut by a hard rest: song time, else null
   pitch: PitchTarget,    // from pitchTarget.js, with the event's transpose_st passed in: pitch.shift includes the ticks

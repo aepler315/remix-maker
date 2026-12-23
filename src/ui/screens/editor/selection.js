@@ -72,6 +72,9 @@ export function followSelection(sel, change) {
   // spot is the restored neighbour only if a match elsewhere exists too: a
   // move's undo puts both back, and the selection is the one that moved.
   const cands = added.filter(same);
+  // An in-place edit that also moved others (a note length change): as many of
+  // this syllable went as came, more than one, and one is still here.
+  if (cands.length > 1 && removed.filter(same).length === cands.length && cands.some((e) => at(e, sel.voice, sel.pos))) return sel;
   const away = cands.filter((e) => !at(e, sel.voice, sel.pos));
   const pool = away.length && cands.length > 1 ? away : cands;
   let best = null, bestD = Infinity;
@@ -113,7 +116,7 @@ export const MELODY_TITLE = {
 export const MELODY_BUTTON = { midi: 'Melody (MIDI)', detected: 'Melody (rough)', none: 'Melody (none)' };
 
 /**
- * The pitchTarget() arguments for the inspector's "next (Space)" preview:
+ * The pitchTarget() arguments for the inspector's "next (Enter)" preview:
  * the project is passed so a null melodyNotes resolves the way the plan does
  * (no notes unless the source is "detected").
  */

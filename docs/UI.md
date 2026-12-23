@@ -52,10 +52,10 @@ Audio first (owner decision 2026-12-18, "Words first": "Make it just detect word
 - **Then Clips.** The first time a clip is shown in Clips, its words are found and the labeler opens by itself (`autoDetect`). With several clips, each is detected when it is first selected.
 - **Before the words are typed,** every screen still works, with no error:
   - Setup shows the clip card with 0 syllables.
-  - The Editor places nothing on Space, R or S, and says why.
+  - The Editor places nothing on Enter, R or S, and says why.
   - Mix and export render a silent vocal line ('no placements: the vocal line is silent').
   - The project saves, reopens and exports as a zip with the clip unlabelled.
-  - Setup (the button 'Label words' and 'No words yet: label this clip in the Clips tab (its words are found for you to type)'), the Editor (tray, inspector, and the status line on Space, R or S) and Mix (the export note and the empty-export toast, while nothing is placed) point to labelling in Clips for any clip with no syllables, including one whose words were found but not typed. They all test the same thing: the clip has no syllables. `tools/e2e/shell.mjs` asserts the Setup card, the tray, the status line, the inspector and the Mix export note as served, both on the new clip and once its words are found but not typed; it does not check the toast.
+  - Setup (the button 'Label words' and 'No words yet: label this clip in the Clips tab (its words are found for you to type)'), the Editor (tray, inspector, and the status line on Enter, R or S) and Mix (the export note and the empty-export toast, while nothing is placed) point to labelling in Clips for any clip with no syllables, including one whose words were found but not typed. They all test the same thing: the clip has no syllables. `tools/e2e/shell.mjs` asserts the Setup card, the tray, the status line, the inspector and the Mix export note as served, both on the new clip and once its words are found but not typed; it does not check the toast.
 
 ### Song screen (`grid`)
 
@@ -137,12 +137,15 @@ Audio first (owner decision 2026-12-18, "Words first": "Make it just detect word
 
 ## Keyboard (editor)
 
-All of these come from the spec, except the semitone ticks (owner decision 2026-12-18). The shell routes keys to the active screen. Inputs, textareas and contenteditable elements keep their own keys.
+All of these come from the spec, except the semitone ticks (owner decision 2026-12-18) and Space, Enter, + and - (owner decision 2026-12-22: Space plays, note lengths work as in Guitar Pro). The shell routes keys to the active screen. Inputs, textareas and contenteditable elements keep their own keys.
 
 | Key | Action |
 | --- | --- |
-| Space | Place next (`act('placeNext')`) |
-| Shift+Space | Place next with the opposite length mode |
+| Space | Play from the cursor / stop (the cursor stays) |
+| Shift+Space | Play / stop the visible two sections |
+| Enter | Place next (`act('placeNext')`) |
+| Shift+Enter | Place next with the opposite length mode |
+| `+` / `-` | One note value shorter / longer (8th ↔ 16th) on the selected placement, else the one at the cursor in the active voice, else the step. Events directly after it in the same voice and bar move with its end; a longer note that would push past the bar line is refused |
 | R / Shift+R | Repeat previous / with the opposite length mode |
 | X | Rest |
 | Shift+X | Hard rest |
@@ -156,7 +159,6 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 | Tab / Shift+Tab | Next / previous clip |
 | 1–9 | Active voice (Alt+1–9 for voices 10–18; the voice field accepts any number) |
 | P | Play from one bar before the cursor |
-| Enter | Play / stop the visible two sections |
 | Esc | Leave beat zoom |
 | ← / → | Move the cursor by one step, or nudge the selected placement |
 | Alt+↑ / Alt+↓ | Semitone tick up / down on the selected placement |
@@ -167,7 +169,8 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 
 Mouse:
 
-- Click a beat line to zoom to that beat. In zoom, the scroll wheel changes the subdivision and a click selects a subdivision line.
+- Click anywhere (a beat line, a lane, the header) to move the cursor there; while playing, playback jumps to it. Clicking a block selects it and moves the cursor to it, without a jump.
+- Double-click a beat line to zoom to that beat. In zoom, the scroll wheel changes the subdivision and a click selects a subdivision line.
 - Alt+drag places freely at sample resolution.
 - Click a block to select it. Drag it to move it. Click the tray to pick a syllable.
 

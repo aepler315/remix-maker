@@ -234,11 +234,11 @@ try {
         else c.eq([card.btn, card.line], ['Edit slices', 'No transcript'], `${when}: Setup's clip card, as setup.js has no label hint yet`);
       }
       if (scr === 'editor') {
-        // The status line is drawn on the next frame: blank it, press Space, wait for this press's text.
+        // The status line is drawn on the next frame: blank it, press Enter, wait for this press's text.
         await page.evaluate(() => { document.activeElement?.blur(); document.querySelector('.ed-status').textContent = ''; });
-        await page.keyboard.press('Space');
+        await page.keyboard.press('Enter');
         await page.waitForFunction(() => document.querySelector('.ed-status')?.textContent, null, { timeout: 3000 }).catch(() => {});
-        c.eq(await t.app(({ state }) => state.project.events.length), 0, `${when}: Space on an unlabelled clip places nothing`);
+        c.eq(await t.app(({ state }) => state.project.events.length), 0, `${when}: Enter on an unlabelled clip places nothing`);
         const ed = await page.evaluate(() => ({
           tray: document.querySelector('.tray-clip .tray-phrases')?.textContent.trim() ?? null,
           status: document.querySelector('.ed-status')?.textContent ?? '',
@@ -247,7 +247,7 @@ try {
         seen.editor = ed;
         if (landed.trayHint) c.eq(ed.tray, 'No words yet: label this clip in the Clips tab', `${when}: the Editor tray points to labelling in Clips`);
         else c.ok(/^No syllables yet/.test(ed.tray || ''), `${when}: the Editor tray says the clip has no syllables (${ed.tray})`);
-        if (landed.statusHint) c.eq(ed.status, 'c1 has no words yet: label it in the Clips tab', `${when}: Space says to label the clip in Clips`);
+        if (landed.statusHint) c.eq(ed.status, 'c1 has no words yet: label it in the Clips tab', `${when}: Enter says to label the clip in Clips`);
         else c.ok(/No syllables/.test(ed.status), `${when}: Space says why nothing was placed (${ed.status})`);
         if (landed.inspectorHint) c.eq(ed.clip, 'c1 · no words yet: label it in Clips', `${when}: the inspector points to labelling in Clips`);
       }
@@ -687,8 +687,8 @@ try {
       if (hang) window.__app.state.services.store.save = () => new Promise(() => {});
       document.activeElement?.blur();
     }, run === 0);
-    await page.keyboard.press('Space');
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
     const placed = await t.app(({ state }) => ({ events: state.project.events, dirty: state.dirty }));
     c.eq([placed.events.length, placed.dirty], [n0 + 2, true], `run ${run}: two placements, unsaved`);
     await reloadApp();

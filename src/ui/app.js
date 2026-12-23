@@ -265,7 +265,7 @@ class App {
       e.preventDefault();
       e.stopPropagation();
       // A focused button activates on Space/Enter keyup; the screen already
-      // used the key (Space places a syllable), so the click must not follow.
+      // used the key (Enter places a syllable), so the click must not follow.
       if (t?.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) {
         const swallow = (u) => { if (u.key === e.key) { u.preventDefault(); } window.removeEventListener('keyup', swallow, true); };
         window.addEventListener('keyup', swallow, true);

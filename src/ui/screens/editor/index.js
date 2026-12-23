@@ -11,7 +11,7 @@
 //             jump to a section and show it first.
 //   song      the whole song (Z toggles).
 //   beat      one beat either side of beat ui.zoomK with subdivision lines
-//             (click a beat line). The wheel walks the subdivision ladder, a
+//             (double-click a beat line). The wheel walks the subdivision ladder, a
 //             click selects a line, the numeric field takes an offset, and
 //             Esc returns to the two-section view. When a loop action takes
 //             the cursor out of the window, the zoom moves to the cursor's beat.
@@ -33,8 +33,9 @@
 // optional transport) and state.edit (block drags, nudges, deletes, swaps,
 // overrides, propagation: one undo step each). Nothing draws synchronously
 // in a key handler: the timeline and the DOM readouts update in the next
-// animation frame, so held Space costs one plan build and one frame per key.
+// animation frame, so held Enter costs one plan build and one frame per key.
 
+import { noteLength, nextNoteLength, setNoteLength, noteName } from '../../../core/noteLength.js';
 import { h, fill, Disposer, rafThrottle, toast, fmtTime, loadCss } from '../../dom.js';
 import { TimelineView } from '../../canvas/timeline.js';
 import { peaksOf } from '../../canvas/peaks.js';
@@ -141,7 +142,7 @@ export default function create(state, app) {
   voiceInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') voiceInput.blur(); });
   const copyBtn = btn('.small.ed-copy', 'Copy section…', 'Copy another section into the cursor’s section (Blank / Copy rhythm / Copy exactly)', () => openPropagation(cursorSection(), { manual: true }));
   const melodyBtn = btn('.small.ed-melody', 'Melody', 'Show the melody notes over the waveform (read-only)', () => setOverlay(!ui.overlay));
-  const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Enter')], 'Play / stop the two visible sections (Enter)', () => playVisible());
+  const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Space')], 'Play from the cursor / stop (Space). Shift+Space plays the two visible sections', (e) => (e.shiftKey ? playVisible() : playCursor()));
   const fitChip = h('span.ed-fit.num', { 'aria-live': 'polite' });
   const ctxBtn = btn('.small.ed-ctx', ['From bar before ', kbd('P')], 'Play from one bar before the cursor (P)', () => playContext());
 
@@ -184,7 +185,7 @@ export default function create(state, app) {
 
   // Action bar: Place, Repeat and Rest are the three largest buttons on screen.
   const big = (cls, label, key, title, fn) => h(`button.btn.ed-big${cls}`, { type: 'button', title, onclick: (e) => fn(e) }, h('span.big-label', null, label), kbd(key));
-  const placeBtn = big('.place', 'Place next', 'Space', 'Place the pointer syllable at the cursor (Space; Shift+Space: opposite length mode)', (e) => doAct('placeNext', { opposite: e.shiftKey }));
+  const placeBtn = big('.place', 'Place next', 'Enter', 'Place the pointer syllable at the cursor (Enter; Shift+Enter: opposite length mode)', (e) => doAct('placeNext', { opposite: e.shiftKey }));
   const repeatBtn = big('.repeat', 'Repeat', 'R', 'Place the last-used syllable again (R; Shift+R: opposite length mode)', (e) => doAct('repeat', { opposite: e.shiftKey }));
   const restBtn = big('.rest', 'Rest', 'X', 'Silence: ends the previous slot (X; Shift+X: hard rest)', (e) => doAct('rest', { hard: e.shiftKey }));
   const undoBtn = btn('.small.ed-undo', 'Undo', 'Undo (Ctrl+Z or Backspace)', () => doAct('undo'));
@@ -212,6 +213,7 @@ export default function create(state, app) {
     onDeselect: () => select(null),
     onTick: (delta) => tickSelected(delta),
     onSylTick: (delta) => tickSyllableDefault(delta),
+    onNote: (dir) => changeNote(dir),
   });
   const dock = h('footer.ed-dock', null, actions, tray.el, inspector.el);
 
@@ -403,7 +405,7 @@ export default function create(state, app) {
   function drawDynamic(ctx, v) {
     if (!state.isOpen || !state.loop) return;
     const L = loop();
-    // Next-up chip beside the cursor in the active lane: what Space would place.
+    // Next-up chip beside the cursor in the active lane: what Enter would place.
     const lane = ui.laneMap.get(L.activeVoice);
     if (lane && lane.h >= 16 && !ui.drag?.moved) {
       const x = v.posToX(L.cursor);
@@ -825,6 +827,38 @@ export default function create(state, app) {
     return change;
   }
 
+  /**
+   * + (dir 1, shorter) / - (dir -1, longer): the note length of the selected
+   * placement, else of the one at the cursor in the active voice. On an empty
+   * position they change the step, the length of the next note entered.
+   */
+  function changeNote(dir) {
+    const L = loop();
+    if (!L) return;
+    if (!ui.sel) {
+      const here = findEvent(state.project, L.activeVoice, L.cursor);
+      if (here) select(here);
+    }
+    const ev = selectedEvent();
+    if (!ev) {
+      doAct(dir > 0 ? 'halveStep' : 'doubleStep');
+      setStatus(`Step: ${noteName(L.effectiveStep)}`);
+      return;
+    }
+    if (ev.type !== 'place') { setStatus('A rest lasts until the next syllable: it has no length to change'); return; }
+    const opts = { grid: state.grid, sections: sections(), step: L.effectiveStep };
+    const to = nextNoteLength(noteLength(state.project, ev, opts), dir);
+    if (to == null) { setStatus(`${labelOf(ev.syllable)} is already at the ${dir > 0 ? 'shortest' : 'longest'} note length`); return; }
+    // A refused length changes nothing, so try it on a copy: no empty undo step.
+    const copy = { ...state.project, events: state.project.events.map((e) => ({ ...e })) };
+    const dry = setNoteLength(copy, findEvent(copy, ev.voice, ev.pos), to, opts);
+    if (!dry.ok) { setStatus(dry.message); return; }
+    editSelected('note length', (e, project) => { setNoteLength(project, e, to, opts); });
+    setStatus(`${labelOf(ev.syllable)}: ${noteName(to)}${dry.moved ? ` · ${dry.moved} after it in the bar moved` : ''}`);
+    const now = selectedEvent();
+    if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+  }
+
   function setRestHard(hard) {
     const ev = selectedEvent();
     if (!ev || ev.type !== 'rest' || ev.hard === hard) return;
@@ -976,8 +1010,8 @@ export default function create(state, app) {
     hideTip();
     if (p.area === 'header') {
       const c = p.chip;
-      if (c) { goToSection(c.index); return true; }
-      return false;
+      if (c) { goToSection(c.index); ui.chipPress = true; seekIfPlaying(); }
+      return true;
     }
     if (p.area === 'lane') {
       const hit = blocks.hit(p.x, p.y);
@@ -1002,9 +1036,12 @@ export default function create(state, app) {
       doAct('setCursor', freePos(p.time));
       return true;
     }
+    // One click on a beat line moves the cursor there (onUp); a second one zooms in.
     if (ui.mode !== 'beat' && p.area === 'wave') {
-      const b = p.beat;
-      if (b) { select(null); zoomBeat(b.index); return true; }
+      const b = p.beat, last = ui.beatClick;
+      const now = performance.now();
+      ui.beatClick = b ? { index: b.index, at: now } : null;
+      if (b && last?.index === b.index && now - last.at < 400) { ui.beatClick = null; select(null); zoomBeat(b.index); return true; }
     }
     // Claimed: a click sets the cursor on release (no panning on the primary button).
     return true;
@@ -1033,7 +1070,7 @@ export default function create(state, app) {
       view.setCursorStyle(hit ? 'grab' : 'crosshair');
     } else {
       hideTip();
-      view.setCursorStyle(p.area === 'wave' && ui.mode !== 'beat' && p.beat ? 'zoom-in' : p.area === 'header' && p.chip ? 'pointer' : 'crosshair');
+      view.setCursorStyle(p.area === 'header' && p.chip ? 'pointer' : 'crosshair');
     }
   }
 
@@ -1042,15 +1079,22 @@ export default function create(state, app) {
     if (g) {
       ui.drag = null;
       if (g.moved && !p.cancelled) moveSelected(g.newPos, g.newVoice);
+      else if (!p.cancelled) {
+        // A clicked block takes the cursor, so Space plays from it and Enter replaces it.
+        if (g.voice !== loop().activeVoice) doAct('setVoice', g.voice);
+        doAct('setCursor', g.pos);
+      }
       view.invalidate();
       return;
     }
-    if (ui.free) { ui.free = false; return; }
-    if (!p.click || !p.claimed || p.area === 'header' || !Number.isFinite(p.pos)) return;
+    if (ui.chipPress) { ui.chipPress = false; return; }
+    if (ui.free) { ui.free = false; seekIfPlaying(); return; }
+    if (!p.click || !p.claimed || !Number.isFinite(p.pos)) return;
     select(null);
     if (p.area === 'lane' && p.lane != null && p.lane !== loop().activeVoice) doAct('setVoice', p.lane);
-    const pos = ui.mode === 'beat' && p.sub ? p.sub.pos : snapTo(p.pos, snapUnit());
+    const pos = ui.mode === 'beat' && p.sub ? p.sub.pos : p.area === 'wave' && p.beat ? p.beat.index : snapTo(p.pos, snapUnit());
     doAct('setCursor', canonicalPos(pos));
+    seekIfPlaying();
   }
 
   function onWheel(p, e) {
@@ -1147,10 +1191,10 @@ export default function create(state, app) {
       readMs.textContent = r.ms;
       subLess.disabled = ui.sub <= 2;
     } else if (ui.mode === 'song') {
-      hintBox.textContent = 'Whole song · click a section chip to open it · click a beat line to zoom to it · Z returns to two sections';
+      hintBox.textContent = 'Whole song · click a section chip to open it · click anywhere to move the cursor · double-click a beat line to zoom to it · Z returns to two sections';
     } else {
       const s = sections();
-      hintBox.textContent = `${s.length} sections · click a beat line to zoom in to it · click elsewhere to move the cursor · Alt+drag: a free position · drag a block to move it`;
+      hintBox.textContent = `${s.length} sections · click anywhere to move the cursor · Space plays from it · + / − note length · double-click a beat line to zoom in · Alt+drag: a free position · drag a block to move it`;
     }
   }
 
@@ -1227,6 +1271,24 @@ export default function create(state, app) {
     try { tr.play({ from, to }); } catch (e) { console.warn('play failed:', e); }
   }
 
+  /** Space: play from the cursor to the end of the song, or stop. The cursor stays put. */
+  function playCursor() {
+    const tr = state.services.transport;
+    if (!tr || !state.grid || !state.loop) return;
+    if (tr.playing) { tr.stop(); return; }
+    playFromCursor(tr);
+  }
+
+  function playFromCursor(tr) {
+    try { tr.play({ from: Math.max(0, state.grid.timeAt(state.loop.cursor)) }); } catch (e) { console.warn('play failed:', e); }
+  }
+
+  /** A new cursor picked with the mouse while playing: playback jumps there. */
+  function seekIfPlaying() {
+    const tr = state.services.transport;
+    if (tr?.playing) playFromCursor(tr);
+  }
+
   function playContext() {
     const tr = state.services.transport;
     if (!tr || !state.loop) return;
@@ -1280,8 +1342,11 @@ export default function create(state, app) {
     const ctrl = e.ctrlKey || e.metaKey, shift = e.shiftKey, alt = e.altKey;
     const c = e.code;
     const plain = !ctrl && !alt;
+    // By character, so every keyboard layout and the numpad work; = is the unshifted +.
+    if (plain && (e.key === '+' || e.key === '=' || c === 'NumpadAdd')) { changeNote(+1); return true; }
+    if (plain && (e.key === '-' || c === 'NumpadSubtract')) { changeNote(-1); return true; }
     switch (c) {
-      case 'Space': if (!plain) return false; doAct('placeNext', { opposite: shift }); return true;
+      case 'Space': if (!plain) return false; if (!e.repeat) { if (shift) playVisible(); else playCursor(); } return true;
       case 'KeyR': if (!plain) return false; doAct('repeat', { opposite: shift }); return true;
       case 'KeyX':
         if (alt) return false;
@@ -1303,7 +1368,7 @@ export default function create(state, app) {
       case 'KeyT': if (!plain) return false; if (!e.repeat) doAct('toggleTriplet'); return true;
       case 'Tab': if (ctrl || alt) return false; if (!e.repeat) doAct('switchClip', shift ? -1 : 1); return true;
       case 'KeyP': if (!plain) return false; if (!e.repeat) playContext(); return true;
-      case 'Enter': case 'NumpadEnter': if (!plain) return false; if (!e.repeat) playVisible(); return true;
+      case 'Enter': case 'NumpadEnter': if (!plain) return false; doAct('placeNext', { opposite: shift }); return true;
       case 'Escape':
         if (leaveBeatZoom()) return true;
         if (ui.sel) { select(null); return true; }

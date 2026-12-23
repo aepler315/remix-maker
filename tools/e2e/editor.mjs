@@ -37,7 +37,7 @@
 //     mode, rests and no selection ignored, the inspector at 1366×768
 //     (`--only=ticks` runs just this part);
 //   - screenshots at 1920×1080 and 1366×768 (out/e2e/editor-*.png) with
-//     layout checks; key-to-frame latency and held Space (synthetic auto-repeat
+//     layout checks; key-to-frame latency and held Enter (synthetic auto-repeat
 //     at 30 Hz with ~100 blocks on screen).
 //   node tools/e2e/editor.mjs [--headed]
 import fs from 'node:fs';
@@ -175,8 +175,8 @@ async function main() {
   c.ok(dom0.largest.slice(0, 3).every((cls) => /ed-big/.test(cls)), `Place, Repeat and Rest are the three largest buttons (${dom0.largest.join(' | ')})`);
 
   // ---- 2. place all 8 syllables with Space --------------------------------------------------
-  console.log('Space × 8');
-  for (let i = 0; i < 8; i++) await t.page.keyboard.press('Space');
+  console.log('Enter × 8');
+  for (let i = 0; i < 8; i++) await t.page.keyboard.press('Enter');
   await frames(2);
   let s = await snap();
   c.eq(s.events.map((e) => [e.type, e.voice, e.pos, e.syllable]),
@@ -184,7 +184,7 @@ async function main() {
   c.eq(s.cursor, 8, 'cursor advanced to beat 8');
   if (hasTransport) {
     const aud = await t.page.evaluate(() => window.__tr.audition.slice());
-    c.eq(aud, ['1@0', '1@1', '1@2', '1@3', '1@4', '1@5', '1@6', '1@7'], 'each Space auditions what it placed (transport.audition)');
+    c.eq(aud, ['1@0', '1@1', '1@2', '1@3', '1@4', '1@5', '1@6', '1@7'], 'each Enter auditions what it placed (transport.audition)');
   } else console.log('  (no transport service: auditions not checked)');
   c.eq(s.pointers.c1, 0, 'pointer wrapped to the first syllable');
   d = await dbg();
@@ -226,6 +226,57 @@ async function main() {
     c.ok(f.state === 'done' && f.fitted === 8 && f.text === 'Fitted 8/8' && f.pendingDrawn === 0, `once rendered: "${f.text}", no pending blocks (${seen.at(-1)})`);
     c.eq(await t.page.evaluate(() => document.querySelector('.ed-fit').textContent), 'Fitted 8/8', 'the top bar shows the fitting status');
   } else console.log('  (no renderer: fitting status not checked)');
+
+  // ---- 2b. playback cursor, Space, + and - ----------------------------------------------------
+  console.log('playback cursor and note lengths');
+  {
+    const start = await snap();
+    const wp = await pointAt(5, 'wave');
+    await t.page.mouse.click(wp.x, wp.y);
+    await frames(2);
+    c.ok((await snap()).cursor === 5 && (await dbg()).mode === 'sections', 'one click on a beat line moves the cursor there and does not zoom');
+    await t.page.waitForTimeout(450);
+    if (hasTransport) {
+      const playing = () => t.app(({ state }) => state.services.transport.playing);
+      const at = (b) => t.app(({ state }, x) => state.grid.timeAt(x), b);
+      await press('Space');
+      c.ok(await playing() && near((await t.page.evaluate(() => window.__tr.play.at(-1))).from, await at(5), 1e-6), 'Space plays from the cursor');
+      const w2 = await pointAt(11, 'wave');
+      await t.page.mouse.click(w2.x, w2.y);
+      await frames(2);
+      c.ok(await playing() && near((await t.page.evaluate(() => window.__tr.play.at(-1))).from, await at(11), 1e-6), 'clicking while playing jumps playback there');
+      await press('Space');
+      c.ok(!(await playing()) && (await snap()).cursor === 11, 'Space again stops and keeps the cursor');
+    }
+    const p2 = await blockCenter(await blockOf(1, 4));
+    await t.page.mouse.click(p2.x, p2.y);
+    await frames(2);
+    c.ok((await snap()).cursor === 4 && (await dbg()).selection?.pos === 4, 'clicking a syllable selects it and puts the cursor on it');
+    const bar = await t.app(({ state }) => { const b = state.grid.barAt(4); return [b.startPos, b.endPos]; });
+    const placed = async () => (await snap()).events.map((e) => e.pos);
+    const pre = await placed();
+    await t.page.keyboard.press('+');
+    await frames(2);
+    c.eq(await placed(), pre.map((q) => (q > 4 && q < bar[1] ? q - 0.5 : q)), `+ makes it an 8th and the rest of its bar (${bar}) moves up`);
+    c.eq(await t.page.evaluate(() => document.querySelector('.in-note').textContent), '1/8', 'the inspector names the note length');
+    await shot('editor-1920-note-length');
+    await t.page.keyboard.press('-');
+    await frames(2);
+    c.eq(await placed(), pre, '- puts it back');
+    await t.page.click('.in-note-faster');
+    await frames(2);
+    c.eq((await snap()).events.find((e) => e.pos === 4).len, 0.5, 'the inspector + button does the same');
+    for (let i = 0; i < 3; i++) await press('Control+KeyZ');
+    c.eq((await snap()).events, start.events, 'each change is one undo step');
+    await press('Escape');
+    await t.app(({ state }) => state.act('setCursor', 20));
+    await t.page.keyboard.press('+');
+    c.eq((await snap()).step, 0.5, 'on an empty beat + shortens the step for the next note');
+    await t.page.keyboard.press('-');
+    await t.app(({ state }, x) => state.act('setCursor', x), start.cursor);
+    c.eq((await snap()).step, start.step, '- lengthens it again');
+    await frames(2);
+  }
 
   // ---- 3. R, X, Shift+X, Ctrl+Shift+X, H, S with undo and redo -------------------------------------
   console.log('loop actions with undo / redo');
@@ -272,7 +323,7 @@ async function main() {
   await press('BracketLeft');
   s = await snap();
   c.eq(s.step, 0.5, '[ halves the step to 1/2 beat');
-  await press('Space'); await press('Space');
+  await press('Enter'); await press('Enter');
   s = await snap();
   c.ok(s.events.some((e) => e.pos === 13 && e.syllable === 'c1s2') && s.events.some((e) => e.pos === 13.5 && e.syllable === 'c1s3') && s.cursor === 14, 'half-beat steps place at 13 and 13.5');
   c.eq(await t.page.evaluate(() => document.querySelector('.ed-step').value), '0.5', 'step selector shows 1/2 beat');
@@ -281,7 +332,7 @@ async function main() {
   await press('KeyT');
   s = await snap();
   c.ok(s.triplet === true, 'T turns triplets on');
-  await press('Space'); await press('Space');
+  await press('Enter'); await press('Enter');
   s = await snap();
   c.ok(s.events.some((e) => e.pos === 14) && s.events.some((e) => near(e.pos, 14 + 2 / 3)) && near(s.cursor, 15 + 1 / 3), `triplet steps of 2/3 beat (cursor ${s.cursor})`);
   c.eq(await t.page.evaluate(() => document.querySelector('.ed-cursor').textContent), 'beat 15 + 1/3', 'readout shows a triplet position as "beat 15 + 1/3"');
@@ -303,9 +354,9 @@ async function main() {
     await t.page.click('.ed-step');
     await t.page.keyboard.press('Escape');
     await frames(1);
-    await press('Space');
+    await press('Enter');
     const focus = await t.page.evaluate(() => document.activeElement?.className || document.activeElement?.tagName);
-    c.ok((await snap()).events.length === n0 + 1, `after opening and closing the step menu, Space places (focus on "${focus}")`);
+    c.ok((await snap()).events.length === n0 + 1, `after opening and closing the step menu, Enter places (focus on "${focus}")`);
     await press('Control+KeyZ');
     await t.app(({ state }) => state.act('setCursor', 16));
   }
@@ -317,11 +368,11 @@ async function main() {
   c.eq(s.activeVoice, 2, 'key 2 makes voice 2 active');
   d = await dbg();
   c.eq(d.lanes.map((l) => [l.id, l.active]), [[1, false], [2, true]], 'a lane appears for voice 2, highlighted');
-  await press('Space');
+  await press('Enter');
   await press('Digit3');
-  await press('Space');
+  await press('Enter');
   s = await snap();
-  c.ok(s.events.some((e) => e.voice === 2 && e.pos === 16) && s.events.some((e) => e.voice === 3 && e.pos === 17), 'Space places on the active voice (2 at 16, 3 at 17)');
+  c.ok(s.events.some((e) => e.voice === 2 && e.pos === 16) && s.events.some((e) => e.voice === 3 && e.pos === 17), 'Enter places on the active voice (2 at 16, 3 at 17)');
   d = await dbg();
   c.eq(d.lanes.map((l) => l.id), [1, 2, 3], 'one lane per voice in use, numbered');
   before = await snap();
@@ -357,9 +408,9 @@ async function main() {
   await press('Tab');
   s = await snap();
   c.ok(s.activeClip === 'c2' && s.activeVoice === s.clipVoices.c2 && s.activeVoice !== 1, `Tab switches to clip c2 on its own voice (${s.activeVoice})`);
-  await press('Space');
+  await press('Enter');
   s = await snap();
-  c.ok(s.events.some((e) => e.pos === 21 && e.syllable === 'c2s1' && e.voice === s.clipVoices.c2), 'Space places from c2 (c2s1)');
+  c.ok(s.events.some((e) => e.pos === 21 && e.syllable === 'c2s1' && e.voice === s.clipVoices.c2), 'Enter places from c2 (c2s1)');
   c.eq(await t.page.evaluate(() => document.querySelector('.ed-clips .clip-chip.active')?.dataset.clip), 'c2', 'clip chip shows c2 active');
   await press('Shift+Tab');
   s = await snap();
@@ -429,7 +480,7 @@ async function main() {
   d = await dbg(); s = await snap();
   c.ok(s.cursor === 47 && d.vi === 2 && near(d.range.p0, 47, 0.01) && near(d.range.p1, 115, 0.01), `PageDown: cursor to C (47), view C · D (${r1(d.range.p0)}–${r1(d.range.p1)})`);
   c.ok(d.propagation?.toIndex === 2 && d.propagation.mode === 'blank', 'entering empty C offers the propagation bar (Blank preselected: no earlier C)');
-  await press('Space');
+  await press('Enter');
   d = await dbg();
   c.ok(!d.propagation, 'placing into the offered section closes the bar (Blank)');
   await press('Control+KeyZ');
@@ -438,10 +489,10 @@ async function main() {
   d = await dbg(); s = await snap();
   c.ok(s.cursor === 19 && d.vi === 1, `PageUp: cursor to B (19), view B · C (vi ${d.vi})`);
   if (hasTransport) {
-    await press('Enter');
+    await press('Shift+Space');
     const pl = await t.page.evaluate(() => window.__tr.play.at(-1));
     const want = await t.app(({ state }) => ({ from: state.grid.timeAt(state.sections[1].start_beat), to: state.grid.timeAt(state.sections[2].end_beat) }));
-    c.ok(pl && near(pl.from, want.from, 1e-6) && near(pl.to, want.to, 1e-6), `Enter plays the two visible sections (${pl?.from?.toFixed(2)}–${pl?.to?.toFixed(2)} s)`);
+    c.ok(pl && near(pl.from, want.from, 1e-6) && near(pl.to, want.to, 1e-6), `Shift+Space plays the two visible sections (${pl?.from?.toFixed(2)}–${pl?.to?.toFixed(2)} s)`);
     await t.app(({ state }) => state.services.transport.stop());
     await press('KeyP');
     c.eq(await t.page.evaluate(() => window.__tr.ctx.at(-1)), 19, 'P plays from one bar before the cursor (playContext(cursor))');
@@ -476,7 +527,7 @@ async function main() {
       used.add(await t.page.evaluate(() => [...document.querySelectorAll('.ed-inspector dd')].map((x) => x.textContent).find((x) => /st,/.test(x)) || ''));
     }
     const texts = [...used];
-    c.ok(texts.some((x) => /chord \(no melody source\)/.test(x)) && texts.every((x) => x === '' || (/chord/.test(x) && !/st, melody/.test(x))), `None: the next (Space) preview uses the Chord target, never the rough melody (${texts.join(' | ')})`);
+    c.ok(texts.some((x) => /chord \(no melody source\)/.test(x)) && texts.every((x) => x === '' || (/chord/.test(x) && !/st, melody/.test(x))), `None: the next (Enter) preview uses the Chord target, never the rough melody (${texts.join(' | ')})`);
     await t.app(({ state }) => state.setDefaults({ pitch_mode: 'chord' }));
     await t.app(({ state }, x) => state.act('setCursor', x), back);
     await settle();
@@ -510,7 +561,7 @@ async function main() {
   // Advancing past the second section moves the view by one section.
   await t.app(({ state }) => state.act('setCursor', 46));
   await settle();
-  await press('Space');
+  await press('Enter');
   await settle();
   d = await dbg(); s = await snap();
   c.ok(s.cursor === 47 && d.vi === 1, `the cursor entering the second visible section keeps the view (vi ${d.vi})`);
@@ -540,11 +591,11 @@ async function main() {
   const K = 30;
   {
     const p = await pointAt(K, 'wave');
-    await t.page.mouse.click(p.x, p.y);
+    await t.page.mouse.dblclick(p.x, p.y);
     await settle();
   }
   d = await dbg(); s = await snap();
-  c.ok(d.mode === 'beat' && d.zoomK === K && d.sub === 4, `clicking beat line ${K} opens the beat zoom with subdivision 4`);
+  c.ok(d.mode === 'beat' && d.zoomK === K && d.sub === 4, `double-clicking beat line ${K} opens the beat zoom with subdivision 4`);
   c.ok(near(d.range.p0, K - 1, 0.01) && near(d.range.p1, K + 1, 0.01), `zoom shows one beat either side (${r1(d.range.p0)}–${r1(d.range.p1)})`);
   c.eq(s.cursor, K, 'the clicked beat becomes the cursor');
   {
@@ -620,10 +671,10 @@ async function main() {
   // Placing in the zoom: the loop advances one step and the zoom follows the cursor.
   await typeOffset('+1/3');
   await t.page.evaluate(() => document.activeElement?.blur());
-  await press('Space');
+  await press('Enter');
   await frames(2);
   s = await snap();
-  c.ok(s.events.some((e) => near(e.pos, K + 1 / 3, 1e-9) && e.voice === 1), 'Space places at the fractional cursor in the zoom');
+  c.ok(s.events.some((e) => near(e.pos, K + 1 / 3, 1e-9) && e.voice === 1), 'Enter places at the fractional cursor in the zoom');
   d = await dbg();
   c.ok(d.mode === 'beat' && d.zoomK === K + 1 && near(d.range.p0, K, 0.01) && near(s.cursor, K + 4 / 3, 1e-9),
     `the cursor stepping out of the window (${formatPos(s.cursor)}) moves the zoom to its beat (${d.zoomK})`);
@@ -828,11 +879,11 @@ async function main() {
   s = await snap();
   c.eq(s.cursor, 47, 'cursor at the start of C');
   if ((await dbg()).propagation) await press('Escape');
-  for (const k of ['Space', 'Space', 'KeyR', 'KeyX', 'KeyH', 'Space', 'Space']) await press(k);
+  for (const k of ['Enter', 'Enter', 'KeyR', 'KeyX', 'KeyH', 'Enter', 'Enter']) await press(k);
   await t.app(({ state }) => state.act('setCursor', 49.5));
   await press('Digit2');
-  await press('Space');
-  await press('Space');
+  await press('Enter');
+  await press('Enter');
   await press('Digit1');
   const cEvents = (await snap()).events.filter((e) => inSec(e, secs[2]));
   c.ok(cEvents.length >= 8, `pattern in C: ${cEvents.length} events`);
@@ -931,7 +982,7 @@ async function main() {
     await settle();
     const back = await dbg();
     c.ok(back.mode === 'sections' && back.vi === beforeNav.vi && back.blocks.length === beforeNav.blocks.length, `leaving for the Setup screen and back restores the editor (vi ${back.vi}, ${back.blocks.length} blocks)`);
-    await press('Space');
+    await press('Enter');
     c.ok((await dbg()).perf.keys > 0, 'keys reach the editor again after remounting');
     await press('Control+KeyZ');
   }
@@ -1007,7 +1058,7 @@ async function main() {
   await t.page.setViewportSize({ width: 1920, height: 1080 });
   await frames(3);
 
-  // ---- 13. key-to-frame latency, held Space -----------------------------------------------------------
+  // ---- 13. key-to-frame latency, held Enter -----------------------------------------------------------
   console.log('latency');
   // ~100 blocks on screen: fill D″ · A″ (243–307) on three voices.
   await t.app(({ state }) => {
@@ -1037,7 +1088,7 @@ async function main() {
   const single = await t.page.evaluate(async () => {
     const raf = () => new Promise((r) => requestAnimationFrame(r));
     for (let i = 0; i < 40; i++) {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
       await raf(); await raf();
     }
     const dd = window.__app.app.current.debug;
@@ -1052,7 +1103,7 @@ async function main() {
   c.ok(single.perf.frames === single.perf.keys && single.perf.keys === 40, `every keypress was answered by the next frame (${single.perf.frames}/${single.perf.keys})`);
   c.ok(pct(single.perf.latencyMs, 0.95) < 34, `key-to-frame p95 ${r1(pct(single.perf.latencyMs, 0.95))} ms (≤ 2 frames incl. the wait for vsync)`);
   c.ok(pct(single.perf.handlerMs, 0.95) + pct(single.draws.static, 0.95) < 16, `handler + redraw p95 ${r1(pct(single.perf.handlerMs, 0.95) + pct(single.draws.static, 0.95))} ms fits in one frame`);
-  // Held Space: synthetic auto-repeat at 30 Hz for 2 s.
+  // Held Enter: synthetic auto-repeat at 30 Hz for 2 s.
   const before13 = (await snap()).events.length;
   await t.app(({ app }) => { app.current.debug.resetPerf(); app.current.debug.view.drainTimings(); });
   const held = await t.page.evaluate(async () => {
@@ -1061,7 +1112,7 @@ async function main() {
     await new Promise((resolve) => {
       let i = 0;
       const fire = () => {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: i > 0, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: i > 0, bubbles: true, cancelable: true }));
         if (++i >= N) { resolve(); return; }
         setTimeout(fire, Math.max(0, t0 + i * gap - performance.now()));
       };
@@ -1079,11 +1130,11 @@ async function main() {
     handlerMs: { p50: r1(pct(held.perf.handlerMs, 0.5)), p95: r1(pct(held.perf.handlerMs, 0.95)), max: r1(Math.max(...held.perf.handlerMs)) },
     staticDrawMs: { p50: r1(pct(held.draws.static, 0.5)), p95: r1(pct(held.draws.static, 0.95)), max: r1(Math.max(...held.draws.static)), draws: held.draws.static.length },
   };
-  c.eq(after13 - before13, 60, 'held Space (60 auto-repeat keydowns at 30 Hz) placed 60 syllables');
-  c.ok(held.perf.frames >= held.perf.keys - 1, `held Space: each key got its own frame (${held.perf.frames}/${held.perf.keys})`);
-  c.ok(held.elapsed < 60 * 33 + 120, `held Space kept up with the repeat rate (${Math.round(held.elapsed)} ms for 60 keys)`);
+  c.eq(after13 - before13, 60, 'held Enter (60 auto-repeat keydowns at 30 Hz) placed 60 syllables');
+  c.ok(held.perf.frames >= held.perf.keys - 1, `held Enter: each key got its own frame (${held.perf.frames}/${held.perf.keys})`);
+  c.ok(held.elapsed < 60 * 33 + 120, `held Enter kept up with the repeat rate (${Math.round(held.elapsed)} ms for 60 keys)`);
   c.ok(held.viewCursor === held.cursor, 'the drawn cursor matches the loop cursor after the burst');
-  c.ok(pct(held.perf.latencyMs, 0.95) < 34, `held Space key-to-frame p95 ${r1(pct(held.perf.latencyMs, 0.95))} ms`);
+  c.ok(pct(held.perf.latencyMs, 0.95) < 34, `held Enter key-to-frame p95 ${r1(pct(held.perf.latencyMs, 0.95))} ms`);
   await shot('editor-1920-dense');
 
   // Many voices: the inactive lanes shrink to strips, the active one stays usable.
@@ -1133,7 +1184,7 @@ async function fixes() {
     if ((await dbg()).propagation) await press('Escape');
     c.eq((await dbg()).vi, 0, 'fixes: A · B shown');
     const p = await pointAt(30, 'wave');
-    await t.page.mouse.click(p.x, p.y);
+    await t.page.mouse.dblclick(p.x, p.y);
     await settle();
     d = await dbg();
     c.ok(d.mode === 'beat' && d.zoomK === 30, 'fixes: beat 30 (in B) zoomed from A · B');
@@ -1195,7 +1246,7 @@ async function fixes() {
     await t.app(({ state }, p) => state.act('setCursor', p), Math.floor(info.lastBeat) - 2);
     await settle();
     const statuses = [];
-    for (let i = 0; i < 5; i++) { await press('Space'); await settle(); statuses.push((await dbg()).status); }
+    for (let i = 0; i < 5; i++) { await press('Enter'); await settle(); statuses.push((await dbg()).status); }
     d = await dbg();
     const cur = await t.app(({ app, state }) => { const v = app.current.debug.view; return { x: v.posToX(state.loop.cursor), w: v.width, cursor: state.loop.cursor }; });
     fx.tail = { cur, statuses };
@@ -1226,7 +1277,7 @@ async function holdsAndCaps() {
   await settle();
   const v8 = async () => JSON.stringify((await snap()).events.filter((e) => e.voice === 8));
   const v8before = await v8();
-  await press('Space');
+  await press('Enter');
   await press('KeyH');
   await press('KeyH');
   await settle();
