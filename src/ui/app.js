@@ -10,11 +10,12 @@ import { decodeFile, sumBuffers } from '../audio/decode.js';
 const SCREENS = {
   home: { load: () => import('./screens/home.js'), tab: null },
   new: { load: () => import('./screens/newProject.js'), tab: null },
-  grid: { load: () => import('./screens/grid.js'), tab: 'Song' },
-  clips: { load: () => import('./screens/clips.js'), tab: 'Clips' },
-  setup: { load: () => import('./screens/setup.js'), tab: 'Setup' },
-  editor: { load: () => import('./screens/editor/index.js'), tab: 'Editor' },
+  // The path in order, then the two screens most projects never need.
+  clips: { load: () => import('./screens/clips.js'), tab: 'Map voice' },
+  editor: { load: () => import('./screens/editor/index.js'), tab: 'Place' },
   mix: { load: () => import('./screens/mix.js'), tab: 'Mix' },
+  grid: { load: () => import('./screens/grid.js'), tab: 'Song' },
+  setup: { load: () => import('./screens/setup.js'), tab: 'Setup' },
 };
 
 /** Screens a project reopens on (the tabbed ones). */
@@ -149,6 +150,11 @@ class App {
     return screen;
   }
 
+  /** Show a tab. Place opens in tap in while nothing is placed yet. */
+  showStep(name) {
+    return this.show(name, name === 'editor' && !this.state.project?.events.length ? { tap: true } : {});
+  }
+
   /**
    * Drop cached screen instances (after opening another project).
    * keep: the name of one instance to leave alone, mounted if it is the
@@ -189,7 +195,7 @@ class App {
   /**
    * Open a stored project: read the folder, decode its audio at the rates the
    * json records, install it in the state, and show the screen it was last on
-   * (setup for a project with no placements yet, else the editor).
+   * (Place once a clip has words, else Map voice).
    * @returns {Promise<boolean>} false when it could not be opened (a toast says why)
    */
   async openProject(id, { screen = null } = {}) {
@@ -211,8 +217,8 @@ class App {
       if (replayed) this.state.markDirty();
       this.resetScreens();
       const last = folder.meta.lastScreen;
-      const target = screen || (PROJECT_SCREENS.includes(last) ? last : (args.project.events.length ? 'editor' : 'setup'));
-      await this.show(target);
+      const target = screen || (PROJECT_SCREENS.includes(last) ? last : (args.clips.some((c) => c.json.syllables?.length) ? 'editor' : 'clips'));
+      await this.showStep(target);
       this.lastOpenMs = Math.round(performance.now() - t0);
       for (const w of [...warnings, ...folder.missing.map((n) => `${n} is missing from storage`)]) toast(w, 'warn', 6000);
       return true;
@@ -280,7 +286,7 @@ class App {
     const tabs = Object.entries(SCREENS).filter(([, d]) => d.tab).map(([name, d]) => h('button.tab', {
       class: `tab${this.currentName === name ? ' active' : ''}`,
       disabled: !open || !!locked,
-      onclick: () => this.show(name),
+      onclick: () => { if (name !== this.currentName) this.showStep(name); },
       dataset: { screen: name },
       title: locked || (open ? d.tab : 'Open or create a project first'),
     }, d.tab));

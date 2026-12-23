@@ -76,8 +76,8 @@ test('form problems: the song blocks, undecodable files and no clip are notes', 
   assert.deepEqual(r.warns, ['a.wav cannot be decoded and will be left out', 'bed.flac cannot be decoded and will be left out']);
 });
 
-test('the clips panel says the words are typed in the Clips tab after they are found', () => {
-  assert.match(CLIPS_NOTE, /Clips tab/);
+test('the clips panel says the words are typed in the Map voice tab after they are found', () => {
+  assert.match(CLIPS_NOTE, /Map voice tab/);
   assert.match(CLIPS_NOTE, /finds the words/);
   assert.doesNotMatch(CLIPS_NOTE, /transcript|What is said|moth\.er/i, 'no transcript is asked for');
 });

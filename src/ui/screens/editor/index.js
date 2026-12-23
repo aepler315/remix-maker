@@ -52,6 +52,8 @@ import { laneVoices, laneHeights } from './lanes.js';
 import { Tray } from './tray.js';
 import { Inspector } from './inspector.js';
 import { PropagationBar } from './propagation.js';
+import { createTapIn } from './tapIn.js';
+import { SNAPS } from '../../../core/tapIn.js';
 import { snapTo, snapUnitFor, followSelection, melodySource, MELODY_TITLE, MELODY_BUTTON } from './selection.js';
 import { songEndPos, clampCursor, offsetTarget, lastPlacedByClip, fitStatus, capBadge, warningList, applyTicks, tickTag, syllableTickRequest } from './rules.js';
 import { clipIdOf } from '../../../core/project.js';
@@ -60,6 +62,10 @@ loadCss(new URL('./editor.css', import.meta.url));
 
 const ZOOM_MS = 180;
 const SECTION_MS = 220;
+/** Seconds on screen: four bars, two while tapping. Never enough to lose your place. */
+const CLOSE_S = [6, 10], TAP_S = [4, 6], MAX_SPAN_S = 15;
+/** Pixels at a block's right edge that drag its length. */
+const EDGE_PX = 7;
 const DEFAULT_SUB = 4;
 const LATENCY_LOG = 512;
 /** A jump into an empty section offers propagation after the cursor stays there this long. */
@@ -133,7 +139,10 @@ export default function create(state, app) {
   const secLabel = h('span.ed-secs.num');
   const prevBtn = btn('.small.ed-prev', '◀', 'Previous section (PageUp)', () => pageBy(-1));
   const nextBtn = btn('.small.ed-next', '▶', 'Next section (PageDown)', () => pageBy(+1));
-  const songBtn = btn('.small.ed-song', ['Whole song ', kbd('Z')], 'Zoom out to the whole song (Z)', () => toggleSong());
+  const snapSel = h('select.ed-snap.num', { title: 'What taps, clicks and drags snap to' }, SNAPS.map(([v, t]) => h('option', { value: String(v) }, t)));
+  snapSel.addEventListener('change', () => { const v = snapSel.value; state.setDefaults({ snap: v === 'step' ? v : Number(v) }); snapSel.blur(); });
+  const tapBtn = btn('.small.primary.ed-tap', ['Tap in ', kbd('A')], 'Place syllables by tapping along to the song (A)', () => openTap());
+  const fineBtn = btn('.small.ed-fine', ['Edit by hand ', kbd('Esc')], 'Close tap in and show every editing tool (Esc)', () => tapIn.close());
   const cursorText = h('span.ed-cursor.num');
   const cursorBar = h('span.ed-cursor-bar.num.muted');
   const cursorTime = h('span.ed-cursor-time.num.muted');
@@ -143,17 +152,18 @@ export default function create(state, app) {
   voiceInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') voiceInput.blur(); });
   const copyBtn = btn('.small.ed-copy', 'Copy section…', 'Copy another section into the cursor’s section (Blank / Copy rhythm / Copy exactly)', () => openPropagation(cursorSection(), { manual: true }));
   const melodyBtn = btn('.small.ed-melody', 'Melody', 'Show the melody notes over the waveform (read-only)', () => setOverlay(!ui.overlay));
-  const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Space')], 'Play from the cursor / stop (Space). Shift+Space plays the two visible sections', (e) => (e.shiftKey ? playVisible() : playCursor()));
+  const playBtn = btn('.small.primary.ed-play', ['Play ', kbd('Space')], 'Play from the cursor / stop (Space). Shift+Space plays this section and the next', (e) => (e.shiftKey ? playVisible() : playCursor()));
   const fitChip = h('span.ed-fit.num', { 'aria-live': 'polite' });
   const ctxBtn = btn('.small.ed-ctx', ['From bar before ', kbd('P')], 'Play from one bar before the cursor (P)', () => playContext());
 
   const topBar = h('header.ed-bar', null,
-    h('div.ed-nav', null, prevBtn, secLabel, nextBtn, songBtn),
+    h('div.ed-nav', null, prevBtn, secLabel, nextBtn),
     h('div.ed-pos', null, h('span.k', null, 'Cursor'), cursorText, cursorBar, cursorTime),
     h('div.ed-clip-pick', null, h('span.k', null, 'Clip'), clipsBox, h('span.key', { title: 'Tab / Shift+Tab' }, 'Tab')),
     h('label.ed-voice', null, h('span.k', null, 'Voice'), voiceInput),
+    h('label.ed-snap-field', null, h('span.k', null, 'Snap'), snapSel),
     h('span.spacer'),
-    fitChip, copyBtn, melodyBtn, ctxBtn, playBtn);
+    fineBtn, fitChip, copyBtn, melodyBtn, ctxBtn, playBtn, tapBtn);
 
   // The strip under the bar: hints, or the beat-zoom controls.
   const subText = h('span.zoom-sub.num');
@@ -165,7 +175,7 @@ export default function create(state, app) {
   const readBeats = h('span.zoom-beats.num');
   const readMs = h('span.zoom-ms.num');
   const zoomBeatText = h('span.zoom-beat.num');
-  const backBtn = btn('.small.zoom-back', ['Back ', kbd('Esc')], 'Return to the two-section view (Esc)', () => leaveBeatZoom());
+  const backBtn = btn('.small.zoom-back', ['Back ', kbd('Esc')], 'Return to the close view (Esc)', () => leaveBeatZoom());
   offsetInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); applyOffset(); }
   });
@@ -176,13 +186,22 @@ export default function create(state, app) {
     h('label.strip-group', null, h('span.k', null, 'Offset'), offsetInput, offsetErr),
     h('span.strip-group.zoom-readout', { title: 'Cursor offset from the zoomed beat' }, readFrac, readBeats, readMs),
     h('span.spacer'), backBtn);
-  const hintBox = h('div.strip-hint');
-  const strip = h('div.ed-strip', null, hintBox, zoomBox);
+  const secStrip = h('div.strip-secs', { role: 'group', 'aria-label': 'Sections' });
+  const strip = h('div.ed-strip', null, secStrip, zoomBox);
 
   const tlHost = h('div.ed-timeline');
   const tip = h('div.ed-tip', { hidden: true, role: 'tooltip' });
   const prop = new PropagationBar({ onApply: (c) => applyChoice(c), onDismiss: (k) => dismissPropagation(k) });
-  const stage = h('div.ed-stage', null, tlHost, tip, prop.el);
+  const tapIn = createTapIn({
+    state, app,
+    jump: (pos) => { doAct('setCursor', pos); ui.vi = clamp(cursorSection(), 0, maxVi()); showPair(true, true); },
+    select: (s) => select(s),
+    setStatus: (t) => setStatus(t),
+    endPos: () => endPos(),
+    copySection: (from, toIndex) => applyChoice({ toIndex, mode: 'exact', from, activeOnly: true }),
+    onPhase: (p) => onTapPhase(p),
+  });
+  const stage = h('div.ed-stage', null, tlHost, tip, prop.el, tapIn.cover, tapIn.card);
 
   // Action bar: Place, Repeat and Rest are the three largest buttons on screen.
   const big = (cls, label, key, title, fn) => h(`button.btn.ed-big${cls}`, { type: 'button', title, onclick: (e) => fn(e) }, h('span.big-label', null, label), kbd(key));
@@ -216,7 +235,7 @@ export default function create(state, app) {
     onSylTick: (delta) => tickSyllableDefault(delta),
     onNote: (dir) => changeNote(dir),
   });
-  const dock = h('footer.ed-dock', null, actions, tray.el, inspector.el);
+  const dock = h('footer.ed-dock', null, tapIn.panel, actions, tray.el, inspector.el);
 
   const el = h('section.screen.editor-screen', { dataset: { mode: 'sections' } }, topBar, strip, stage, dock);
   // A clicked button keeps no focus (and no focus ring): Space and Enter stay
@@ -240,7 +259,11 @@ export default function create(state, app) {
     const s = sections();
     return s.length && state.loop ? Math.max(0, sectionIndexAt(s, state.loop.cursor)) : 0;
   };
-  const snapUnit = () => (ui.mode === 'beat' ? 1 / ui.sub : snapUnitFor(loop()?.step || 1, !!loop()?.triplet));
+  const snapUnit = () => {
+    if (ui.mode === 'beat') return 1 / ui.sub;
+    const s = state.project?.defaults.snap;
+    return s === 'step' ? snapUnitFor(loop()?.step || 1, !!loop()?.triplet) : s;
+  };
   const sampleRate = () => state.songBuffer?.sampleRate || state.song?.sample_rate || 44100;
   const songDuration = () => state.song?.duration_s || state.songBuffer?.duration || 0;
   /** The last position the cursor may take: the song's end. */
@@ -302,6 +325,7 @@ export default function create(state, app) {
     view = new TimelineView(tlHost, {
       header: 22,
       minWave: 64,
+      maxSpan: MAX_SPAN_S,
       dragPan: 'middle',
       onPointerDown: (p) => onDown(p),
       onPointerMove: (p) => onMove(p),
@@ -408,7 +432,7 @@ export default function create(state, app) {
     const L = loop();
     // Next-up chip beside the cursor in the active lane: what Enter would place.
     const lane = ui.laneMap.get(L.activeVoice);
-    if (lane && lane.h >= 16 && !ui.drag?.moved) {
+    if (lane && lane.h >= 16 && !ui.drag?.moved && !tapIn.phase) {
       const x = v.posToX(L.cursor);
       const syl = L.pointerSyllable();
       if (syl && x > -40 && x < v.width + 4) {
@@ -436,8 +460,14 @@ export default function create(state, app) {
         }
       }
     }
+    for (const t of tapIn.taps) {
+      const t1 = Math.max(t.up ?? (state.services.transport?.position() ?? t.down), t.down + t.natural);
+      drawGhost(ctx, v, { t0: t.down, t1, tAnchor: t.down, lane, color: ui.colors.clips[(ui.clipIndex.get(L.activeClip) ?? 0) % 8], text: t.label });
+    }
     const g = ui.drag;
-    if (g?.moved) {
+    if (g?.moved && g.resize) {
+      drawGhost(ctx, v, { t0: g.tStart, t1: state.grid.timeAt(g.pos + g.newLen), tAnchor: g.tAnchor, lane: ui.laneMap.get(g.voice), color: g.color, text: `${formatPosition(g.newLen)} long` });
+    } else if (g?.moved) {
       const tA = state.grid.timeAt(g.newPos);
       drawGhost(ctx, v, {
         t0: tA - (g.tAnchor - g.tStart), t1: tA + (g.tEnd - g.tAnchor), tAnchor: tA,
@@ -480,22 +510,54 @@ export default function create(state, app) {
     touch('strip', 'readout', 'buttons');
   }
 
-  function showPair(animate = true) {
-    if (!view || !sections().length) return;
+  /** Seconds the close view covers at a position: whole bars, within limits. */
+  function closeSpan(pos) {
+    const g = state.grid, tap = !!tapIn.phase;
+    const s = g.barAt(pos).meter * (tap ? 2 : 4) * g.periodAt(Math.max(0, pos));
+    return tap ? clamp(s, ...TAP_S) : clamp(s, ...CLOSE_S);
+  }
+
+  /**
+   * The close view around the cursor (ui.vi keeps the section it is in). The
+   * range stays as it is while the cursor is well inside it; `explicit` (a
+   * jump) puts the section's start, or the cursor, near the left edge.
+   */
+  function showPair(animate = true, explicit = false) {
+    if (!view || !sections().length || !loop()) return;
     ui.vi = clamp(ui.vi, 0, maxVi());
-    // A cursor past the last beat line (the song's tail) stays in view.
-    const L = loop();
-    const include = L && state.grid && ui.vi >= maxVi() ? state.grid.timeAt(L.cursor) : null;
-    view.showSections(ui.vi, 2, { animate: animate ? SECTION_MS : 0, include });
+    const pos = loop().cursor;
+    const t = state.grid.timeAt(pos);
+    const r = view.targetRange;
+    const cur = r.t1 - r.t0;
+    if (explicit || t < r.t0 || t > r.t1 - cur * 0.04 || cur > MAX_SPAN_S * 1.01) {
+      const span = explicit || cur > MAX_SPAN_S * 1.01 ? closeSpan(pos) : cur;
+      const s0 = state.grid.timeAt(sections()[cursorSection()].start_beat);
+      const a = t >= s0 && t - s0 < span * 0.6 ? s0 - span * 0.04 : t - span * 0.1;
+      view.setTimeRange(a, a + span, { animate: animate ? SECTION_MS : 0 });
+    }
     // The renderer fits the visible section first.
     if (state.setViewSection) state.setViewSection(ui.vi); else state.view.section = ui.vi;
     touch('readout', 'buttons');
   }
 
-  function toggleSong() {
-    if (ui.mode === 'song') { setMode('sections'); followCursor(true); showPair(); return; }
-    setMode('song');
-    view?.showAll({ animate: SECTION_MS });
+  // ---- tap in -----------------------------------------------------------------------
+
+  function openTap() {
+    if (!view || !state.loop) return;
+    if (ui.mode === 'beat') setMode('sections');
+    cancelPendingOffer();
+    prop.hide();
+    tapIn.open();
+  }
+
+  function onTapPhase(p) {
+    if (p) el.dataset.tap = p; else delete el.dataset.tap;
+    if (!view || !state.loop) return;
+    // The song runs under a fixed playhead while tapping.
+    if (tapIn.recording) view.setFollow('center');
+    else if (p === 'ready' || !p) showPair(true, true);
+    view.setCursor(tapIn.recording ? null : loop().cursor);
+    touch('readout', 'tray', 'inspector', 'buttons', 'strip');
   }
 
   function zoomBeat(k, { animate = true, moveCursor = true } = {}) {
@@ -503,7 +565,6 @@ export default function create(state, app) {
     ui.zoomK = Math.round(k);
     ui.sub = ui.sub || DEFAULT_SUB;
     if (ui.mode === 'sections') ui.zoomFromVi = ui.vi;
-    else if (ui.mode === 'song') ui.zoomFromVi = null;
     setMode('beat');
     view.setBeatRange(ui.zoomK - 1, ui.zoomK + 1, { animate: animate ? ZOOM_MS : 0 });
     offsetInput.value = '';
@@ -521,7 +582,7 @@ export default function create(state, app) {
     ui.zoomFromVi = null;
     if (Number.isInteger(from) && k >= from && k <= from + 1) ui.vi = clamp(from, 0, maxVi());
     else followCursor(true);
-    showPair();
+    showPair(true, true);
     return true;
   }
 
@@ -548,10 +609,8 @@ export default function create(state, app) {
       else if (k > vi + 1) vi = k - 1;
       else if (k < vi) vi = k;
       vi = clamp(vi, 0, maxVi());
-      const t = state.grid.timeAt(L.cursor);
-      // A wheel zoom inside the pair can leave the cursor off screen.
-      const offscreen = t < view.t0 || t > view.t1;
-      if (vi !== ui.vi || (offscreen && !view.animating)) { ui.vi = vi; showPair(); }
+      ui.vi = vi;
+      showPair();
     } else if (ui.mode === 'beat') {
       if (L.cursor < ui.zoomK - 1 - 1e-9 || L.cursor > ui.zoomK + 1 + 1e-9) zoomBeat(Math.round(L.cursor), { animate: false, moveCursor: false });
     }
@@ -570,8 +629,9 @@ export default function create(state, app) {
     select(null);
     if (ui.mode !== 'sections') setMode('sections');
     ui.vi = clamp(k, 0, maxVi());
-    showPair();
     jumpCursor(s[k].start_beat);
+    showPair(true, true);
+    tapIn.render();
   }
 
   // ---- actions ---------------------------------------------------------------------
@@ -638,7 +698,7 @@ export default function create(state, app) {
       // A clip with no syllables yet (New project makes them so): its words are typed in Clips.
       const cid = loop()?.activeClip;
       const unlabelled = ['placeNext', 'repeat', 'skip'].includes(name) && cid && !state.clipById(cid)?.json.syllables?.length;
-      setStatus(unlabelled ? `${cid} has no words yet: label it in the Clips tab` : change.message);
+      setStatus(unlabelled ? `${cid} has no words yet: label it in the Map voice tab` : change.message);
       return;
     }
     const added = change.added?.[0];
@@ -760,10 +820,10 @@ export default function create(state, app) {
     return change;
   }
 
-  function nudgeSelected(dir) {
+  function nudgeSelected(dir, coarse = false) {
     const s = ui.sel;
     if (!s) return;
-    const unit = ui.mode === 'beat' ? 1 / ui.sub : (loop()?.effectiveStep || 1);
+    const unit = coarse ? loop()?.effectiveStep || 1 : snapUnit() || 1 / 64;
     moveSelected(addBeats(s.pos, dir * unit), s.voice, 'nudge');
   }
 
@@ -946,12 +1006,12 @@ export default function create(state, app) {
   /** A jump: offer only if the cursor is still in section k after OFFER_DWELL_MS. */
   function deferOffer(k) {
     cancelPendingOffer();
-    if (k < 1) return;
+    if (k < 1 || tapIn.phase) return;
     ui.offerPending = k;
     ui.offerTimer = setTimeout(() => {
       ui.offerTimer = 0;
       ui.offerPending = -1;
-      if (!live || !state.isOpen || !state.loop || cursorSection() !== k || ui.mode === 'song') return;
+      if (!live || !state.isOpen || !state.loop || cursorSection() !== k) return;
       maybeOfferPropagation(k);
     }, OFFER_DWELL_MS);
   }
@@ -962,7 +1022,7 @@ export default function create(state, app) {
   }
 
   function maybeOfferPropagation(k) {
-    if (ui.dismissed.has(k) || !state.project) return;
+    if (ui.dismissed.has(k) || !state.project || tapIn.phase) return;
     const s = sections()[k];
     if (!s || eventsInSection(state.project, s).length) return;
     if (!candidatesFor(k).length) return;
@@ -1067,6 +1127,9 @@ export default function create(state, app) {
     return canonicalPos(state.grid.posAt(Math.round(time * sr) / sr));
   }
 
+  /** At the right edge of a block wide enough to have one: drags its length. */
+  const onEdge = (hit, x) => hit.x1 - hit.x0 > 3 * EDGE_PX && x > hit.x1 - EDGE_PX;
+
   function onDown(p) {
     if (p.button !== 0 || !state.isOpen || !state.loop) return false;
     hideTip();
@@ -1087,6 +1150,7 @@ export default function create(state, app) {
           tAnchor, tStart: view.xToTime(hit.x0), tEnd: view.xToTime(hit.x1),
           grab: p.pos - ref.pos, startTime: p.time, x0: p.x, y0: p.y, newPos: ref.pos, newVoice: ref.voice, moved: false,
           color: isPlace ? colorOf(ref.clipId) : ui.colors.muted,
+          resize: isPlace && onEdge(hit, p.x),
         };
         return true;
       }
@@ -1116,6 +1180,12 @@ export default function create(state, app) {
         // Vertical moves count too: a drag straight down changes the voice.
         if (!g.moved && Math.max(Math.abs(p.x - g.x0), Math.abs(p.y - g.y0)) < 4) return;
         g.moved = true;
+        if (g.resize) {
+          const end = p.altKey ? freePos(p.time) : snapTo(p.pos, snapUnit());
+          g.newLen = Math.max(1 / 64, canonicalPos(end - g.pos));
+          view.invalidate();
+          return;
+        }
         g.newPos = p.altKey
           ? freePos(g.tAnchor + (p.time - g.startTime))
           : snapTo(p.pos - g.grab, snapUnit());
@@ -1129,7 +1199,7 @@ export default function create(state, app) {
     if (p.area === 'lane') {
       const hit = blocks.hit(p.x, p.y);
       showTip(hit, p);
-      view.setCursorStyle(hit ? 'grab' : 'crosshair');
+      view.setCursorStyle(!hit ? 'crosshair' : hit.kind === 'place' && onEdge(hit, p.x) ? 'ew-resize' : 'grab');
     } else {
       hideTip();
       view.setCursorStyle(p.area === 'header' && p.chip ? 'pointer' : 'crosshair');
@@ -1140,7 +1210,14 @@ export default function create(state, app) {
     const g = ui.drag;
     if (g) {
       ui.drag = null;
-      if (g.moved && !p.cancelled) moveSelected(g.newPos, g.newVoice);
+      if (g.moved && g.resize) {
+        if (!p.cancelled) {
+          editSelected('note length', (e) => { delete e.hold; e.len = g.newLen; });
+          setStatus(`Length ${formatPosition(g.newLen)}`);
+          const now = selectedEvent();
+          if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+        }
+      } else if (g.moved && !p.cancelled) moveSelected(g.newPos, g.newVoice);
       else if (!p.cancelled) {
         // A clicked block takes the cursor, so Space plays from it and Enter replaces it.
         if (g.voice !== loop().activeVoice) doAct('setVoice', g.voice);
@@ -1158,7 +1235,7 @@ export default function create(state, app) {
     if (p.area === 'lane' && p.lane != null && p.lane !== loop().activeVoice) doAct('setVoice', p.lane);
     const pos = ui.mode === 'beat' && p.sub ? p.sub.pos : p.area === 'wave' && p.beat ? p.beat.index : snapTo(p.pos, snapUnit());
     doAct('setCursor', canonicalPos(pos));
-    seekIfPlaying();
+    if (tapIn.phase) tapIn.render(); else seekIfPlaying();
   }
 
   function onWheel(p, e) {
@@ -1218,12 +1295,10 @@ export default function create(state, app) {
     const bar = g.barAt(L.cursor);
     cursorBar.textContent = `bar ${bar.number}.${Math.max(1, Math.floor(L.cursor - bar.startPos + 1e-9) + 1)}`;
     cursorTime.textContent = fmtTime(g.timeAt(L.cursor));
-    if (ui.mode === 'song') secLabel.textContent = 'Whole song';
-    else {
-      const a = s[ui.vi], b = s[ui.vi + 1];
-      secLabel.textContent = a ? `${a.label}${b ? ` · ${b.label}` : ''}` : '—';
-    }
-    secLabel.title = s.length ? `Sections ${ui.vi + 1}${s[ui.vi + 1] ? `–${ui.vi + 2}` : ''} of ${s.length}` : '';
+    const k = cursorSection();
+    secLabel.textContent = s[k]?.label ?? '—';
+    secLabel.title = s.length ? `Section ${k + 1} of ${s.length}` : '';
+    snapSel.value = String(state.project.defaults.snap);
     if (document.activeElement !== voiceInput) voiceInput.value = String(L.activeVoice);
     // Clip chips: rebuilt only when the clip list changes.
     const key = L.clipIds.join(',');
@@ -1254,11 +1329,18 @@ export default function create(state, app) {
       readBeats.textContent = `${r.beats} beats`;
       readMs.textContent = r.ms;
       subLess.disabled = ui.sub <= 2;
-    } else if (ui.mode === 'song') {
-      hintBox.textContent = 'Whole song · click a section chip to open it · click anywhere to move the cursor · double-click a beat line to zoom to it · Z returns to two sections';
     } else {
       const s = sections();
-      hintBox.textContent = `${s.length} sections · click anywhere to move the cursor · Space plays from it · ↑ / ↓ syllable start / end · Q / W cut before / after it · + / − note length · double-click a beat line to zoom in · Alt+drag: a free position · drag a block to move it`;
+      const k = cursorSection();
+      const n = s.map((x) => eventsInSection(state.project, x).filter((e) => e.type === 'place').length);
+      const sig = `${k}|${s.map((x, i) => `${x.label},${x.start_beat},${x.end_beat},${n[i]}`).join('|')}`;
+      if (sig === secStrip.dataset.sig) return;
+      secStrip.dataset.sig = sig;
+      fill(secStrip, s.map((x, i) => {
+        const b = h('button.strip-sec', { type: 'button', class: `strip-sec${i === k ? ' active' : ''}${n[i] ? ' has' : ''}`, title: `Section ${x.label}, ${fmtTime(state.grid.timeAt(x.start_beat))}${n[i] ? `, ${n[i]} syllables` : ''}`, onclick: () => { goToSection(i); seekIfPlaying(); } }, x.label);
+        b.style.flexGrow = String(Math.max(1, x.end_beat - x.start_beat));
+        return b;
+      }));
     }
   }
 
@@ -1283,7 +1365,6 @@ export default function create(state, app) {
     const s = sections();
     prevBtn.disabled = cursorSection() <= 0 && ui.mode === 'sections';
     nextBtn.disabled = cursorSection() >= s.length - 1 && ui.mode === 'sections';
-    songBtn.classList.toggle('active', ui.mode === 'song');
     melodyBtn.classList.toggle('active', ui.overlay);
     // Spec "Pitch": detected notes are the rough source and must read that way.
     const msrc = melodySource(state);
@@ -1368,7 +1449,7 @@ export default function create(state, app) {
     const playing = !!e?.detail?.playing;
     const tr = state.services.transport;
     if (view) {
-      if (playing && tr) { view.setPlayheadSource(() => (tr.playing ? tr.position() : null)); view.setFollow(ui.mode === 'beat' ? null : 'page'); } else { view.setPlayheadSource(null); view.setPlayhead(null); view.setFollow(null); }
+      if (playing && tr) { view.setPlayheadSource(() => (tr.playing ? tr.position() : null)); view.setFollow(tapIn.recording ? 'center' : ui.mode === 'beat' ? null : 'page'); } else { view.setPlayheadSource(null); view.setPlayhead(null); view.setFollow(null); }
     }
     touch('buttons');
   }
@@ -1408,6 +1489,7 @@ export default function create(state, app) {
   }
 
   function key(e) {
+    if (tapIn.onKey(e)) return true;
     const ctrl = e.ctrlKey || e.metaKey, shift = e.shiftKey, alt = e.altKey;
     const c = e.code;
     const plain = !ctrl && !alt;
@@ -1431,9 +1513,11 @@ export default function create(state, app) {
       case 'KeyS': if (!plain) return false; doAct('skip'); return true;
       case 'KeyZ':
         if (alt) return false;
-        if (ctrl) { doAct(shift ? 'redo' : 'undo'); afterUndo(); return true; }
-        if (!e.repeat) toggleSong();
+        if (!ctrl) return false;
+        doAct(shift ? 'redo' : 'undo');
+        afterUndo();
         return true;
+      case 'KeyA': if (!plain) return false; if (!e.repeat) openTap(); return true;
       case 'KeyY': if (!ctrl || alt) return false; doAct('redo'); afterUndo(); return true;
       case 'Backspace': if (!plain) return false; doAct('undo'); afterUndo(); return true;
       case 'BracketLeft': if (!plain) return false; doAct('halveStep'); return true;
@@ -1450,7 +1534,7 @@ export default function create(state, app) {
       case 'ArrowLeft': case 'ArrowRight': {
         if (ctrl || alt) return false;
         const dir = c === 'ArrowRight' ? 1 : -1;
-        if (ui.sel) { nudgeSelected(dir); return true; }
+        if (ui.sel) { nudgeSelected(dir, shift); return true; }
         const unit = ui.mode === 'beat' ? 1 / ui.sub : loop().effectiveStep;
         doAct('setCursor', addBeats(loop().cursor, dir * unit));
         return true;
@@ -1500,7 +1584,8 @@ export default function create(state, app) {
       if (s && eventsInSection(state.project, s).length) dismissPropagation(prop.toIndex);
     }
     updateLanes();
-    touch('inspector', 'buttons');
+    tapIn.onEvents();
+    touch('inspector', 'buttons', 'strip');
   }
 
   function onSong() {
@@ -1509,7 +1594,7 @@ export default function create(state, app) {
     view.setSections(sections());
     refreshNotes();
     ui.vi = clamp(ui.vi, 0, maxVi());
-    if (ui.mode === 'sections') showPair(false);
+    if (ui.mode === 'sections') showPair(false, true);
     view.setCursor(loop()?.cursor);
     view.invalidate();
     touch('readout', 'strip', 'inspector', 'buttons', 'tray');
@@ -1521,6 +1606,7 @@ export default function create(state, app) {
     inspector.setSyllables(state.clips);
     clipsBox.dataset.key = '';
     revalidateSelection();
+    tapIn.render();
     view?.invalidateStatic();
     touch('readout', 'tray', 'inspector', 'lanes', 'buttons');
   }
@@ -1548,8 +1634,7 @@ export default function create(state, app) {
     ui.vi = clamp(k >= want && k <= want + 1 ? want : k, 0, maxVi());
     ui.lastSec = k;
     if (ui.mode === 'beat') zoomBeat(ui.zoomK, { animate: false, moveCursor: false });
-    else if (ui.mode === 'song') view.showAll();
-    else showPair(false);
+    else showPair(false, true);
     const tr = state.services.transport;
     onTransportState({ detail: { playing: !!tr?.playing } });
     touch('readout', 'strip', 'tray', 'inspector', 'buttons', 'lanes');
@@ -1560,7 +1645,7 @@ export default function create(state, app) {
   return {
     el,
     title: 'Editor',
-    mount() {
+    mount(opts = {}) {
       if (!state.isOpen) return;
       if (!view) createView();
       live?.dispose();
@@ -1569,7 +1654,7 @@ export default function create(state, app) {
       live.add(state.subscribe('session', () => afterSession(ui.explicit)));
       live.add(state.subscribe('song', () => onSong()));
       live.add(state.subscribe('clips', () => onClips()));
-      live.add(state.subscribe('project', () => { refreshNotes(); view?.invalidateStatic(); touch('inspector', 'buttons'); }));
+      live.add(state.subscribe('project', () => { refreshNotes(); view?.invalidateStatic(); touch('inspector', 'buttons', 'readout'); }));
       live.on(window, 'keydown', (e) => onSelectKey(e), true);
       const tr = state.services.transport;
       if (tr?.addEventListener) live.on(tr, 'state', (e) => onTransportState(e));
@@ -1591,6 +1676,7 @@ export default function create(state, app) {
       }
       syncAll();
       scheduleFitCount();
+      if (opts.tap) openTap();
       // An offer still waiting out its dwell when the editor was left resumes
       // if the cursor is still in that section (syncAll keeps ui.lastSec, so
       // afterSession would not offer it again on its own).
@@ -1599,6 +1685,7 @@ export default function create(state, app) {
       if (resume >= 1 && cursorSection() === resume && !(prop.visible && prop.toIndex === resume)) deferOffer(resume);
     },
     unmount() {
+      tapIn.close();
       live?.dispose();
       live = null;
       ui.resumeOffer = ui.offerPending;
@@ -1643,6 +1730,7 @@ export default function create(state, app) {
         offsetMessage: offsetErr.textContent,
         overlay: ui.overlay,
         status: ui.status,
+        tap: { phase: tapIn.phase, taps: tapIn.taps.length },
         perf: {
           keys: perf.keys,
           frames: perf.frames,

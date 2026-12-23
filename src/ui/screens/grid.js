@@ -214,7 +214,7 @@ export default function create(state, app) {
   const tapWarn = h('div.tap-warn.small');
 
   // The next step of the journey (UI.md tabs: Song · Clips · Setup · Editor).
-  const nextBtn = h('button.btn.primary.next-btn', { onclick: () => app.show('clips'), title: 'Check the slices of each clip next (the Clips tab)' }, 'Next: Clips →');
+  const nextBtn = h('button.btn.primary.next-btn', { onclick: () => app.show('clips'), title: 'Check the slices of each clip next (the Map voice tab)' }, 'Next: Clips →');
 
   const host = h('div.grid-view');
   const el = h('section.screen.grid-screen', null,
@@ -269,7 +269,7 @@ export default function create(state, app) {
       'Space play/stop · L loop · click a beat to select it (D downbeat, P pin, N pin neighbours, , . nudge) · drag empty space to select a region · T tap along, A apply · [ ] halve/double · Ctrl+Z / Ctrl+Y undo/redo · Z whole song · PgUp/PgDn sections · wheel zooms, middle-drag pans · click a chord to hear it'),
   );
 
-  const view = new TimelineView(host, { lanes: [{ id: 'chords', height: 20, label: 'Chords' }, { id: 'vox', height: 30, label: 'Vox' }], dragPan: 'middle' });
+  const view = new TimelineView(host, { lanes: [{ id: 'chords', height: 20, label: 'Chords' }, { id: 'vox', height: 30, label: 'Vox' }], dragPan: 'middle', playSpan: 10 });
   view.onPointerDown = onDown;
   view.onPointerMove = onMove;
   view.onPointerUp = onUp;

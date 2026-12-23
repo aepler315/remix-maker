@@ -1640,7 +1640,7 @@ try {
       await frames(3);
       await t.shot('clips-1366-vox');
     }
-    // The next step of the journey: 'Next: Setup →' in the header (the Song screen has 'Next: Clips →').
+    // The next step of the journey: 'Next: tap it in →' in the header (the Song screen has 'Next: Clips →').
     const nb = await page.evaluate(() => {
       const b = document.querySelector('.clips-screen .clips-bar .next-btn');
       if (!b) return null;
@@ -1649,11 +1649,11 @@ try {
       return { text: b.textContent, right: r.right, top: r.top, w: r.width, h: r.height, barTop: bar.top, barBottom: bar.bottom };
     });
     report.at1366.next = nb;
-    c.ok(nb && nb.text === 'Next: Setup →' && nb.w > 0 && nb.right <= 1366 && nb.top >= nb.barTop - 1 && nb.top + nb.h <= nb.barBottom + 1, `1366×768: 'Next: Setup →' sits in the clips header (${JSON.stringify(nb)})`);
+    c.ok(nb && nb.text === 'Next: tap it in →' && nb.w > 0 && nb.right <= 1366 && nb.top >= nb.barTop - 1 && nb.top + nb.h <= nb.barBottom + 1, `1366×768: 'Next: tap it in →' sits in the clips header (${JSON.stringify(nb)})`);
     await page.click('.clips-bar .next-btn');
-    await page.waitForFunction(() => document.querySelector('.setup-screen, section.screen.setup') && !document.querySelector('.clips-screen')?.offsetParent, null, { timeout: 5000 }).catch(() => {});
-    const shown = await page.evaluate(() => ({ tab: document.querySelector('[aria-current="page"], .tab.active, nav .active')?.textContent?.trim() || null, setupShown: !!document.querySelector('.setup-screen')?.offsetParent }));
-    c.ok(shown.setupShown, `the Next button opens the Setup screen (${JSON.stringify(shown)})`);
+    await page.waitForFunction(() => document.querySelector('.editor-screen') && !document.querySelector('.clips-screen')?.offsetParent, null, { timeout: 5000 }).catch(() => {});
+    const shown = await page.evaluate(() => ({ tab: document.querySelector('[aria-current="page"], .tab.active, nav .active')?.textContent?.trim() || null, setupShown: !!document.querySelector('.editor-screen[data-tap]')?.offsetParent }));
+    c.ok(shown.setupShown, `the Next button opens tap in (${JSON.stringify(shown)})`);
   }
 
   // onnxruntime-web prints its own warnings through console.error ("[W:onnxruntime ...]").

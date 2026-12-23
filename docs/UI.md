@@ -34,7 +34,7 @@ Each screen is a module `src/ui/screens/<name>.js` with a default export `create
 | `home` | `screens/home.js` | Project list (open, delete, export zip), new project, import zip |
 | `new` | `screens/newProject.js` | Drop the song, an optional instrumental bed, and one or more speech clips, audio only (no transcript). Runs song analysis (with progress and cancel, cache by fingerprint), adds every clip with no slices and no words yet, then goes to `grid`. The words are found and typed in the Clips tab (see "New project screen") |
 | `grid` | `screens/grid.js` | The Song tab. Grid verification (spec "Grid verification"): click audition, plus every correction, a Chords lane, and a 'Next: Clips →' button |
-| `clips` | `screens/clips.js` | Slice editor for one clip at a time, with a clip picker (spec "Slice editor") and a 'Next: Setup →' button |
+| `clips` | `screens/clips.js` | Slice editor for one clip at a time, with a clip picker (spec "Slice editor") and a 'Next: tap it in →' button |
 | `setup` | `screens/setup.js` | Setup confirmation (spec "Setup confirmation") |
 | `editor` | `screens/editor/index.js` | Placement editor (spec "Placement editor", "Placement loop", "Editing placements", section propagation chooser) |
 | `mix` | `screens/mix.js` | Transport, levels, bed choice, MIDI melody source and alignment, export |
@@ -68,7 +68,7 @@ Audio first (owner decision 2026-12-18, "Words first": "Make it just detect word
 - **Count chip.** It compares the typed words' syllables (the derived transcript) with the slices; a mismatch's tooltip points at the labeler (L), and with no words it reads '1 slice · no words'. It uses correct plurals ('1 label · 1 slice'). When the counts differ it is amber and says how ('2 unlabeled', '1 label left over'). When they match it is neutral (no `good`/`warn` class), because matching counts say nothing about where the cuts are. It shows ✓ only after every slice has been heard (auditioned) or touched (cut, note or anchor set by hand). A slice whose edges move counts as new and must be heard again. The chip carries `data-reviewed`.
 - **Slice table.** Its columns include 'Level' (`loudness_db`, RMS in dBFS). The table has a fixed height of at least 8 rows (`max(30vh, 266px)`) and scrolls.
 - **Hints bar.** Below 1500 px width it uses short key names ('Drag knob', 'Drag wave', 'Click label', 'Ctrl+Z / Y'), with the full name as a tooltip, so it fits on one line at 1366×768. While the labeler is open it lists the labeler's keys instead.
-- **'Next: Setup →'** (primary button) sits at the end of the clips bar and opens the Setup tab.
+- **'Next: tap it in →'** (primary button) sits at the end of the clips bar and opens tap in on the Place tab.
 - Manual pitch entry warns outside 65–800 Hz (`F0_MIN_HZ`–`F0_MAX_HZ`).
 - **Words first** (owner decision 2026-12-18: "Make it just detect words, and have an interface for the user to quickly type the word, click to next, type the word, click to next"). A clip's slices come from its words; there is no transcript field and no Propose / Re-align.
   - **Detect.** Adding a clip (the add panel takes only the audio; choosing a file focuses **Add clip**, so Enter adds it) finds its words with no transcript (`detectWordsWithAligner`). A clip with no words yet (no word slices and no `word_segments`, as New project makes them) is detected the same way when it is first shown (`autoDetect`, once per clip per session), so the first visit opens the labeler. **The labeler never waits for the model** (labeler review 2026-12-19: 2.8 s on WASM for clip1, 24 s for the rant). The loudness envelope's words (`detectWordsEnvelope`) open it at once when the model still has to load from the browser cache or download (241.5 MB, `MODELS[DEFAULT_MODEL]`); a loaded model gets a head start of `MODEL_RACE_MS` (250 ms) and its words open the labeler if they come within it, else the envelope's do and the model keeps running behind them (chip 'model working…'). A download shows in the progress line ('Downloading speech model 120 MB / 241.5 MB', 'Preparing the speech model…', 'Finding words…') with **Cancel**. The model's words then replace the envelope's: untouched, as they are; after typing or dragging, carried over word for word when every typed or skipped word has exactly one model word that covers at least 75% of it and that it covers at least 75% of (`carryOneToOne`; never over a hand-dragged edge), the labeler staying on its word with the box as it was. Otherwise a bar offers them (**Use them** Alt+U / **Keep mine** Alt+K, keyboard reachable from the box): **Use them** saves them at once with what was typed (the boxes filled from the typed slices, skips kept, the labeler on the word that overlaps the one it was on, or closed if every word is typed); the slices are rebuilt from the clip's own words as basis, so a word whose edges moved is split again inside its new edges and no slice lies outside its word. A clip added while the model downloads gets the envelope's words at once too and is queued; its model words follow the same way when its turn comes. **Cancel** (or Escape while words are being found, unless the envelope's words already stand in for them) stops the model; Escape does not cancel a model running behind the envelope's words, and cancelling a download leaves the queued clips on the envelope's words.
@@ -143,8 +143,9 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 | Key | Action |
 | --- | --- |
 | Space | Play from the cursor / stop (the cursor stays) |
+| A | Tap in (Esc leaves it) |
 | Ctrl+Space | Play from the beginning of the song |
-| Shift+Space | Play / stop the visible two sections |
+| Shift+Space | Play / stop the cursor's section and the next |
 | ↑ / ↓ | Cursor to the start / end of the syllable at the playhead in the active voice; already there, the previous / next syllable |
 | Q / W | Cut the syllable at the playhead from there to its beginning / its end. What is left keeps its place and speed. The playhead is the playing position, else the cursor |
 | Enter | Place next (`act('placeNext')`) |
@@ -169,7 +170,6 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 | Alt+Shift+↑ / Alt+Shift+↓ | Semitone tick up / down on the selected placement's syllable default (all its placements) |
 | Delete | Delete the selected placement |
 | PageDown / PageUp | Next / previous section |
-| Z | Toggle the whole-song zoom-out |
 
 Mouse:
 
@@ -209,3 +209,14 @@ Screenshots go to `out/e2e/`.
 - **e2e.** Each track has a script `tools/e2e/<track>.mjs`, which uses `tools/e2e/lib.mjs` (`openFixtureProject`, `openBlank`, `checker`, `t.app(fn)`, `t.shot(name)`, `t.errors()`). Each track has its own port (listed in its brief), so tracks can run in parallel. A script exits non-zero on failure and ends by asserting `t.errors()` is empty.
 - **Plan entries.** `state.plan` is an array (see ARCHITECTURE "Settled decisions").
 - **Git.** Tracks do not commit or run git commands that change the tree.
+
+## Tap in
+
+The first thing Place shows in a project with nothing placed, and `A` at any time (`src/ui/screens/editor/tapIn.js`, pure parts in `src/core/tapIn.js`).
+
+1. **Ready.** The cursor sits on a spot: a section start, or every 8 bars in a section over 16 bars. The first section (three or more sections), an outro under 4 bars and anything under 2 bars are skipped. ←/→ change the spot; a click on the timeline or the section strip picks any other. Space starts.
+2. **Count.** At least one bar of the song with clicks and a countdown. A tap already counts, for pickups.
+3. **Record.** Space, any letter, or a press on the pad or the timeline places the next syllable with its vowel at the press (the song position heard at the event's timestamp), and sounds it. Holding past its natural length (and 180 ms) sustains it to the release. The take ends after the last syllable, after two quiet bars, or on Enter. Backspace restarts, Esc cancels.
+4. **Review.** The take plays. Enter keeps it and goes to the next empty spot, Backspace records it again, Space plays it, C copies it to the empty sections that repeat this one, `,` and `.` move the whole take 1/64 beat. Blocks are edited as in the editor. Dragging a block's right edge changes its length.
+
+A take is one undo step. The view is two bars wide while tapping and scrolls under a fixed playhead.

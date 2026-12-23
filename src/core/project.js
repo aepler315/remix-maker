@@ -38,6 +38,7 @@
 // reports it through its `warnings` option.
 
 import { cutSeconds } from './trim.js';
+import { DEFAULT_SNAP, validSnap } from './tapIn.js';
 import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 
 /** 2: the default length mode is 'natural'. A version 1 default of 'stretch' was never a choice, so it becomes 'natural' on load. */
@@ -65,7 +66,7 @@ export function transposeSt(v) {
 export function defaultSettings() {
   // semitones/cents: the Manual default offset (Setup), used when an event's
   // effective pitch mode is Manual and it has no offset override.
-  return { pitch_mode: 'chord', length_mode: 'natural', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0 };
+  return { pitch_mode: 'chord', length_mode: 'natural', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0, snap: DEFAULT_SNAP };
 }
 
 /**
@@ -331,6 +332,7 @@ export function normalizeMix(mix, warnings = null) {
  *  that is not a finite number falls back to 0, with a warning. */
 function normalizeDefaults(base, raw, warnings = null) {
   const out = { ...base, ...(raw && typeof raw === 'object' ? raw : {}) };
+  if (!validSnap(out.snap)) out.snap = DEFAULT_SNAP;
   for (const k of ['semitones', 'cents']) {
     if (Number.isFinite(out[k])) continue;
     if (out[k] != null) warnings?.push(`defaults.${k} ${JSON.stringify(out[k])} is not a number: 0 is used`);

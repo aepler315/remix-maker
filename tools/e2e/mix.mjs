@@ -397,7 +397,8 @@ try {
       const v = app.instances.get('mix').view;
       const s = state.sections[2];
       const r = v.dynamicCanvas.getBoundingClientRect();
-      const pos = Math.min(s.end_beat - 1, Math.max(s.start_beat + 1, (s.start_beat + s.end_beat) / 2));
+      // The view follows the playhead closely: click a beat ahead of it.
+      const pos = Math.min(s.end_beat - 1, Math.max(s.start_beat + 1, state.grid.posAt(state.services.transport.position()) + 1));
       const x = v.posToX(pos);
       return x > 0 && x < r.width ? { x: r.left + x, y: r.top + v.layout.wave.y + v.layout.wave.h / 2 } : null;
     });

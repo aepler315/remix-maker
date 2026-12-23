@@ -1205,7 +1205,7 @@ export default function create(state, app) {
   }).dispose);
 
   // The next step of the journey (UI.md tabs: Song · Clips · Setup · Editor), as the Song screen's 'Next: Clips →'.
-  const nextBtn = h('button.btn.primary.small.next-btn', { onclick: () => app.show('setup'), title: 'Choose the pitch and length defaults next (the Setup tab)' }, 'Next: Setup →');
+  const nextBtn = h('button.btn.primary.small.next-btn', { onclick: () => app.show('editor', { tap: true }), title: 'Tap the syllables into the song' }, 'Next: tap it in →');
 
   const sliceHints = h('div.hint-list.slice-hints', null,
     hint('Click wave', 'add cut'), hint('Drag line', 'move'), hint('× / Del', 'merge'),
@@ -1681,13 +1681,20 @@ export default function create(state, app) {
   /**
    * A clip with no words yet (no word slices and no word_segments: what New
    * project creates) gets its words found when it is first shown, and the
-   * labeler opens on them, as Add clip does. Once per clip per session, so a
+   * labeler opens on them, as Add clip does (and again on later visits while
+   * none is typed). Finding runs once per clip per session, so a
    * clip whose envelope hears nothing is not run again on every visit.
    */
   function autoDetect(id) {
     const c = id ? state.clipById(id) : null;
-    if (!md || !c || tap?.running || autoTried.has(id)) return;
-    if (hasWordSlices(c.json) || Array.isArray(c.json.word_segments) || wordState.get(id)?.draft) return;
+    if (!md || !c || tap?.running) return;
+    if (hasWordSlices(c.json) || wordState.get(id)?.draft) return;
+    if (c.json.word_segments?.length) {
+      // Found on an earlier visit and never typed: carry on with the typing.
+      if (!lab) openLabeler(id);
+      return;
+    }
+    if (autoTried.has(id) || Array.isArray(c.json.word_segments)) return;
     if (alignJob?.clipId === id || detectQueue.includes(id) || wordState.get(id)?.loading) return;
     autoTried.add(id);
     detectClip(id);
@@ -2326,7 +2333,8 @@ export default function create(state, app) {
       if (!wordsOf(cid).deferred) markHeard(cid, i);
     }
     const n = (segsOf(cid) || []).length;
-    if (i >= n - 1) closeLabeler();
+    // After the last word the next step is one more Enter away.
+    if (i >= n - 1) { closeLabeler(); if (!state.project.events.length) nextBtn.focus({ focusVisible: true }); }
     else goTo(i + 1, { commitBox: false });
     labLog.push({ kind: 'next', at: performance.now(), ms: Math.round((performance.now() - t0) * 10) / 10, clipId: cid, index: i });
   }

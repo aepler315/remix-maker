@@ -338,6 +338,8 @@ export class TimelineView {
   get samplesPerPixel() { return (this.span * this.sampleRate) / this.width; }
   /** True while a smooth zoom or range animation is in flight. */
   get animating() { return this._zoom.active || !!this._anim; }
+  /** The range on screen, or the one an animation is heading for. */
+  get targetRange() { return this._anim ? this._anim.to : { t0: this.t0, t1: this.t1 }; }
 
   xToTime(x) { return xToTime(x, this.t0, this.t1, this.width); }
   timeToX(t) { return timeToX(t, this.t0, this.t1, this.width); }
@@ -479,7 +481,7 @@ export class TimelineView {
     if (!(factor > 0)) return;
     const min = minSpanFor(this.width, this.sampleRate);
     const b = this._bounds();
-    const max = b.hi - b.lo;
+    const max = Math.min(b.hi - b.lo, this.opts.maxSpan || Infinity);
     this._anim = null;
     this._userRange = true;
     const z = this._zoom;
@@ -538,6 +540,12 @@ export class TimelineView {
     this._playheadSource = typeof fn === 'function' ? fn : null;
     // A new play run follows again, whatever the user did during the last one.
     this._followHeld = false;
+    // A playhead crawling over a whole song says nothing: come in close to it.
+    const s = this.opts.playSpan;
+    if (this._playheadSource && s && this.span > s * 1.5) {
+      const t = this._playheadSource() ?? 0;
+      this.setTimeRange(t - s * 0.05, t + s * 0.95);
+    }
     if (this._playheadSource) this._schedule();
   }
 

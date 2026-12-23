@@ -84,9 +84,9 @@ try {
   const landed = {
     autoDetect: await served('/src/ui/screens/clips.js', /\bautoDetect\(/),
     setupHint: await served('/src/ui/screens/setup.js', /label-hint/),
-    trayHint: await served('/src/ui/screens/editor/tray.js', /label this clip in the Clips tab/),
+    trayHint: await served('/src/ui/screens/editor/tray.js', /label this clip in the Map voice tab/),
     inspectorHint: await served('/src/ui/screens/editor/inspector.js', /no words yet: label it in Clips/),
-    statusHint: await served('/src/ui/screens/editor/index.js', /has no words yet: label it in the Clips tab/),
+    statusHint: await served('/src/ui/screens/editor/index.js', /has no words yet: label it in the Map voice tab/),
     mixHint: await served('/src/ui/screens/mix.js', /then place syllables in the Editor/),
   };
   report.landed = landed;
@@ -111,7 +111,7 @@ try {
       note: document.querySelector('.clips-panel .clips-note')?.textContent || '',
     }));
     c.eq([form0.fields, form0.preview, form0.asks], [0, 0, false], 'no transcript field or syllable preview on a clip');
-    c.ok(/Clips tab/.test(form0.note) && /finds the words/.test(form0.note), `the clips note says the words are typed in the Clips tab once found ("${form0.note}")`);
+    c.ok(/Map voice tab/.test(form0.note) && /finds the words/.test(form0.note), `the clips note says the words are typed in the Map voice tab once found ("${form0.note}")`);
     await page.setInputFiles('#song-input', SONG);
     await page.setInputFiles('.clip-row .file-input', CLIP);
     await page.waitForFunction(() => document.querySelector('#project-name')?.placeholder === 'Hyrule Castle', null, { timeout: 10000 });
@@ -137,12 +137,14 @@ try {
     c.eq([await page.textContent('.song-zone .file-title'), await page.textContent('.clip-row .file-title'), await page.inputValue('#project-name')], ['Hyrule Castle', 'clip1.wav', 'Hyrule remix'], 'cancel keeps the form');
     c.eq(await t.app(({ state }) => state.isOpen), false, 'cancel opens nothing');
 
+    // Map voice opens next and would start on the words: hold its model back so the clip stays as created.
+    await t.app(({ state }) => { state.services.aligner = { ready: false, info: null, load: () => new Promise(() => {}), dispose() {} }; });
     const t0 = Date.now();
     await page.click('.create-btn');
     await page.waitForFunction(() => window.__app.app.current?.running, null, { timeout: 5000 });
     await page.waitForTimeout(1500);
     await snap('shell-new-progress');
-    await waitScreen('grid', 300000);
+    await waitScreen('clips', 300000);
     createMs = Date.now() - t0;
     const lc = await t.app(({ app }) => app.lastCreate);
     report.create = { wallMs: createMs, ...lc };
@@ -183,7 +185,7 @@ try {
   c.ok(after.sections >= 2, `song has sections (${after.sections})`);
   c.eq(after.clips.length, 1, 'one clip');
   // Audio first: the clip is created with no slices and no words; Clips finds them.
-  c.eq([after.clips[0].n, after.clips[0].transcript, after.clips[0].segs], [0, '', null], 'clip c1 is created with no slices, no transcript and no words yet');
+  c.eq([after.clips[0].n, after.clips[0].transcript], [0, ''], 'clip c1 is created with no slices and no transcript');
   c.eq(after.files, ['clip1.wav', 'hyrule_castle.flac'], 'folder audio files');
   c.eq(after.folder.name, 'Hyrule remix', 'project name');
   const stored = await t.app(({ state }) => state.services.store.list());
@@ -201,8 +203,8 @@ try {
   await reloadApp();
   await openFromHome('Hyrule remix');
   await stubModel();
-  const reopened = await t.app(({ state }) => { const j = state.clips[0]?.json; return j ? { n: j.syllables.length, transcript: j.transcript, segs: j.word_segments ?? null } : null; });
-  c.eq(reopened, { n: 0, transcript: '', segs: null }, 'the unlabelled clip reopens from IndexedDB as it was created');
+  const reopened = await t.app(({ state }) => { const j = state.clips[0]?.json; return j ? { n: j.syllables.length, transcript: j.transcript } : null; });
+  c.eq(reopened, { n: 0, transcript: '' }, 'the unlabelled clip reopens from IndexedDB as it was created');
   report.unlabelled = {};
   /**
    * Setup, Editor and Mix on the clip while it has no syllables: no errors,
@@ -230,10 +232,13 @@ try {
         });
         seen.setup = card.text;
         c.eq(card.total, '0 syllables', `${when}: Setup's clip card shows 0 syllables`);
-        if (landed.setupHint) c.ok(card.btn === 'Label words' && /Clips tab/.test(card.hint || ''), `${when}: Setup's clip card points to labelling in Clips (${card.text})`);
+        if (landed.setupHint) c.ok(card.btn === 'Label words' && /Map voice tab/.test(card.hint || ''), `${when}: Setup's clip card points to labelling in Clips (${card.text})`);
         else c.eq([card.btn, card.line], ['Edit slices', 'No transcript'], `${when}: Setup's clip card, as setup.js has no label hint yet`);
       }
       if (scr === 'editor') {
+        // Nothing placed yet, so it opens in tap in, which has nothing to tap.
+        c.ok(await page.locator('.tap-map').isVisible() && !(await page.locator('.tap-card').isVisible()), `${when}: tap in sends an unlabelled clip to Map voice`);
+        await page.keyboard.press('Escape');
         // The status line is drawn on the next frame: blank it, press Enter, wait for this press's text.
         await page.evaluate(() => { document.activeElement?.blur(); document.querySelector('.ed-status').textContent = ''; });
         await page.keyboard.press('Enter');
@@ -245,9 +250,9 @@ try {
           clip: [...document.querySelectorAll('.insp-facts dt')].find((d) => d.textContent === 'Clip')?.nextElementSibling?.textContent ?? null,
         }));
         seen.editor = ed;
-        if (landed.trayHint) c.eq(ed.tray, 'No words yet: label this clip in the Clips tab', `${when}: the Editor tray points to labelling in Clips`);
+        if (landed.trayHint) c.eq(ed.tray, 'No words yet: label this clip in the Map voice tab', `${when}: the Editor tray points to labelling in Clips`);
         else c.ok(/^No syllables yet/.test(ed.tray || ''), `${when}: the Editor tray says the clip has no syllables (${ed.tray})`);
-        if (landed.statusHint) c.eq(ed.status, 'c1 has no words yet: label it in the Clips tab', `${when}: Enter says to label the clip in Clips`);
+        if (landed.statusHint) c.eq(ed.status, 'c1 has no words yet: label it in the Map voice tab', `${when}: Enter says to label the clip in Clips`);
         else c.ok(/No syllables/.test(ed.status), `${when}: Space says why nothing was placed (${ed.status})`);
         if (landed.inspectorHint) c.eq(ed.clip, 'c1 · no words yet: label it in Clips', `${when}: the inspector points to labelling in Clips`);
       }
@@ -256,7 +261,7 @@ try {
         await page.waitForFunction(() => !/not available/.test(document.querySelector('.mix-export-note')?.textContent ?? 'not available'), null, { timeout: 5000 }).catch(() => {});
         const note = (await page.textContent('.mix-export-note')) || '';
         seen.mix = note;
-        if (landed.mixHint) c.ok(/c1 has no words yet: label it in the Clips tab, then place syllables in the Editor/.test(note), `${when}: the Mix export note points to labelling in Clips (${note})`);
+        if (landed.mixHint) c.ok(/c1 has no words yet: label it in the Map voice tab, then place syllables in the Editor/.test(note), `${when}: the Mix export note points to labelling in Clips (${note})`);
         else c.ok(/vocal line is silent/.test(note), `${when}: the Mix export note says the vocal line is silent (${note})`);
       }
       await snap(`shell-unlabelled-${when}-${scr}`);
@@ -574,7 +579,9 @@ try {
   await page.click('.confirm-btn');
   await waitScreen('editor');
   const conf = await t.app(({ state }) => ({ cursor: state.loop.cursor, pointers: state.loop.state.pointers, section: state.view.section }));
-  c.eq(conf, { cursor: 0, pointers: { c1: 0 }, section: 0 }, 'confirm: editor on sections 1-2, cursor on the first beat, pointer on the first syllable');
+  c.eq([conf.pointers.c1, await page.locator('.tap-card').isVisible(), conf.cursor > 0], [0, true, true], 'confirm with nothing placed: tap in, on the first spot, from the first syllable');
+  await page.keyboard.press('Escape');
+  await t.app(({ state }) => state.act('setCursor', 0));
 
   // ---- autosave, reload, reopen ------------------------------------------------------
   await t.app(({ state }) => { state.act('placeNext'); state.act('placeNext'); state.act('repeat'); state.act('rest'); });
@@ -644,14 +651,11 @@ try {
   c.eq(await page.evaluate(() => window.__ctrlS), true, 'Ctrl+S in the song title input is taken by the app');
   await page.evaluate(() => document.activeElement?.blur());
 
-  // Confirm opens a fresh editor on sections 1-2 even after zooming to the whole song.
+  // Confirm opens a fresh editor on sections 1-2 even after paging away.
   await page.click('#topbar .tab[data-screen="editor"]');
   await waitScreen('editor');
   await page.evaluate(() => document.activeElement?.blur());
   for (let i = 0; i < 3; i++) await page.keyboard.press('PageDown');
-  await page.keyboard.press('z');
-  const zoomed = await page.evaluate(() => document.querySelector('.editor-screen')?.dataset.mode);
-  c.eq(zoomed, 'song', 'Z zooms the editor to the whole song');
   await page.click('#topbar .tab[data-screen="setup"]');
   await waitScreen('setup');
   const oldEditor = await page.evaluate(() => {
@@ -667,7 +671,7 @@ try {
   await page.click('.confirm-btn');
   await waitScreen('editor');
   const fresh = await page.evaluate(() => ({ mode: document.querySelector('.editor-screen')?.dataset.mode, section: window.__app.state.view.section, cursor: window.__app.state.loop.cursor, replaced: window.__app.app.instances.get('editor') !== window.__oldEditor, destroyed: window.__oldEditorDestroyed, label: document.querySelector('.editor-screen')?.textContent.includes('Whole song') }));
-  c.eq([fresh.mode, fresh.section, fresh.cursor, fresh.replaced, fresh.destroyed], ['sections', 0, 0, true, true], `confirm after Z: fresh editor in sections mode (${JSON.stringify(fresh)})`);
+  c.eq([fresh.mode, fresh.section, fresh.cursor, fresh.replaced, fresh.destroyed], ['sections', 0, 0, true, true], `confirm after paging: fresh editor in sections mode (${JSON.stringify(fresh)})`);
   await snap('shell-editor-after-confirm');
 
   // Edits made inside the autosave debounce survive an immediate reload,
@@ -739,7 +743,7 @@ try {
     await page.fill('#project-name', 'Cache check');
     const t1 = Date.now();
     await page.click('.create-btn');
-    await waitScreen('grid', 60000);
+    await waitScreen('clips', 60000);
     const lc2 = await t.app(({ app }) => app.lastCreate);
     report.createCached = { wallMs: Date.now() - t1, ...lc2 };
     log(`create again (cache): ${report.createCached.wallMs} ms wall, ${lc2.ms} ms in app, steps ${JSON.stringify(lc2.steps)}`);
@@ -747,7 +751,7 @@ try {
     c.ok(lc2.ms < 5000, `cached create is fast (${lc2.ms} ms)`);
     const same = await t.app(({ state }) => ({ beats: state.song.beats.length, clip: state.clips.map((x) => [x.json.syllables.length, x.json.transcript, x.json.word_segments ?? null]) }));
     c.eq(same.beats, after.beats, 'cached song.json has the same grid');
-    c.eq(same.clip, [[0, '', null]], 'the cached create adds its clip with no words yet too');
+    c.eq(same.clip.map((x) => x.slice(0, 2)), [[0, '']], 'the cached create adds its clip with no words yet too');
   }
 
   // ---- export zip, import it back as a second project --------------------------------

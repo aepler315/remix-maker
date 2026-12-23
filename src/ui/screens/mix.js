@@ -430,6 +430,7 @@ export default function create(state, app) {
 
   function buildView() {
     view = new TimelineView(timelineHost, {
+      playSpan: 10,
       header: 22,
       lanes: [],
       onPointerUp: (p) => {
@@ -994,7 +995,7 @@ export default function create(state, app) {
   /** Clips with no syllables yet (New project and Add clip make them so): their words are typed in Clips. */
   function unlabelledHint() {
     const bare = state.clips.filter((c) => !c.json.syllables.length).map((c) => c.json.id);
-    return bare.length ? `${bare.join(', ')} ${bare.length === 1 ? 'has' : 'have'} no words yet: label ${bare.length === 1 ? 'it' : 'them'} in the Clips tab` : '';
+    return bare.length ? `${bare.join(', ')} ${bare.length === 1 ? 'has' : 'have'} no words yet: label ${bare.length === 1 ? 'it' : 'them'} in the Map voice tab` : '';
   }
 
   function renderExport() {

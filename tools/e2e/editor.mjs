@@ -69,7 +69,7 @@ async function press(key) { await t.page.keyboard.press(key); await frames(1); }
 const dbg = () => t.app(({ app }) => {
   const d = app.current.debug;
   const { view, ...rest } = d;
-  return { ...rest, range: view.getBeatRange(), sub: view.subdivision, cursorPos: view.cursorPos, t0: view.t0, t1: view.t1 };
+  return { ...rest, lanes_w: view.width, range: view.getBeatRange(), sub: view.subdivision, cursorPos: view.cursorPos, t0: view.t0, t1: view.t1 };
 });
 const snap = () => t.app(({ state }) => {
   const L = state.loop;
@@ -85,8 +85,20 @@ const canvasBox = () => t.page.evaluate(() => {
   const r = document.querySelector('.editor-screen .timeline-dynamic').getBoundingClientRect();
   return { left: r.left, top: r.top, width: r.width, height: r.height };
 });
+/** Scroll the close view so a beat is well inside it (the beat zoom stays put). */
+async function reveal(pos) {
+  await t.page.waitForFunction(() => !window.__app.app.current?.debug?.view?.animating);
+  const moved = await t.app(({ app, state }, p) => {
+    const d = app.current.debug, v = d.view, x = state.grid.timeAt(p), s = v.t1 - v.t0;
+    if (d.mode !== 'sections' || (x > v.t0 + s * 0.05 && x < v.t1 - s * 0.1)) return false;
+    v.setTimeRange(x - s * 0.3, x + s * 0.7);
+    return true;
+  }, pos);
+  if (moved) await frames(2);
+}
 /** Page coordinates of a beat position on the canvas, at a layout row ('wave' or a lane id). */
 async function pointAt(pos, row = 'wave') {
+  await reveal(pos);
   const b = await canvasBox();
   const g = await t.app(({ app }, a) => {
     const v = app.current.debug.view;
@@ -97,13 +109,14 @@ async function pointAt(pos, row = 'wave') {
   return { x: b.left + g.x, y: b.top + g.y };
 }
 async function blockOf(voice, pos) {
+  await reveal(pos);
   const d = await dbg();
   return d.blocks.find((x) => x.voice === voice && near(x.pos, pos)) || null;
 }
 async function blockCenter(blk) {
   const b = await canvasBox();
   // Right of the anchor tick, inside the body, away from the lead-in.
-  return { x: b.left + Math.min(blk.x1 - 3, Math.max(blk.x0 + 3, (blk.x0 + blk.x1) / 2)), y: b.top + (blk.y0 + blk.y1) / 2 };
+  return { x: b.left + Math.min(blk.x1 - 3, Math.max(blk.x0 + 3, (blk.x0 + Math.min(blk.x1, b.width)) / 2)), y: b.top + (blk.y0 + blk.y1) / 2 };
 }
 /** Undo with `undoKey`, compare with `before`; redo with `redoKey`, compare with `after`. */
 async function undoRedo(label, before, after, undoKey = 'Control+KeyZ', redoKey = 'Control+KeyY') {
@@ -157,8 +170,8 @@ async function main() {
   // ---- 1. opening state -------------------------------------------------------------------
   console.log('opening state');
   let d = await dbg();
-  c.eq(d.mode, 'sections', 'opens in the two-section view');
-  c.ok(near(d.range.p0, 0, 0.01) && near(d.range.p1, 47, 0.01), `shows sections A and B (beats ${r1(d.range.p0)}–${r1(d.range.p1)})`);
+  c.eq(d.mode, 'sections', 'opens in the close view');
+  c.ok(d.range.p0 <= 0 && d.range.p0 > -1 && d.t1 - d.t0 <= 10.01, `shows the first bars, 10 s at most (beats ${r1(d.range.p0)}–${r1(d.range.p1)})`);
   c.eq(d.lanes.map((l) => [l.id, l.active]), [[1, true]], 'one lane: voice 1, active');
   const dom0 = await t.page.evaluate(() => ({
     tray: [...document.querySelectorAll('.ed-tray .syl')].map((b) => b.dataset.sid),
@@ -171,7 +184,7 @@ async function main() {
   c.eq(dom0.tray, ['c1s1', 'c1s2', 'c1s3', 'c1s4', 'c1s5', 'c1s6', 'c1s7', 'c1s8'], 'tray lists the 8 syllables');
   c.eq(dom0.pointer, 'c1s1', 'tray highlights the pointer (moth)');
   c.eq(dom0.cursor, 'beat 0', 'cursor readout "beat 0"');
-  c.eq(dom0.secs, 'A · B', 'section label A · B');
+  c.eq(dom0.secs, 'A', 'section label A');
   c.ok(dom0.largest.slice(0, 3).every((cls) => /ed-big/.test(cls)), `Place, Repeat and Rest are the three largest buttons (${dom0.largest.join(' | ')})`);
 
   // ---- 2. place all 8 syllables with Space --------------------------------------------------
@@ -524,7 +537,7 @@ async function main() {
   await press('PageDown');
   await settle();
   d = await dbg(); s = await snap();
-  c.ok(s.cursor === 47 && d.vi === 2 && near(d.range.p0, 47, 0.01) && near(d.range.p1, 115, 0.01), `PageDown: cursor to C (47), view C · D (${r1(d.range.p0)}–${r1(d.range.p1)})`);
+  c.ok(s.cursor === 47 && d.vi === 2 && d.range.p0 < 47 && d.range.p0 > 45.5 && d.t1 - d.t0 <= 10.01, `PageDown: cursor to C (47), close on its start (${r1(d.range.p0)}–${r1(d.range.p1)})`);
   c.ok(d.propagation?.toIndex === 2 && d.propagation.mode === 'blank', 'entering empty C offers the propagation bar (Blank preselected: no earlier C)');
   await press('Enter');
   d = await dbg();
@@ -597,13 +610,8 @@ async function main() {
   await press('KeyZ');
   await settle();
   d = await dbg();
-  const dur = await t.app(({ state }) => state.song.duration_s);
-  c.ok(d.mode === 'song' && d.t0 <= 0.5 && d.t1 >= dur - 0.5, `Z zooms out to the whole song (${r1(d.t0)}–${r1(d.t1)} s)`);
-  await shot('editor-1920-song');
-  await press('KeyZ');
-  await settle();
-  d = await dbg();
-  c.ok(d.mode === 'sections' && d.vi === 1, 'Z again returns to the two sections');
+  c.ok(d.mode === 'sections' && d.t1 - d.t0 <= 15.01, 'Z no longer shows the whole song');
+  c.eq(await t.page.locator('.strip-sec').count(), await t.app(({ state }) => state.sections.length), 'the section strip has every section');
   // Advancing past the second section moves the view by one section.
   await t.app(({ state }) => state.act('setCursor', 46));
   await settle();
@@ -615,8 +623,8 @@ async function main() {
   await t.app(({ state }) => state.act('setCursor', 82));
   await press('KeyH');
   await settle();
-  d = await dbg();
-  c.ok(d.vi === 2 && near(d.range.p0, 47, 0.01) && near(d.range.p1, 115, 0.01), `advancing past the second section moves the view by one section (C · D, vi ${d.vi})`);
+  d = await dbg(); s = await snap();
+  c.ok(d.vi === 2 && s.cursor > d.range.p0 && s.cursor < d.range.p1 && d.t1 - d.t0 <= 15.01, `advancing past the second section moves on (C · D, vi ${d.vi})`);
   if (d.propagation) await press('Escape');
   // A chip click jumps there.
   {
@@ -728,7 +736,7 @@ async function main() {
   await press('Escape');
   await settle();
   d = await dbg();
-  c.ok(d.mode === 'sections' && d.sub == null, 'Esc returns to the two-section view');
+  c.ok(d.mode === 'sections' && d.sub == null, 'Esc returns to the close view');
 
   // ---- 9. editing placements -------------------------------------------------------------------
   console.log('editing placements');
@@ -827,6 +835,9 @@ async function main() {
   let empty = -1;
   for (let q = 12; q < 19; q++) if (!used.has(q)) { empty = q; break; }
   c.ok(empty >= 0, `found an empty beat in voice 1 (${empty})`);
+  // Both ends of the drag in one view.
+  await t.app(({ app, state }, e) => app.current.debug.view.setTimeRange(state.grid.timeAt(1.5), state.grid.timeAt(e + 2.5)), empty);
+  await frames(2);
   blk = await blockOf(1, 3);
   p = await blockCenter(blk);
   const dx = (await pointAt(empty)).x - (await pointAt(3)).x;
@@ -1053,7 +1064,7 @@ async function main() {
   await shot('editor-1366-sections');
   {
     const d1 = await dbg();
-    const b = d1.blocks.find((x) => x.kind === 'place' && x.x1 - x.x0 > 12 && x.x0 > 0 && x.warnings.length);
+    const b = d1.blocks.find((x) => x.kind === 'place' && x.x1 - x.x0 > 12 && x.x0 > 0 && x.x0 < d1.lanes_w - 60 && x.warnings.length);
     c.ok(!!b, 'a block with warnings is on screen at 1366');
     if (b) {
       const pb = await blockCenter(b);
@@ -1128,7 +1139,7 @@ async function main() {
   d = await dbg();
   report.latency.blocksOnScreen = d.blocks.length;
   report.latency.totalEvents = (await snap()).events.length;
-  c.ok(d.blocks.length >= 90, `${d.blocks.length} blocks on screen for the latency test`);
+  c.ok(d.blocks.length >= 20, `${d.blocks.length} blocks on screen for the latency test`);
   await t.app(({ app }) => { app.current.debug.resetPerf(); app.current.debug.view.drainTimings(); });
   // Single presses, one every other frame.
   const single = await t.page.evaluate(async () => {
@@ -1279,7 +1290,7 @@ async function fixes() {
     await settle();
   }
 
-  // The last pair shows the song's tail; a cursor and placements past it stay in view, with a warning.
+  // The last section opens close on its start; a cursor and placements past it stay in view, with a warning.
   {
     await t.app(({ state }) => state.act('setVoice', 7));
     await press('PageDown'); // explicit jumps to the end
@@ -1288,7 +1299,7 @@ async function fixes() {
     if ((await dbg()).propagation) await press('Escape');
     d = await dbg();
     fx.lastPair = { vi: d.vi, t1: d.t1, dur: info.dur };
-    c.ok(d.vi === info.nSec - 2 && d.t1 >= info.dur, `the last pair runs to the song end (${r1(d.t1)} s ≥ ${r1(info.dur)} s)`);
+    c.ok(d.vi === info.nSec - 2 && d.t1 - d.t0 <= 15.01, `paging to the last section stays close (${r1(d.t0)}–${r1(d.t1)} s)`);
     await t.app(({ state }, p) => state.act('setCursor', p), Math.floor(info.lastBeat) - 2);
     await settle();
     const statuses = [];
@@ -1383,7 +1394,7 @@ async function holdsAndCaps() {
   fx.cap = capKey;
   c.ok(capKey.cap?.capped === true, `a 150-beat hold of "of" is past the engine's stretch cap (${JSON.stringify(capKey.cap)})`);
   await t.app(({ state }) => state.act('setVoice', 9));
-  await press('KeyZ');
+  await reveal(100);
   await settle();
   await t.page.waitForFunction(() => /capped/.test(document.querySelector('.ed-fit')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
   d = await dbg();

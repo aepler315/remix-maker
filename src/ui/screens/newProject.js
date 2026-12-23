@@ -3,7 +3,7 @@
 // takes it from the fingerprint cache), adds every clip with no slices and no
 // words yet, stores the folder and opens the grid check. Audio first (owner
 // decision 2026-12-18, "Words first"): nothing asks for a transcript; the
-// Clips tab finds each clip's words and the user types them in its labeler.
+// Map voice tab finds each clip's words and the user types them in its labeler.
 import { h, clear, Disposer, toast, loadCss, fileDrop, fmtBytes, fmtTime } from '../dom.js';
 import { decodeFile, sumBuffers, readAudioTags, sniffAudio, titleFromFileName } from '../../audio/decode.js';
 import { safeFileName, uniqueName, newProjectId } from '../../store/projectStore.js';
@@ -13,7 +13,7 @@ import { monoOf, folderTextFiles } from '../state.js';
 if (typeof document !== 'undefined') loadCss(new URL('./newProject.css', import.meta.url));
 
 /** The clips panel's note: no transcript here, the words are typed in Clips. */
-export const CLIPS_NOTE = 'Just the audio. Once the project is created, the Clips tab finds the words in each clip and you type them: type, Enter, type, Enter.';
+export const CLIPS_NOTE = 'Just the audio. Once the project is created, the Map voice tab finds the words in each clip and you type them: type, Enter, type, Enter.';
 
 /**
  * A new project's clip json: the audio alone, with no slices, no labels, no
@@ -415,7 +415,8 @@ export default function create(state, app) {
       app.lastCreate = { ms, cacheHit: result.cacheHit, steps: progress.times, analysis: result.timings, warnings: result.warnings };
       console.info(`project created in ${ms} ms${result.cacheHit ? ' (cached analysis)' : ''}`, result.timings);
       app.resetScreens();
-      await app.show('grid');
+      // Straight to the words: the song screens are there for a grid that is off.
+      await app.show('clips');
       toast(result.cacheHit ? `Created ${result.args.folder.name} from the cached analysis` : `Created ${result.args.folder.name} in ${(ms / 1000).toFixed(1)} s`);
       for (const w of [...warns.filter((x) => /cannot be decoded/.test(x)), ...result.warnings]) toast(w, 'warn', 8000);
     } catch (e) {
@@ -484,7 +485,7 @@ export default function create(state, app) {
     if (song.tags.artist) songJson.artist = song.tags.artist; else delete songJson.artist;
 
     // Every clip goes in as its audio alone: no slices and no words yet. The
-    // Clips tab finds its words and opens the labeler for the user to type them.
+    // Map voice tab finds its words and opens the labeler for the user to type them.
     progress.enter('clips');
     const warnings = [];
     const clipEntries = [];

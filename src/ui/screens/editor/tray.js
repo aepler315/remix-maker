@@ -69,7 +69,7 @@ export class Tray {
       const head = h('button.tray-clip-head', { type: 'button', dataset: { clip: json.id }, title: 'Make this the active clip (Tab cycles)' },
         h('span.swatch', { style: { background: `var(${colorVarOf(ci)})` } }), json.id, voice);
       const el = h('div.tray-clip', { dataset: { clip: json.id } },
-        head, h('div.tray-phrases', null, phrases.length ? phrases : h('span.muted.small', null, 'No words yet: label this clip in the Clips tab')));
+        head, h('div.tray-phrases', null, phrases.length ? phrases : h('span.muted.small', null, 'No words yet: label this clip in the Map voice tab')));
       // Custom properties need setProperty (Object.assign on style ignores them).
       el.style.setProperty('--clip-color', `var(${colorVarOf(ci)})`);
       this.clipEls.set(json.id, { el, voice });

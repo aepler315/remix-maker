@@ -389,7 +389,7 @@ export default function create(state, app) {
     fill(clipsPanel,h('div.row', null, h('h2', null, `Clips (${list.length})`), h('span.spacer'),
       h('button.link', { onclick: () => app.show('clips') }, 'Open the slice editor →')));
     if (!list.length) {
-      clipsPanel.append(h('p.muted', null, 'No speech clip yet. Add one in the Clips tab.'));
+      clipsPanel.append(h('p.muted', null, 'No speech clip yet. Add one in the Map voice tab.'));
       return;
     }
     list.forEach((c, i) => {
@@ -415,7 +415,7 @@ export default function create(state, app) {
           regions ? h('span.chip', null, `${regions} region${regions === 1 ? '' : 's'}`) : null,
           h('button.btn.small.edit-slices', { onclick: () => app.show('clips', { clipId: json.id }) }, unlabelled ? 'Label words' : 'Edit slices')),
         h('div.transcript-line', null, json.transcript ? `“${json.transcript}”`
-          : unlabelled ? h('span.warn-text.label-hint', null, 'No words yet: label this clip in the Clips tab (its words are found for you to type)')
+          : unlabelled ? h('span.warn-text.label-hint', null, 'No words yet: label this clip in the Map voice tab (its words are found for you to type)')
             : h('span.muted', null, 'No transcript')),
         canvas);
       clipsPanel.append(card);
@@ -564,7 +564,7 @@ export default function create(state, app) {
     state.setViewSection(0);
     // A fresh editor: a cached one keeps its own zoom (whole song, one beat),
     // and the spec opens on sections 1 and 2.
-    await app.show('editor', { fresh: true });
+    await app.show('editor', { fresh: true, tap: !state.project.events.length });
   }
 
   function disposeViews() { songView.dispose(); clipsView.dispose(); defaultsView.dispose(); }
