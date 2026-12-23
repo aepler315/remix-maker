@@ -33,11 +33,16 @@
 // natural body. The next syllable in its voice still ends it if its audio
 // starts first, and rests cut it as usual. endReason 'length'.
 //
+// Joined (owner decision, 2026-12-23): a placement whose next one is joined to
+// it (join.js) is fitted to meet it, longer or shorter. endReason 'next'.
+//
 // Note the spec's Core concepts table defines a slot anchor-to-anchor, but the
 // Length section (followed here) ends the body at the next syllable's audio
 // start, so the next lead-in is heard in full.
 
 import { cutSeconds } from './trim.js';
+import { isJoined } from './join.js';
+import { runEnds, sliceOf } from './slices.js';
 import { BeatGrid, sectionIndexAt } from './grid.js';
 import { effectiveSettings, clipIdOf, holdBeats, transposeSt } from './project.js';
 import { PitchContext, pitchTargetIn, DEFAULT_CONFIDENCE_THRESHOLD } from './pitchTarget.js';
@@ -115,7 +120,7 @@ export function renderLengths(entry, sampleRate) {
  * PlanEntry (contract fields first, then extras):
  *   key ("voice@pos"), voice, pos, syllableId, clipId, section (index into song.sections, -1 with none),
  *   anchorTime, leadIn, naturalBody, lengthMode, bodyOut, stretch, audioStart, audioEnd,
- *   endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold' | 'length'), fadeInMs, fadeOutMs,
+ *   joined / joinedPrev (a seam at its end / start), endReason ('next' | 'rest' | 'hard-rest' | 'natural' | 'section-end' | 'hold' | 'length'), fadeInMs, fadeOutMs,
  *   truncateAt, pitch (pitch.shift includes the semitone ticks; pitch.transposeSt = syllable default +
  *   placement tick, pitch.baseShift = the mode's own shift), formantPreserve, fill, warnings,
  *   + eventIndex, sectionLabel, sliceStart/sliceEnd (clip seconds), renderBody (audioEnd − anchorTime:
@@ -171,7 +176,13 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
     if (e.type !== 'place') { meet[i] = t; continue; }
 
     const syllableId = String(e.syllable);
-    const hit = sylIndex.get(syllableId);
+    let hit = sylIndex.get(syllableId);
+    if (!hit) {
+      // A word: a run of syllables (slices.js), kept for its next placement.
+      const [first] = runEnds(syllableId);
+      const at = sylIndex.get(first), run = at && sliceOf(at.clip, syllableId);
+      if (run) sylIndex.set(syllableId, (hit = { ...at, syl: run }));
+    }
     const syl = hit?.syl;
     const s = effectiveSettings(project, e);
     let start = num(syl?.start), end = num(syl?.end);
@@ -231,6 +242,8 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       missing,
       holdEnd: null,
       lenEnd: null,
+      joined: false,
+      joinedPrev: false,
     };
     const hb = holdBeats(e.hold), lb = holdBeats(e.len);
     if (hb > 0) entry.holdEnd = pos + hb;
@@ -258,8 +271,16 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       const entry = plan[entryAt[i]];
       if (entry.missing) continue;
 
+      const after = k + 1 < list.length ? list[k + 1] : -1;
       const hEnd = entry.holdEnd;
-      if (entry.lenEnd !== null) {
+      if (after >= 0 && entryAt[after] >= 0 && isJoined(e, events[after])) {
+        // Joined: it runs to the seam whatever its own length says.
+        entry.joined = true;
+        plan[entryAt[after]].joinedPrev = true;
+        entry.holdEnd = entry.lenEnd = null;
+        entry.fill = 1;
+        fitStretch(entry, events[after], meet[after], plan[entryAt[after]]);
+      } else if (entry.lenEnd !== null) {
         const j = k + 1 < list.length ? list[k + 1] : -1;
         const T = g.timeAt(entry.lenEnd);
         if (j >= 0 && (events[j].pos <= entry.lenEnd + 1e-6 || meet[j] <= T + T_EPS)) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);

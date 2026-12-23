@@ -36,6 +36,8 @@
 // animation frame, so held Enter costs one plan build and one frame per key.
 
 import { cutPlacement, spanOf } from '../../../core/trim.js';
+import { chainOf, isJoined, joinChunks, moveChain, moveSeam, seamRange, sizesOf, splitRun, unjoin } from '../../../core/join.js';
+import { syllablesIn } from '../../../core/slices.js';
 import { noteLength, nextNoteLength, setNoteLength, noteName } from '../../../core/noteLength.js';
 import { h, fill, Disposer, rafThrottle, toast, fmtTime, loadCss } from '../../dom.js';
 import { TimelineView } from '../../canvas/timeline.js';
@@ -141,7 +143,9 @@ export default function create(state, app) {
   const nextBtn = btn('.small.ed-next', '▶', 'Next section (PageDown)', () => pageBy(+1));
   const snapSel = h('select.ed-snap.num', { title: 'What taps, clicks and drags snap to' }, SNAPS.map(([v, t]) => h('option', { value: String(v) }, t)));
   snapSel.addEventListener('change', () => { const v = snapSel.value; state.setDefaults({ snap: v === 'step' ? v : Number(v) }); snapSel.blur(); });
-  const tapBtn = btn('.small.primary.ed-tap', ['Tap in ', kbd('A')], 'Place syllables by tapping along to the song (A)', () => openTap());
+  const unitSel = h('select.ed-unit', { title: 'What one tap or Enter places' }, [['word', 'Words'], ['syllable', 'Syllables']].map(([v, t]) => h('option', { value: v }, t)));
+  unitSel.addEventListener('change', () => { state.setDefaults({ unit: unitSel.value }); unitSel.blur(); });
+  const tapBtn = btn('.small.primary.ed-tap', ['Tap in ', kbd('A')], 'Place words by tapping along to the song (A)', () => openTap());
   const fineBtn = btn('.small.ed-fine', ['Edit by hand ', kbd('Esc')], 'Close tap in and show every editing tool (Esc)', () => tapIn.close());
   const cursorText = h('span.ed-cursor.num');
   const cursorBar = h('span.ed-cursor-bar.num.muted');
@@ -161,6 +165,7 @@ export default function create(state, app) {
     h('div.ed-pos', null, h('span.k', null, 'Cursor'), cursorText, cursorBar, cursorTime),
     h('div.ed-clip-pick', null, h('span.k', null, 'Clip'), clipsBox, h('span.key', { title: 'Tab / Shift+Tab' }, 'Tab')),
     h('label.ed-voice', null, h('span.k', null, 'Voice'), voiceInput),
+    h('label.ed-snap-field', null, h('span.k', null, 'Place'), unitSel),
     h('label.ed-snap-field', null, h('span.k', null, 'Snap'), snapSel),
     h('span.spacer'),
     fineBtn, fitChip, copyBtn, melodyBtn, ctxBtn, playBtn, tapBtn);
@@ -234,7 +239,10 @@ export default function create(state, app) {
     onTick: (delta) => tickSelected(delta),
     onSylTick: (delta) => tickSyllableDefault(delta),
     onNote: (dir) => changeNote(dir),
+    onJoin: () => toggleJoin(),
+    onSplit: () => splitSelected(),
   });
+  tray.el.querySelector('.tray-head').append(inspector.links);
   const dock = h('footer.ed-dock', null, tapIn.panel, actions, tray.el, inspector.el);
 
   const el = h('section.screen.editor-screen', { dataset: { mode: 'sections' } }, topBar, strip, stage, dock);
@@ -346,7 +354,7 @@ export default function create(state, app) {
     blocks.draw(ctx, v, {
       plan, events: state.project.events, grid: state.grid, lanes: ui.laneMap,
       colorOf, labelOf, colors: ui.colors,
-      selected: ui.sel, dimKey: ui.drag?.moved && ui.drag.kind === 'place' ? ui.drag.key : null,
+      selected: ui.sel, dimKeys: ui.drag?.moved ? ui.drag.keys : null,
       isFitted: state.services.renderer ? isFitted : null,
       cappedOf: state.services.renderer?.cappedFor ? cappedOf : null,
     });
@@ -467,13 +475,28 @@ export default function create(state, app) {
     const g = ui.drag;
     if (g?.moved && g.resize) {
       drawGhost(ctx, v, { t0: g.tStart, t1: state.grid.timeAt(g.pos + g.newLen), tAnchor: g.tAnchor, lane: ui.laneMap.get(g.voice), color: g.color, text: `${formatPosition(g.newLen)} long` });
+    } else if (g?.moved && g.seam) {
+      const tA = state.grid.timeAt(g.newPos), cut = tA - (g.tAnchor - g.tStart);
+      const lane = ui.laneMap.get(g.voice);
+      drawGhost(ctx, v, { t0: g.prevStart, t1: cut, tAnchor: g.prevAnchor, lane, color: g.color, text: '' });
+      drawGhost(ctx, v, { t0: cut, t1: g.last ? tA + (g.tEnd - g.tAnchor) : g.tEnd, tAnchor: tA, lane, color: g.color, text: formatPosition(g.newPos) });
     } else if (g?.moved) {
-      const tA = state.grid.timeAt(g.newPos);
-      drawGhost(ctx, v, {
-        t0: tA - (g.tAnchor - g.tStart), t1: tA + (g.tEnd - g.tAnchor), tAnchor: tA,
-        lane: ui.laneMap.get(g.newVoice), color: g.color,
-        text: `${formatPosition(g.newPos)}${g.newVoice !== g.voice ? ` · voice ${g.newVoice}` : ''}`,
-      });
+      const by = state.grid.timeAt(g.newPos) - g.tAnchor;
+      const lane = ui.laneMap.get(g.newVoice);
+      const j = g.join;
+      for (const p of g.pieces) {
+        drawGhost(ctx, v, {
+          t0: p.t0 + by, t1: p.t1 + by, tAnchor: p.tA + by, lane, color: g.color,
+          text: p.pos !== g.pos ? '' : j ? `Join ${j.side} “${j.label}”` : `${formatPosition(g.newPos)}${g.newVoice !== g.voice ? ` · voice ${g.newVoice}` : ''}`,
+        });
+      }
+      if (j) {
+        ctx.strokeStyle = ui.colors.cursor;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(j.x0, j.y0 - 1, j.x1 - j.x0, j.y1 - j.y0 + 2);
+        ctx.fillStyle = ui.colors.cursor;
+        ctx.fillRect((j.side === 'before' ? j.x0 : j.x1) - 3, j.y0 - 4, 6, j.y1 - j.y0 + 8);
+      }
     }
     // Key-to-frame latency: this runs in the first frame after the key.
     if (perf.keyAt) {
@@ -488,7 +511,7 @@ export default function create(state, app) {
     const L = loop();
     const voices = laneVoices(voicesInUse(state.project), L.activeVoice);
     const H = view.height || tlHost.clientHeight || 400;
-    const full = H >= 560 ? 54 : H >= 380 ? 42 : 32;
+    const full = H >= 560 ? 96 : H >= 380 ? 76 : 40;
     const budget = Math.max(full, H - 22 - Math.max(110, Math.round(H * 0.42)));
     const ai = voices.indexOf(L.activeVoice);
     const hs = laneHeights(voices.length, ai, { budget, full, min: 22, strip: 5 });
@@ -808,15 +831,78 @@ export default function create(state, app) {
     return change;
   }
 
-  function moveSelected(pos, voice, label = 'move') {
+  /**
+   * One undoable edit of joined chunks: fn(event, project, { grid, sizeOf })
+   * returns the event to keep selected. Sizes are read before anything moves.
+   */
+  function editChain(label, fn) {
+    const s = ui.sel;
+    if (!s || !state.loop) return null;
+    const ctx = { grid: state.grid, sizeOf: sizesOf(state.plan) };
+    let kept = null;
+    const change = state.edit(label, (project) => {
+      const ev = findEvent(project, s.voice, s.pos);
+      if (ev) kept = fn(ev, project, ctx) ?? null;
+      if (kept) kept = { type: kept.type, voice: kept.voice, pos: kept.pos };
+    });
+    if (kept) ui.sel = kept;
+    revalidateSelection();
+    view?.invalidateStatic();
+    touch('inspector', 'tray', 'lanes');
+    const now = selectedEvent();
+    if (now?.type === 'place') { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+    return change;
+  }
+
+  function joinSelected(target, side, alone = false) {
+    const name = labelOf(target.syllable);
+    editChain('join', (ev, project, ctx) => {
+      if (alone) unjoin(project, ev, ctx);
+      return joinChunks(project, ev, findEvent(project, target.voice, target.pos), side, ctx) ?? ev;
+    });
+    const ev = selectedEvent();
+    if (ev) setStatus(`Joined ${labelOf(ev.syllable)} to ${name}. Drag the seam to move where they meet, J to separate`);
+  }
+
+  /** J: separate the selected chunk from the ones it is joined to, or join it to its nearest neighbour. */
+  function toggleJoin() {
+    const ev = selectedEvent();
+    if (ev?.type !== 'place') { setStatus('Click a word first, then J joins it to its neighbour'); return; }
+    if (chainOf(state.project, ev).length > 1) {
+      editChain('unjoin', (e, project, ctx) => { unjoin(project, e, ctx); return e; });
+      setStatus(`Separated ${labelOf(ev.syllable)}`);
+      return;
+    }
+    const list = state.project.events.filter((e) => e.voice === ev.voice && e.type === 'place');
+    const i = list.indexOf(ev), a = list[i - 1], b = list[i + 1];
+    if (!a && !b) { setStatus('Nothing else on this voice to join to'); return; }
+    if (a && (!b || ev.pos - a.pos <= b.pos - ev.pos)) joinSelected(a, 'after'); else joinSelected(b, 'before');
+  }
+
+  /** K: the selected word becomes one placement per syllable, joined, sounding where they did. */
+  function splitSelected() {
+    const ev = selectedEvent();
+    const entry = entryOf(ev);
+    const parts = ev?.type === 'place' ? syllablesIn(state.clipById(clipIdOf(ev.syllable))?.json, ev.syllable) : [];
+    if (parts.length < 2 || !entry || entry.missing) { setStatus(ev ? 'This is a single syllable already' : 'Click a word first, then K splits it into syllables'); return; }
+    const name = labelOf(ev.syllable);
+    let n = 1;
+    editChain('split', (e, project) => { n = splitRun(project, e, entry, parts, state.grid); return findEvent(project, e.voice, e.pos); });
+    setStatus(n > 1 ? `Split ${name} into ${n} syllables. Drag a seam to move it` : 'Only one syllable of it is left');
+  }
+
+  function moveSelected(pos, voice, label = 'move', alone = false) {
     const s = ui.sel;
     if (!s) return null;
     const np = canonicalPos(pos);
     if (Math.abs(np - s.pos) < 1e-9 && voice === s.voice) return null;
-    const change = editSelected(label, () => ({ moveTo: { pos: np, voice } }));
+    const isChain = !alone && chainOf(state.project, selectedEvent()).length > 1;
+    const change = editChain(label, (e, project, ctx) => {
+      if (alone) unjoin(project, e, ctx);
+      return moveChain(project, e, np - e.pos, voice);
+    });
     const ev = selectedEvent();
-    if (ev) setStatus(`${label === 'nudge' ? 'Nudged' : 'Moved'} ${ev.type === 'place' ? labelOf(ev.syllable) : 'rest'} to ${formatPosition(ev.pos)}${voice !== s.voice ? ` on voice ${voice}` : ''}${change?.removed?.length > 1 ? ' (replaced what was there)' : ''}`);
-    if (ev?.type === 'place') { try { state.services.transport?.audition?.(ev); } catch { /* sound is optional */ } }
+    if (ev) setStatus(`${label === 'nudge' ? 'Nudged' : 'Moved'} ${ev.type === 'place' ? labelOf(ev.syllable) : 'rest'} to ${formatPosition(ev.pos)}${voice !== s.voice ? ` on voice ${voice}` : ''}${change?.removed?.length > 1 && !isChain && !alone ? ' (replaced what was there)' : ''}`);
     return change;
   }
 
@@ -831,7 +917,12 @@ export default function create(state, app) {
     const ev = selectedEvent();
     if (!ev) return;
     const s = ui.sel;
-    state.edit('delete', (project) => { removeEvent(project, s.voice, s.pos); });
+    const ctx = { grid: state.grid, sizeOf: sizesOf(state.plan) };
+    state.edit('delete', (project) => {
+      const e = findEvent(project, s.voice, s.pos);
+      if (e?.type === 'place') unjoin(project, e, ctx);
+      removeEvent(project, s.voice, s.pos);
+    });
     ui.sel = null;
     view?.invalidateStatic();
     touch('inspector', 'tray', 'lanes');
@@ -937,7 +1028,20 @@ export default function create(state, app) {
     if (!r.event) { setStatus(r.message); return; }
     if (Math.abs(r.event.pos - ev.pos) > 1e-9 && findEvent(state.project, ev.voice, r.event.pos)) { setStatus('Another syllable starts exactly there'); return; }
     select(ev);
-    editSelected(side === 'end' ? 'cut end' : 'cut start', (e) => {
+    const ctx = { grid: state.grid, sizeOf: sizesOf(state.plan) };
+    // The cut leaves a gap, so a joint on that side goes.
+    const gap = side === 'end' || r.event.pos !== ev.pos;
+    editSelected(side === 'end' ? 'cut end' : 'cut start', (e, project) => {
+      if (gap) {
+        const list = project.events.filter((x) => x.voice === e.voice);
+        const i = list.indexOf(e);
+        if (side === 'end') { if (isJoined(e, list[i + 1])) delete list[i + 1].join; } else if (isJoined(list[i - 1], e)) {
+          const next = isJoined(e, list[i + 1]) ? list[i + 1] : null;
+          unjoin(project, e, ctx);
+          delete e.len;
+          if (next) next.join = canonicalPos(next.pos - r.event.pos);
+        } else if (isJoined(e, list[i + 1])) list[i + 1].join = canonicalPos(list[i + 1].pos - r.event.pos);
+      }
       for (const k of ['hold', 'len', 'cut_in', 'cut_out']) { if (r.event[k] === undefined) delete e[k]; else e[k] = r.event[k]; }
       return r.event.pos === e.pos ? null : { moveTo: { pos: r.event.pos, voice: e.voice } };
     });
@@ -976,7 +1080,7 @@ export default function create(state, app) {
     const dry = setNoteLength(copy, findEvent(copy, ev.voice, ev.pos), to, opts);
     if (!dry.ok) { setStatus(dry.message); return; }
     editSelected('note length', (e, project) => { setNoteLength(project, e, to, opts); });
-    setStatus(`${labelOf(ev.syllable)}: ${noteName(to)}${dry.moved ? ` · ${dry.moved} after it in the bar moved` : ''}`);
+    setStatus(`${labelOf(ev.syllable)}: ${noteName(to)}${dry.moved ? ` · ${dry.moved} after it moved` : ''}`);
     const now = selectedEvent();
     if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
   }
@@ -1127,7 +1231,26 @@ export default function create(state, app) {
     return canonicalPos(state.grid.posAt(Math.round(time * sr) / sr));
   }
 
+  /** Seconds a plan entry is drawn over. */
+  const boxOf = (e) => ({ pos: e.pos, tA: e.anchorTime, t0: e.audioStart, t1: e.soundEnd });
+
+  /** The block a dragged chunk would join if dropped now: the one under it. */
+  function dropTarget(g, p) {
+    const by = state.grid.timeAt(g.newPos) - g.tAnchor;
+    const x0 = view.timeToX(g.pieces[0].t0 + by), x1 = view.timeToX(g.pieces[g.pieces.length - 1].t1 + by);
+    let best = null, most = 0;
+    for (const b of blocks.list()) {
+      if (b.kind !== 'place' || b.ref.voice !== g.newVoice || b.ref.missing || g.keys.has(b.ref.key)) continue;
+      const over = Math.min(x1, b.x1) - Math.max(x0, b.x0);
+      if (over <= 0) continue;
+      const share = p.x >= b.x0 && p.x < b.x1 ? 1 : over / Math.min(x1 - x0, b.x1 - b.x0);
+      if (share >= 0.4 && share > most) { most = share; best = b; }
+    }
+    return best && { voice: best.ref.voice, pos: best.ref.pos, syllable: best.ref.syllableId, label: labelOf(best.ref.syllableId), side: (x0 + x1) / 2 < (best.x0 + best.x1) / 2 ? 'before' : 'after', x0: best.x0, x1: best.x1, y0: best.y0, y1: best.y1 };
+  }
+
   /** At the right edge of a block wide enough to have one: drags its length. */
+  const onSeam = (hit, x) => !!hit.ref.joinedPrev && hit.x1 - hit.x0 > 2 * EDGE_PX && x < hit.x0 + EDGE_PX;
   const onEdge = (hit, x) => hit.x1 - hit.x0 > 3 * EDGE_PX && x > hit.x1 - EDGE_PX;
 
   function onDown(p) {
@@ -1151,7 +1274,24 @@ export default function create(state, app) {
           grab: p.pos - ref.pos, startTime: p.time, x0: p.x, y0: p.y, newPos: ref.pos, newVoice: ref.voice, moved: false,
           color: isPlace ? colorOf(ref.clipId) : ui.colors.muted,
           resize: isPlace && onEdge(hit, p.x),
+          keys: new Set(isPlace ? [ref.key] : []), pieces: [isPlace ? boxOf(ref) : { pos: ref.pos, tA: tAnchor, t0: view.xToTime(hit.x0), t1: view.xToTime(hit.x1) }],
         };
+        if (isPlace && (ref.joined || ref.joinedPrev)) {
+          const chain = chainOf(state.project, findEvent(state.project, ref.voice, ref.pos)).map((e) => entryOf(e));
+          const i = chain.findIndex((e) => e.pos === ref.pos);
+          const k = onSeam(hit, p.x) ? i : ui.drag.resize && ref.joined ? i + 1 : -1;
+          if (k > 0) {
+            // A seam: it moves between its two chunks, the other seams stay.
+            const [a, b] = [chain[k - 1], chain[k]];
+            select({ type: 'place', voice: b.voice, pos: b.pos });
+            Object.assign(ui.drag, {
+              seam: true, resize: false, pos: b.pos, newPos: b.pos, key: b.key, keys: new Set([a.key, b.key]), grab: p.pos - b.pos,
+              tAnchor: b.anchorTime, tStart: b.audioStart, tEnd: b.soundEnd, prevStart: a.audioStart, prevAnchor: a.anchorTime,
+              last: k === chain.length - 1, range: seamRange(state.project, findEvent(state.project, b.voice, b.pos)),
+            });
+          } else if (p.shiftKey) ui.drag.alone = true;
+          else { ui.drag.keys = new Set(chain.map((e) => e.key)); ui.drag.pieces = chain.map(boxOf); }
+        }
         return true;
       }
     }
@@ -1189,7 +1329,9 @@ export default function create(state, app) {
         g.newPos = p.altKey
           ? freePos(g.tAnchor + (p.time - g.startTime))
           : snapTo(p.pos - g.grab, snapUnit());
+        if (g.seam) { g.newPos = canonicalPos(clamp(g.newPos, g.range.min, g.range.max)); view.invalidate(); return; }
         g.newVoice = p.area === 'lane' && p.lane != null ? p.lane : g.newVoice;
+        g.join = g.kind === 'place' && !p.altKey ? dropTarget(g, p) : null;
         view.invalidate();
         return;
       }
@@ -1199,7 +1341,7 @@ export default function create(state, app) {
     if (p.area === 'lane') {
       const hit = blocks.hit(p.x, p.y);
       showTip(hit, p);
-      view.setCursorStyle(!hit ? 'crosshair' : hit.kind === 'place' && onEdge(hit, p.x) ? 'ew-resize' : 'grab');
+      view.setCursorStyle(!hit ? 'crosshair' : hit.kind === 'place' && (onSeam(hit, p.x) || onEdge(hit, p.x)) ? 'ew-resize' : 'grab');
     } else {
       hideTip();
       view.setCursorStyle(p.area === 'header' && p.chip ? 'pointer' : 'crosshair');
@@ -1217,7 +1359,15 @@ export default function create(state, app) {
           const now = selectedEvent();
           if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
         }
-      } else if (g.moved && !p.cancelled) moveSelected(g.newPos, g.newVoice);
+      } else if (g.moved && g.seam) {
+        if (!p.cancelled && g.newPos !== g.pos) {
+          editChain('move seam', (e, project) => moveSeam(project, e, g.newPos));
+          setStatus(`Seam at ${formatPosition(g.newPos)}`);
+        }
+      } else if (g.moved && !p.cancelled) {
+        if (g.join) joinSelected(g.join, g.join.side, !!g.alone);
+        else moveSelected(g.newPos, g.newVoice, 'move', !!g.alone);
+      }
       else if (!p.cancelled) {
         // A clicked block takes the cursor, so Space plays from it and Enter replaces it.
         if (g.voice !== loop().activeVoice) doAct('setVoice', g.voice);
@@ -1299,6 +1449,7 @@ export default function create(state, app) {
     secLabel.textContent = s[k]?.label ?? '—';
     secLabel.title = s.length ? `Section ${k + 1} of ${s.length}` : '';
     snapSel.value = String(state.project.defaults.snap);
+    unitSel.value = L.unit;
     if (document.activeElement !== voiceInput) voiceInput.value = String(L.activeVoice);
     // Clip chips: rebuilt only when the clip list changes.
     const key = L.clipIds.join(',');
@@ -1511,6 +1662,8 @@ export default function create(state, app) {
       case 'KeyQ': if (!plain) return false; if (!e.repeat) cutAtPlayhead('start'); return true;
       case 'KeyW': if (!plain) return false; if (!e.repeat) cutAtPlayhead('end'); return true;
       case 'KeyS': if (!plain) return false; doAct('skip'); return true;
+      case 'KeyJ': if (!plain) return false; if (!e.repeat) toggleJoin(); return true;
+      case 'KeyK': if (!plain) return false; if (!e.repeat) splitSelected(); return true;
       case 'KeyZ':
         if (alt) return false;
         if (!ctrl) return false;
@@ -1601,6 +1754,7 @@ export default function create(state, app) {
   }
 
   function onClips() {
+    ui.unit = state.project.defaults.unit;
     indexClips();
     tray.render(state, clipColorVar);
     inspector.setSyllables(state.clips);
@@ -1614,6 +1768,7 @@ export default function create(state, app) {
   function syncAll() {
     readColors();
     indexClips();
+    ui.unit = state.project.defaults.unit;
     view.setAudio(peaksFor(state.songBuffer), state.song.duration_s || state.songBuffer?.duration);
     view.setGrid(state.grid);
     view.setSections(sections());
@@ -1654,7 +1809,7 @@ export default function create(state, app) {
       live.add(state.subscribe('session', () => afterSession(ui.explicit)));
       live.add(state.subscribe('song', () => onSong()));
       live.add(state.subscribe('clips', () => onClips()));
-      live.add(state.subscribe('project', () => { refreshNotes(); view?.invalidateStatic(); touch('inspector', 'buttons', 'readout'); }));
+      live.add(state.subscribe('project', () => { if (ui.unit !== state.project.defaults.unit) onClips(); refreshNotes(); view?.invalidateStatic(); touch('inspector', 'buttons', 'readout'); }));
       live.on(window, 'keydown', (e) => onSelectKey(e), true);
       const tr = state.services.transport;
       if (tr?.addEventListener) live.on(tr, 'state', (e) => onTransportState(e));
@@ -1718,6 +1873,7 @@ export default function create(state, app) {
           warnings: b.kind === 'place' ? [...(b.ref.warnings || [])] : [],
           holdEnd: b.kind === 'place' ? (b.ref.holdEnd ?? null) : null,
           ticks: b.kind === 'place' ? (b.ref.pitch?.transposeSt ?? 0) : 0,
+          joined: !!b.ref.joined, joinedPrev: !!b.ref.joinedPrev,
           cap: b.kind === 'place' ? (capBadge(cappedOf(b.ref)) || null) : null,
         })),
         blockStats: { ...blocks.stats },

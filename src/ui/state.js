@@ -26,6 +26,7 @@
 
 import { BeatGrid } from '../core/grid.js';
 import { parseProject, serializeProject, clipIdOf, remapEvent, transposeSt } from '../core/project.js';
+import { sliceOf, syllablesIn } from '../core/slices.js';
 import { snapSpans } from '../core/gridEdit.js';
 import { tempoCurve } from '../analysis/songJson.js';
 import { PlacementLoop } from '../core/loop.js';
@@ -198,7 +199,7 @@ export class AppState extends EventTarget {
   clipById(id) { return this.clips.find((c) => c.json.id === id) || null; }
   syllableById(sid) {
     const clip = this.clipById(clipIdOf(sid));
-    return clip?.json.syllables.find((s) => s.id === sid) || null;
+    return clip ? sliceOf(clip.json, sid) : null;
   }
   get sections() { return this.song?.sections || []; }
 
@@ -402,20 +403,22 @@ export class AppState extends EventTarget {
   setSyllableTranspose(clipId, syllableId, st) {
     const c = this.clipById(clipId);
     if (!c) throw new Error(`No clip ${clipId}`);
-    const find = () => this.clipById(clipId)?.json.syllables?.find((x) => x.id === syllableId) || null;
-    const syl = find();
+    // A word's tick goes to every syllable in it.
+    const find = () => syllablesIn(this.clipById(clipId)?.json, syllableId);
+    const syl = this.syllableById(syllableId);
     if (!syl) throw new Error(`No syllable ${syllableId} in clip ${clipId}`);
     const from = transposeSt(syl.transpose_st), to = transposeSt(st);
-    if (from === to && (syl.transpose_st === undefined || syl.transpose_st === to)) return null;
-    const apply = (v) => {
-      const x = find();
-      if (!x) return;
-      if (v) x.transpose_st = v; else delete x.transpose_st;
+    const old = find().map((x) => x.transpose_st);
+    if (old.every((v) => transposeSt(v) === to && (v === undefined || v === to))) return null;
+    const apply = (v, each = null) => {
+      const list = find();
+      if (!list.length) return;
+      list.forEach((x, i) => { const n = each ? transposeSt(each[i]) : v; if (n) x.transpose_st = n; else delete x.transpose_st; });
       this.emit('clips', { clipId, syllableId, reason: 'transpose', transpose_st: v });
     };
     const label = `syllable ${syl.label || syllableId} ${to > 0 ? '+' : ''}${to} st`;
     if (this.loop) {
-      this.loop.applyEdit(label, () => {}, { undo: () => apply(from), redo: () => apply(to) });
+      this.loop.applyEdit(label, () => {}, { undo: () => apply(from, old), redo: () => apply(to) });
       this.project.session = this.loop.toSession();
     }
     apply(to);

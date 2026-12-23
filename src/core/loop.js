@@ -10,7 +10,8 @@
 // unbounded and in memory only (spec: undo history is derived data).
 
 import { canonicalPos, samePos, sectionAt, POS_EPSILON } from './grid.js';
-import { putEvent, removeEvent, normalizeEvent, voicesInUse, clipIdOf, holdBeats, remapEvent } from './project.js';
+import { putEvent, removeEvent, findEvent, normalizeEvent, voicesInUse, clipIdOf, holdBeats, remapEvent } from './project.js';
+import { chunkAt, runEnds, sliceOf } from './slices.js';
 import { addBeats, LATTICE_MAX_DEN } from './positions.js';
 
 /**
@@ -211,6 +212,18 @@ export class PlacementLoop {
     });
   }
 
+  /** What one keypress places: 'word' or 'syllable'. */
+  get unit() { return this.project.defaults?.unit; }
+
+  /** { clipId, index, last, syllable } of a syllable or word id, or null. index and last are syllable indices. */
+  _find(id) {
+    const [a, b] = runEnds(id);
+    const x = this._syl.get(a), y = this._syl.get(b);
+    if (!x || !y) return null;
+    const syllable = a === b ? x.syllable : sliceOf(this._clipById.get(x.clipId), id);
+    return syllable && { clipId: x.clipId, index: x.index, last: y.index, syllable };
+  }
+
   _sylCount(clipId) {
     return this._clipById.get(clipId)?.syllables?.length || 0;
   }
@@ -232,7 +245,7 @@ export class PlacementLoop {
       this.pointers[id] = Number.isInteger(p) && n > 0 ? ((p % n) + n) % n : 0;
       // Any clip's syllable: a tray pick from another clip is what R repeats.
       const lu = s.last_used?.[id];
-      this.lastUsed[id] = typeof lu === 'string' && this._syl.has(lu) ? lu : null;
+      this.lastUsed[id] = typeof lu === 'string' && this._find(lu) ? lu : null;
       const v = s.clip_voices?.[id];
       this.clipVoices[id] = Number.isInteger(v) && v >= 1 ? v : i + 1;
     });
@@ -322,23 +335,23 @@ export class PlacementLoop {
   /** The section holding the cursor, or null. */
   get section() { return sectionAt(this.sections, this.cursor); }
 
-  /** The syllable "place next" would use for a clip. */
+  /** The word or syllable "place next" would use for a clip. */
   pointerSyllable(clipId = this.activeClip) {
     const clip = this._clipById.get(clipId);
     const syls = clip?.syllables;
     if (!syls?.length) return null;
-    return syls[this.pointers[clipId] ?? 0] ?? null;
+    return chunkAt(clip, this.pointers[clipId] ?? 0, this.unit)?.slice ?? null;
   }
 
   /** The syllable "repeat" would use: lastUsed, else the pointer syllable. */
   repeatSyllable(clipId = this.activeClip) {
     const id = this.lastUsed[clipId];
-    return (id && this._syl.get(id)?.syllable) || this.pointerSyllable(clipId);
+    return (id && this._find(id)?.syllable) || this.pointerSyllable(clipId);
   }
 
   /** Find a syllable object by id in any clip. */
   syllable(id) {
-    return this._syl.get(id)?.syllable ?? null;
+    return this._find(id)?.syllable ?? null;
   }
 
   /** Song time of the cursor (null without a grid). */
@@ -395,13 +408,17 @@ export class PlacementLoop {
 
   _advancePointer(clipId, fromIndex) {
     const n = this._sylCount(clipId);
-    const next = fromIndex + 1;
+    const chunk = chunkAt(this._clipById.get(clipId), fromIndex, this.unit);
+    const next = (chunk?.last ?? fromIndex) + 1;
     this.pointers[clipId] = next >= n ? 0 : next;
     return next >= n;
   }
 
   _placeEvent(syllableId, opposite) {
     const ev = { type: 'place', voice: this.activeVoice, pos: this.cursor, syllable: syllableId };
+    // Replacing a joined chunk keeps its joint.
+    const old = findEvent(this.project, ev.voice, ev.pos);
+    if (old?.join) ev.join = old.join;
     if (opposite) {
       const def = this.project.defaults?.length_mode === 'overlap' ? 'overlap' : 'natural';
       ev.override = { length_mode: LENGTH_OPPOSITE[def] };
@@ -431,7 +448,7 @@ export class PlacementLoop {
   repeat({ opposite = false } = {}) {
     const clipId = this.activeClip;
     const lastId = this.lastUsed[clipId];
-    const last = lastId ? this._syl.get(lastId)?.syllable : null;
+    const last = lastId ? this._find(lastId)?.syllable : null;
     const syl = last || this.pointerSyllable(clipId);
     if (!syl) return emptyChange('No syllables loaded', 'repeat');
     const before = this._snap();
@@ -541,11 +558,11 @@ export class PlacementLoop {
    * syllable's clip, even when that syllable comes from another clip.
    */
   pick(syllableId, { opposite = false } = {}) {
-    const hit = this._syl.get(syllableId);
+    const hit = this._find(syllableId);
     if (!hit) return emptyChange(`Unknown syllable ${syllableId}`, 'pick');
     const before = this._snap();
     const { event, replaced } = this._placeEvent(syllableId, opposite);
-    const wrapped = this._advancePointer(hit.clipId, hit.index);
+    const wrapped = this._advancePointer(hit.clipId, hit.last);
     this.lastUsed[hit.clipId] = syllableId;
     if (this.activeClip) this.lastUsed[this.activeClip] = syllableId;
     this._advance();
@@ -680,7 +697,7 @@ export class PlacementLoop {
   setLastUsed(clipId, syllableId) {
     if (!this.clipIds.includes(clipId)) return;
     if (syllableId === null) this.lastUsed[clipId] = null;
-    else if (this._syl.has(syllableId)) this.lastUsed[clipId] = syllableId;
+    else if (this._find(syllableId)) this.lastUsed[clipId] = syllableId;
     else return;
     this._sync();
   }

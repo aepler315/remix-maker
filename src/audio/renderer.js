@@ -25,6 +25,7 @@
 
 import { renderLengths, buildRenderPlan } from '../core/renderPlan.js';
 import { putEvent } from '../core/project.js';
+import { sliceOf } from '../core/slices.js';
 import { fitJobKey, shapeClip, fitSegmentOf } from '../engine/rubberband.js';
 
 /** Settled decisions: the job's source id, so fitJobKey never hashes samples. */
@@ -176,7 +177,7 @@ export function rawSliceOf(entry, clip) {
   if (!mono || !(sr > 0)) return null;
   const b = sliceBounds(entry, sr, mono.length);
   if (!b) return null;
-  const syl = clip.json?.syllables?.find((s) => s.id === entry.syllableId);
+  const syl = sliceOf(clip.json, entry.syllableId);
   const samples = shapeClip(mono.subarray(b[0], b[1]), {
     fadeInMs: Number.isFinite(syl?.fade_in_ms) ? syl.fade_in_ms : 4,
     fadeOutMs: Number.isFinite(syl?.fade_out_ms) ? syl.fade_out_ms : 4,

@@ -128,7 +128,7 @@ export class BlockLayer {
    * @param {import('../../canvas/timeline.js').TimelineView} v
    * @param {{ plan: object[], events: object[], grid: object, lanes: Map<number, {y: number, h: number}>,
    *   colorOf: (clipId: string) => string, labelOf: (sid: string) => string, colors: object,
-   *   selected: {voice: number, pos: number}|null, dimKey: string|null,
+   *   selected: {voice: number, pos: number}|null, dimKeys: Set<string>|null,
    *   isFitted?: (entry: object) => boolean, cappedOf?: (entry: object) => object|null }} o
    *   isFitted: false draws the block as still fitting; cappedOf: renderer.cappedFor's answer
    */
@@ -243,7 +243,7 @@ export class BlockLayer {
       }
       if (x1 - x0 < 1) x1 = x0 + 1;
       const color = o.colorOf(e.clipId);
-      const dim = o.dimKey === e.key;
+      const dim = !!o.dimKeys?.has(e.key);
       ctx.globalAlpha = dim ? 0.35 : 1;
       // Lead-in, lighter: it plays before the beat.
       if (xa > x0) {
@@ -325,6 +325,16 @@ export class BlockLayer {
             else ctx.fillText(lp.fit === 'full' ? label : label[0], lp.x, lp.y);
           }
         }
+      }
+      if (e.joinedPrev && hh >= 8) {
+        // The seam to the one before: a line with a handle.
+        ctx.fillStyle = '#0b0d12';
+        ctx.fillRect(Math.round(x0) - 2, y, 4, hh);
+        ctx.fillStyle = colors.cursor;
+        ctx.fillRect(Math.round(x0) - 1, y, 2, hh);
+        ctx.beginPath();
+        ctx.arc(Math.round(x0), y + hh - 5, 4, 0, Math.PI * 2);
+        ctx.fill();
       }
       const warn = e.warnings && e.warnings.length > 0;
       // Semitone ticks: a small tag at the top right, left of the warning dot.

@@ -12,6 +12,7 @@
 
 import { noteLength, noteShort } from '../../../core/noteLength.js';
 import { h, fill } from '../../dom.js';
+import { chunkAt, chunksOf } from '../../../core/slices.js';
 import { formatPosition, stepLabel } from '../../../core/positions.js';
 import { midiName, nameToPc, keyPrefersFlats } from '../../../core/music.js';
 import { effectiveSettings, transposeSt } from '../../../core/project.js';
@@ -27,7 +28,7 @@ const USED_LABEL = {
 };
 // Short: the Length fact must fit the inspector at 1366 px (the tooltip has the full line).
 const END_LABEL = { next: 'to next', rest: 'to rest', 'hard-rest': 'cut by hard rest', natural: 'natural', 'section-end': 'natural (section end)', hold: 'held (H)', length: 'note length' };
-const END_TITLE = { length: 'ends at its note length', next: 'meets the next syllable', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)', hold: 'held through the H steps (Hold wins)' };
+const END_TITLE = { length: 'ends at its note length', next: 'meets the next one', rest: 'ends at a rest', 'hard-rest': 'cut by a hard rest', natural: 'natural length', 'section-end': 'natural length (section end)', hold: 'held through the H steps (Hold wins)' };
 const MAX_WARNINGS = 2;
 
 function signed(x, digits = 1) {
@@ -107,6 +108,11 @@ export class Inspector {
     this.restForm = h('div.insp-form', null, h('label.insp-check', null, this.f.hard, 'Hard rest (silences what still rings in the voice)'));
     this.del = h('button.btn.small.danger.insp-delete', { type: 'button', title: 'Delete (Delete key)', onclick: () => this.on.onDelete() }, 'Delete');
     this.desel = h('button.btn.small.ghost.insp-desel', { type: 'button', title: 'Deselect (Esc)', onclick: () => this.on.onDeselect() }, '×');
+    this.join = h('button.btn.small.insp-join', { type: 'button', onclick: () => this.on.onJoin?.() }, 'Join ', h('span.key', null, 'J'));
+    this.joinText = this.join.firstChild;
+    this.split = h('button.btn.small.insp-split', { type: 'button', title: 'Split this word into its syllables (K)', onclick: () => this.on.onSplit?.() }, 'Split ', h('span.key', null, 'K'));
+    // Shown in the tray's head: the inspector has no room for them.
+    this.links = h('span.insp-links', null, this.join, this.split);
     this.buttons = h('div.insp-buttons', null, this.del, this.desel);
     this.el = h('section.ed-inspector', { 'aria-label': 'Placement' },
       h('div.insp-head', null, this.title, this.ticks, this.buttons),
@@ -120,7 +126,8 @@ export class Inspector {
     if (key === this._swapKey) return;
     this._swapKey = key;
     fill(this.f.swap, clips.map((c) => h('optgroup', { label: c.json.id },
-      (c.json.syllables || []).map((s, i) => h('option', { value: s.id }, `${i + 1}. ${s.label}`)))));
+      (c.json.syllables || []).map((s, i) => h('option', { value: s.id }, `${i + 1}. ${s.label}`)),
+      chunksOf(c.json, 'word').filter((w) => w.last > w.first).map((w) => h('option', { value: w.slice.id }, w.slice.label)))));
   }
 
   _used(mode) {
@@ -162,13 +169,20 @@ export class Inspector {
     this.restForm.hidden = !(event && event.type === 'rest');
     this.buttons.hidden = !event;
     this.ticks.hidden = !(event && event.type === 'place');
+    const linked = !!(entry?.joined || entry?.joinedPrev);
+    this.join.hidden = this.ticks.hidden;
+    this.joinText.data = linked ? 'Separate ' : 'Join ';
+    this.join.title = linked ? 'Separate this from the ones it is joined to (J)' : 'Join this to its nearest neighbour (J)';
+    this.split.hidden = this.ticks.hidden || !state.syllableById(event.syllable)?.parts;
 
     if (!event) {
       const loop = state.loop;
       const syl = loop?.pointerSyllable();
       const clip = loop?.activeClip;
       const ci = state.clips.findIndex((c) => c.json.id === clip);
-      const n = state.clipById(clip)?.json.syllables?.length || 0;
+      const json = state.clipById(clip)?.json;
+      const all = chunksOf(json, loop?.unit), n = all.length;
+      const nth = all.findIndex((x) => x.first === chunkAt(json, loop?.pointers[clip] ?? 0, loop?.unit)?.first) + 1;
       fill(this.title, h('strong', null, syl ? syl.label : '—'), h('span.insp-kicker', null, 'next (Enter)'));
       let target = null;
       if (syl && song) {
@@ -178,7 +192,7 @@ export class Inspector {
         } catch { target = null; }
       }
       this._facts([
-        ['Clip', clip ? (n ? `${clip} · syllable ${(loop.pointers[clip] ?? 0) + 1} of ${n}` : `${clip} · no words yet: label it in Clips`) : '—'],
+        ['Clip', clip ? (n ? `${clip} · ${loop.unit === 'word' ? 'word' : 'syllable'} ${nth} of ${n}` : `${clip} · no words yet: label it in Clips`) : '—'],
         ['Voice', loop ? String(loop.activeVoice) : '—'],
         ['Cursor', loop ? at(loop.cursor) : '—', 'num'],
         ['Step', loop ? stepLabel(loop.step, loop.triplet) : '—'],

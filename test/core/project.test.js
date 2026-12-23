@@ -32,7 +32,7 @@ test('createProject: spec defaults and a home voice per clip', () => {
   assert.equal(p.version, PROJECT_VERSION);
   assert.equal(p.song, 'song.json');
   assert.deepEqual(p.clips, ['clip_c1.json', 'clip_c2.json']);
-  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'natural', fill: 1, formant_preserve: true, step: 1, semitones: 0, cents: 0, snap: 1 / 64 });
+  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'natural', fill: 1, formant_preserve: true, step: 1, semitones: 0, cents: 0, snap: 1 / 64, unit: 'word' });
   assert.deepEqual(p.events, []);
   assert.deepEqual(p.mix, { bed: 'song', bed_file: null, song_gain_db: 0, vocal_gain_db: 0, duck_db: 3 });
   assert.equal(p.melody.confidence_threshold, 0.35);

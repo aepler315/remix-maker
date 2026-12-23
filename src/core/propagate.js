@@ -48,6 +48,7 @@
 
 import { BeatGrid, canonicalPos, POS_EPSILON } from './grid.js';
 import { normalizeEvent, putEvent, removeEvent, clipIdOf } from './project.js';
+import { chunkAt } from './slices.js';
 
 const PRIMES = /[′″‴⁗'’"`]+$/u;
 
@@ -266,8 +267,9 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
     let p = Math.trunc(+outPtr[clipId]);
     if (!Number.isFinite(p)) p = 0;
     p = ((p % len) + len) % len;
-    if (advance) outPtr[clipId] = (p + 1) % len;
-    return clip.syllables[p].id;
+    const chunk = chunkAt(clip, p, project?.defaults?.unit);
+    if (advance) outPtr[clipId] = (chunk.last + 1) % len;
+    return chunk.slice.id;
   };
   // R repeats the clip's previous placement, which for the target's opening
   // events is whatever the clip placed before the target section (it is kept;
@@ -326,6 +328,7 @@ export function propagate({ project, song, grid = null, clips, fromIndex, toInde
       if (e.override && Object.keys(e.override).length) ev.override = structuredClone(e.override);
       if (e.hold !== undefined) ev.hold = e.hold;
       if (e.len !== undefined) ev.len = e.len;
+      if (e.join !== undefined) ev.join = e.join;
       // Cuts belong to the syllable's own audio: a different syllable does not take them.
       if (syllable === e.syllable) for (const k of ['cut_in', 'cut_out']) if (e[k] !== undefined) ev[k] = e[k];
       // A placement's own semitone ticks copy with it in both modes, like an

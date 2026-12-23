@@ -6,7 +6,7 @@
 // derived and can be rebuilt from song.json, the clip files and this.
 //
 // Event shapes:
-//   { type: 'place', voice, pos, syllable, override?, hold?, len?, cut_in?, cut_out?, transpose_st? }
+//   { type: 'place', voice, pos, syllable, override?, hold?, len?, join?, cut_in?, cut_out?, transpose_st? }
 //   { type: 'rest',  voice, pos, hard }
 // `hold` (optional, beats > 0) records explicit H presses after a placement
 // (owner decision "Hold wins", 2026-12-18): the syllable keeps sounding
@@ -38,6 +38,7 @@
 // reports it through its `warnings` option.
 
 import { cutSeconds } from './trim.js';
+import { DEFAULT_UNIT, UNITS } from './slices.js';
 import { DEFAULT_SNAP, validSnap } from './tapIn.js';
 import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 
@@ -66,7 +67,7 @@ export function transposeSt(v) {
 export function defaultSettings() {
   // semitones/cents: the Manual default offset (Setup), used when an event's
   // effective pitch mode is Manual and it has no offset override.
-  return { pitch_mode: 'chord', length_mode: 'natural', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0, snap: DEFAULT_SNAP };
+  return { pitch_mode: 'chord', length_mode: 'natural', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0, snap: DEFAULT_SNAP, unit: DEFAULT_UNIT };
 }
 
 /**
@@ -117,6 +118,8 @@ export function normalizeEvent(e) {
     const len = holdBeats(e.len);
     if (hold > 0) out.hold = hold;
     else if (len > 0) out.len = len;
+    const join = holdBeats(e.join);
+    if (join > 0) out.join = join;
     for (const k of ['cut_in', 'cut_out']) if (cutSeconds(e[k]) > 0) out[k] = e[k];
     const tr = transposeSt(e.transpose_st);
     if (tr !== 0) out.transpose_st = tr;
@@ -159,6 +162,11 @@ export function remapEvent(e, mapPos) {
   if (len > 0) {
     const l = holdBeats(canonicalPos(mapPos(canonicalPos(e.pos + len))) - out.pos);
     if (l > 0) out.len = l; else delete out.len;
+  }
+  const join = holdBeats(e.join);
+  if (join > 0) {
+    const j = holdBeats(out.pos - canonicalPos(mapPos(canonicalPos(e.pos - join))));
+    if (j > 0) out.join = j; else delete out.join;
   }
   return out;
 }
@@ -237,7 +245,7 @@ export function voicesInUse(project) {
 
 /** Clip id of a syllable id such as "c1s8" → "c1". */
 export function clipIdOf(syllableId) {
-  const m = /^(.*)s\d+$/.exec(String(syllableId));
+  const m = /^(.*)s\d+(?:-\d+)?$/.exec(String(syllableId));
   return m ? m[1] : null;
 }
 
@@ -333,6 +341,7 @@ export function normalizeMix(mix, warnings = null) {
 function normalizeDefaults(base, raw, warnings = null) {
   const out = { ...base, ...(raw && typeof raw === 'object' ? raw : {}) };
   if (!validSnap(out.snap)) out.snap = DEFAULT_SNAP;
+  if (!UNITS.includes(out.unit)) out.unit = DEFAULT_UNIT;
   for (const k of ['semitones', 'cents']) {
     if (Number.isFinite(out[k])) continue;
     if (out[k] != null) warnings?.push(`defaults.${k} ${JSON.stringify(out[k])} is not a number: 0 is used`);

@@ -9,6 +9,7 @@
 // The time of a tap is the song position being heard when the key went down
 // (the event's own timestamp, not the time it was handled).
 
+import { chunksOf } from '../../../core/slices.js';
 import { h, fill, Disposer, fmtTime, toast } from '../../dom.js';
 import { voiceSpots, nextSpot, leadBeats, leadClicks, tapEvents, emptyRepeats } from '../../../core/tapIn.js';
 import { predictNext } from '../../../audio/renderer.js';
@@ -30,7 +31,12 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
   const btn = (cls, label, title, fn) => h(`button.btn${cls}`, { type: 'button', title, onclick: fn }, label);
   const loop = () => state.loop;
   const transport = () => state.services.transport;
-  const syllablesOf = () => state.clipById(loop().activeClip)?.json.syllables || [];
+  /** The clip's words (or syllables), as { slice, first, last }. */
+  const chunks = () => chunksOf(state.clipById(loop().activeClip)?.json, loop().unit);
+  const syllablesOf = () => chunks().map((c) => c.slice);
+  /** Which of them the clip's pointer is in. */
+  const pointerAt = () => { const p = loop().pointers[loop().activeClip] ?? 0; return Math.max(0, chunks().findIndex((c) => p <= c.last)); };
+  const noun = () => (loop().unit === 'word' ? 'word' : 'syllable');
   const voiceEvents = () => state.project.events.filter((e) => e.voice === loop().activeVoice);
   const spots = () => voiceSpots(state.sections, state.grid);
 
@@ -40,8 +46,9 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
   const go = btn('.primary.tap-go', ['I’m ready ', kbd('Space')], 'Start the song one bar before this spot (Space)', () => start());
   const prevSpot = btn('.small.tap-prev', '◀ Earlier spot', 'The spot before (←)', () => stepSpot(-1));
   const nextSpotBtn = btn('.small.tap-next', 'Later spot ▶', 'The spot after (→)', () => stepSpot(1));
+  const how = h('p.tap-how');
   const card = h('div.tap-card', { hidden: true }, where, go,
-    h('p.tap-how', null, 'Tap ', kbd('Space'), ' on each syllable. Hold it to stretch one.'),
+    how,
     h('div.tap-spots', null, prevSpot, nextSpotBtn));
   const number = h('div.tap-count.num');
   const cover = h('div.tap-cover', { hidden: true }, number);
@@ -82,12 +89,14 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
     cover.hidden = !recording;
     reviewRow.hidden = phase !== 'review';
     pad.hidden = !recording;
-    const next = recording ? run.index + taps.length : L.pointers[L.activeClip] ?? 0;
+    const next = recording ? run.index + taps.length : pointerAt();
+    fill(how, 'Tap ', kbd('Space'), ` on each ${noun()}. Hold it to stretch one.`);
+    const list = chunks();
     const from = recording ? run.index : phase === 'review' ? take.index : -1;
     const done = recording ? next : phase === 'review' ? take.index + take.n : -1;
     fill(words, syl.length
       ? syl.map((s, i) => h('button.tap-word', {
-        type: 'button', disabled: recording, title: 'Start from this syllable', onclick: () => { state.act('setPointer', L.activeClip, i); render(); },
+        type: 'button', disabled: recording, title: `Start from this ${noun()}`, onclick: () => { state.act('setPointer', L.activeClip, list[i].first); render(); },
         class: `tap-word${from >= 0 && i >= from && i < done ? ' done' : ''}${i === next && phase !== 'review' ? ' next' : ''}`,
       }, s.label))
       : h('span', null, 'This clip has no words yet. ', btn('.primary.small.tap-map', 'Map the voice', 'Type the words of the clip first', () => app.show('clips'))));
@@ -99,10 +108,10 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
       const all = spots();
       prevSpot.disabled = !all.some((s) => s.pos < L.cursor - EPS);
       nextSpotBtn.disabled = !all.some((s) => s.pos > L.cursor + EPS);
-      note.textContent = syl.length ? `Starts with “${syl[next]?.label ?? ''}”. Click a syllable to start from a different one, or the timeline for a different spot.` : '';
+      note.textContent = syl.length ? `Starts with “${syl[next]?.label ?? ''}”. Click another ${noun()} to start from it, or the timeline for a different spot.` : '';
     } else if (recording) note.textContent = 'Any letter key works too. Enter ends the take, Backspace starts it over, Esc cancels.';
     else {
-      note.textContent = 'Wrong spot? Drag a block to move it, or its right edge to change its length. Click one to swap or delete it.';
+      note.textContent = 'Wrong spot? Drag a block to move it, onto another to join them, or by its right edge to change its length. Click one to swap or delete it.';
       const reps = repeats();
       copyBtn.hidden = !reps.length;
       fill(copyBtn, `Copy to ${reps.map((k) => state.sections[k].label).join(', ')} `, kbd('C'));
@@ -134,7 +143,7 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
     const L = loop(), g = state.grid;
     const lead = leadBeats(g, spot);
     const from = g.timeAt(spot - lead);
-    run = { spot, from, lead, syllables, voice: L.activeVoice, clip: L.activeClip, index: index ?? L.pointers[L.activeClip] ?? 0 };
+    run = { spot, from, lead, syllables, voice: L.activeVoice, clip: L.activeClip, index: index ?? pointerAt(), firsts: chunks().map((c) => c.first) };
     taps = [];
     held = null;
     take = null;
@@ -213,10 +222,10 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
     state.edit('tap in', (project, lp) => {
       for (const e of project.events.filter((x) => x.voice === run.voice && x.pos >= a - EPS && x.pos < b - EPS)) removeEvent(project, e.voice, e.pos);
       for (const e of list) putEvent(project, e);
-      lp.setPointer(run.clip, run.index + list.length);
+      lp.setPointer(run.clip, run.firsts[run.index + list.length] ?? 0);
     });
     setPhase('review');
-    setStatus(`${list.length} syllable${list.length === 1 ? '' : 's'} in`);
+    setStatus(`${list.length} ${noun()}${list.length === 1 ? '' : 's'} in`);
     hear();
   }
 
@@ -231,7 +240,7 @@ export function createTapIn({ state, app, jump, select, setStatus, onPhase, endP
   function again() {
     const { before, index, spot } = take;
     transport().stop();
-    state.edit('discard take', (project, lp) => { project.events = before; lp.setPointer(run.clip, index); });
+    state.edit('discard take', (project, lp) => { project.events = before; lp.setPointer(run.clip, run.firsts[index] ?? 0); });
     start({ spot, index });
   }
 

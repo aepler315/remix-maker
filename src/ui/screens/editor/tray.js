@@ -7,6 +7,7 @@
 // and last-used classes on the two buttons that changed.
 
 import { h, fill } from '../../dom.js';
+import { chunksOf } from '../../../core/slices.js';
 
 export class Tray {
   /**
@@ -17,8 +18,9 @@ export class Tray {
     this.onClip = onClip;
     this.hint = h('span.tray-hint.muted');
     this.body = h('div.tray-body');
-    this.el = h('section.ed-tray', { 'aria-label': 'Syllables' },
-      h('div.tray-head', null, h('h3', null, 'Syllables'), this.hint),
+    this.head = h('h3', null, 'Words');
+    this.el = h('section.ed-tray', { 'aria-label': 'Words' },
+      h('div.tray-head', null, this.head, this.hint),
       this.body);
     /** syllable id -> button */
     this.buttons = new Map();
@@ -46,9 +48,13 @@ export class Tray {
     this._pointer.clear();
     this._last = null;
     this._active = null;
+    const unit = state.project?.defaults.unit;
+    this.noun = unit === 'word' ? 'word' : 'syllable';
+    this.head.textContent = unit === 'word' ? 'Words' : 'Syllables';
+    this._swap = null;
     const groups = state.clips.map((c, ci) => {
       const json = c.json;
-      const syls = json.syllables || [];
+      const syls = chunksOf(json, unit).map((x) => x.slice);
       const phrases = [];
       let cur = null, curPhrase = Symbol('none');
       syls.forEach((s, i) => {
@@ -113,7 +119,7 @@ export class Tray {
       this._swap = swap;
       this.el.classList.toggle('swap', !!swap);
       this.hint.textContent = swap
-        ? 'Click a syllable to swap the selected placement (Esc deselects)'
+        ? `Click a ${this.noun} to swap the selected one (Esc deselects)`
         : 'Click to place at the cursor · Shift+click: opposite length';
     }
   }

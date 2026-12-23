@@ -70,6 +70,7 @@ import {
 } from '../../speech/words.js';
 import { F0_MIN_HZ, F0_MAX_HZ } from '../../speech/measure.js';
 import { hzToMidi, midiToHz, midiName, nameToPc, keyPrefersFlats } from '../../core/music.js';
+import { mapRun } from '../../core/slices.js';
 import { clipIdOf, findEvent, putEvent, removeEvent, transposeSt, TRANSPOSE_MAX_ST } from '../../core/project.js';
 import { MODELS, DEFAULT_MODEL, modelUrl } from '../../speech/align/models.js';
 import { decodeFile } from '../../audio/decode.js';
@@ -247,8 +248,8 @@ export function placementMoves(events, map) {
   const moves = [];
   if (!map.size) return moves;
   for (const e of events) {
-    if (e.type !== 'place' || !map.has(e.syllable)) continue;
-    const to = map.get(e.syllable);
+    const to = e.type === 'place' ? mapRun(map, e.syllable) : undefined;
+    if (to === undefined) continue;
     moves.push({ voice: e.voice, pos: e.pos, from: e.syllable, to, event: to === null ? JSON.parse(JSON.stringify(e)) : null });
   }
   return moves;

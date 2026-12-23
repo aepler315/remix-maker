@@ -233,3 +233,10 @@
 .tap-spots { display: flex; gap: 8px; }
 .tap-cover { position: absolute; inset: 0; z-index: 5; cursor: pointer; touch-action: none; }
 .tap-count { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); font-size: 120px; font-weight: 700; color: var(--cursor); text-shadow: 0 4px 24px #000; pointer-events: none; }
+
+/* Join / split, in the tray's head while a chunk is selected. */
+.insp-links { margin-left: auto; display: flex; gap: 6px; }
+.insp-links .btn[hidden] { display: none; }
+.insp-links .btn.small { padding: 1px 8px; }
+.ed-bar .ed-pos { overflow: hidden; min-width: 0; white-space: nowrap; }
+@media (max-width: 1500px) { .ed-cursor-bar, .ed-cursor-time { display: none; } }

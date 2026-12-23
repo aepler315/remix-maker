@@ -143,6 +143,8 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 | Key | Action |
 | --- | --- |
 | Space | Play from the cursor / stop (the cursor stays) |
+| J | Join the selected chunk to its nearest neighbour, or separate it |
+| K | Split the selected word into joined syllables |
 | A | Tap in (Esc leaves it) |
 | Ctrl+Space | Play from the beginning of the song |
 | Shift+Space | Play / stop the cursor's section and the next |
@@ -220,3 +222,13 @@ The first thing Place shows in a project with nothing placed, and `A` at any tim
 4. **Review.** The take plays. Enter keeps it and goes to the next empty spot, Backspace records it again, Space plays it, C copies it to the empty sections that repeat this one, `,` and `.` move the whole take 1/64 beat. Blocks are edited as in the editor. Dragging a block's right edge changes its length.
 
 A take is one undo step. The view is two bars wide while tapping and scrolls under a fixed playhead.
+
+## Words and joints
+
+A placement holds a word by default; the Place menu (`project.defaults.unit`) switches to syllables. Everything above that says "places the next syllable" places the next word then.
+
+- **Join:** drag a chunk onto another. The yellow bar shows which side it will join. The target stays put and chunks after the joint make room. Alt while dragging places freely and never joins.
+- **Move:** dragging or nudging one joined chunk moves the whole group. Shift+drag pulls one out.
+- **Seam:** the yellow handle between two joined chunks. Dragging it moves only that seam: the chunk before it stretches to meet it, and so does the one after it when another seam follows (the last chunk slides instead).
+- **Length:** `+`/`-` on a joined chunk moves its seam and carries everything joined after it. The last chunk's right edge drags its length.
+- **Separate:** J, deleting a chunk, or a Q/W cut that leaves a gap.

@@ -11,6 +11,7 @@
 import { canonicalPos, sectionIndexAt, POS_EPSILON } from './grid.js';
 import { addBeats } from './positions.js';
 import { holdBeats } from './project.js';
+import { chainOf, isJoined, keepJoins } from './join.js';
 
 export const NOTE_MIN = 1 / 32;
 export const NOTE_MAX = 6;
@@ -72,6 +73,7 @@ const sameSection = (sections, a, b) => !sections?.length || sectionIndexAt(sect
 export function noteLength(project, ev, { sections = [], step = 1, sounds = null } = {}) {
   const { next } = around(project, ev);
   const gap = next ? next.pos - ev.pos : Infinity;
+  if (isJoined(ev, next)) return gap;
   const own = holdBeats(ev.hold) || holdBeats(ev.len);
   if (own) return Math.min(own, gap);
   if (sounds > 0) return Math.min(sounds, gap);
@@ -88,6 +90,16 @@ export function noteLength(project, ev, { sections = [], step = 1, sounds = null
 export function setNoteLength(project, ev, L, { grid, sections = [], step = 1, sounds = null }) {
   const cur = noteLength(project, ev, { sections, step, sounds });
   const { later, next } = around(project, ev);
+  if (isJoined(ev, next)) {
+    // The seam moves, and everything joined after it moves along.
+    const chain = chainOf(project, ev);
+    const rest = chain.slice(chain.indexOf(ev) + 1);
+    const by = L - cur;
+    const block = later[rest.length];
+    if (by > 0 && block && block.pos <= rest[rest.length - 1].pos + by + EPS) return { ok: false, message: 'No room: the next one is in the way', moved: 0 };
+    keepJoins(project, ev.voice, () => { for (const e of rest) e.pos = canonicalPos(e.pos + by); });
+    return { ok: true, message: null, moved: rest.length };
+  }
   const barEnd = grid.barAt(ev.pos).endPos;
   const movers = later.filter((e) => e.pos < barEnd - EPS);
   let shift = 0;
@@ -105,7 +117,7 @@ export function setNoteLength(project, ev, L, { grid, sections = [], step = 1, s
     if (shift < 0 && last?.type === 'place' && after && !holdBeats(last.hold) && !holdBeats(last.len) && sameSection(sections, last.pos, after.pos)) {
       last.len = canonicalPos(after.pos - last.pos);
     }
-    for (const e of movers) e.pos = canonicalPos(addBeats(e.pos, shift));
+    keepJoins(project, ev.voice, () => { for (const e of movers) e.pos = canonicalPos(addBeats(e.pos, shift)); });
   }
   delete ev.hold;
   ev.len = canonicalPos(L);
