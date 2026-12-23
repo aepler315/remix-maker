@@ -251,7 +251,7 @@ async function main() {
     const p2 = await blockCenter(await blockOf(1, 4));
     await t.page.mouse.click(p2.x, p2.y);
     await frames(2);
-    c.ok((await snap()).cursor === 4 && (await dbg()).selection?.pos === 4, 'clicking a syllable selects it and puts the cursor on it');
+    c.ok((await snap()).cursor > 4 && (await snap()).cursor < 5 && (await dbg()).selection?.pos === 4, 'clicking a syllable selects it and puts the cursor in it');
     const bar = await t.app(({ state }) => { const b = state.grid.barAt(4); return [b.startPos, b.endPos]; });
     const placed = async () => (await snap()).events.map((e) => e.pos);
     const pre = await placed();
@@ -275,6 +275,52 @@ async function main() {
     await t.page.keyboard.press('-');
     await t.app(({ state }, x) => state.act('setCursor', x), start.cursor);
     c.eq((await snap()).step, start.step, '- lengthens it again');
+    await frames(2);
+  }
+
+  // ---- 2c. natural lengths, rests, Ctrl+Space, up / down, Q / W --------------------------------
+  console.log('natural lengths and cutting');
+  {
+    const start = await snap();
+    await t.app(({ state }) => { state.setDefaults({ length_mode: 'natural' }); state.act('setCursor', 0); });
+    await frames(3);
+    const plan = () => t.app(({ state }) => state.plan.map((e) => ({ pos: e.pos, stretch: e.stretch, a: e.anchorTime, s: e.audioStart, end: e.soundEnd, in: e.sliceStart, out: e.sliceEnd, why: e.endReason })));
+    const beatOf = (sec) => t.app(({ state }, x) => state.grid.posAt(x), sec);
+    const p0 = await plan();
+    c.ok(p0.every((e) => e.stretch <= 1 + 1e-9), `Natural: nothing is stretched (${p0.map((e) => e.stretch.toFixed(2)).join(' ')})`);
+    c.ok((await dbg()).blockStats.gaps > 0, `the space before the next syllable is drawn as a rest (${(await dbg()).blockStats.gaps})`);
+    await shot('editor-1920-natural-rests');
+    const son = p0.find((e) => e.why === 'natural' && e.end - e.a > 0.15);
+    await t.app(({ state }, x) => state.act('setCursor', x), son.pos);
+    await press('ArrowDown');
+    c.ok(near((await snap()).cursor, await beatOf(son.end), 1e-6), 'down arrow: the cursor goes to the end of the syllable');
+    await press('ArrowUp');
+    c.eq((await snap()).cursor, son.pos, 'up arrow: back to its beginning');
+    const bk = await blockOf(1, son.pos);
+    const box = await canvasBox();
+    await t.page.mouse.click(box.left + bk.x0 + (bk.x1 - bk.x0) * 0.7, box.top + (bk.y0 + bk.y1) / 2);
+    await frames(2);
+    const head = (await snap()).cursor;
+    const headT = await t.app(({ state }, x) => state.grid.timeAt(x), head);
+    c.ok(headT > son.a && headT < son.end, 'clicking inside a syllable puts the playhead at that spot');
+    await press('KeyW');
+    let e = (await plan()).find((x) => near(x.pos, son.pos));
+    c.ok(near(e.end, headT, 1e-4) && near(e.a, son.a) && near(e.stretch, 1, 1e-6) && e.out < son.out, 'W cuts from the playhead to the end; the rest keeps its place and speed');
+    await press('Control+KeyZ');
+    c.eq((await snap()).events, start.events, 'undo restores the end');
+    await t.app(({ state }, x) => state.act('setCursor', x), head);
+    await press('KeyQ');
+    e = (await plan()).find((x) => near(x.pos, head, 1e-6));
+    c.ok(e && near(e.s, headT, 1e-4) && near(e.end, son.end, 1e-4) && near(e.stretch, 1, 1e-6), 'Q cuts from the playhead to the beginning; the rest keeps its place and speed');
+    await press('Control+KeyZ');
+    c.eq((await snap()).events, start.events, 'undo restores the beginning');
+    if (hasTransport) {
+      await press('Control+Space');
+      c.eq((await t.page.evaluate(() => window.__tr.play.at(-1))).from, 0, 'Ctrl+Space plays from the beginning');
+      await press('Space');
+    }
+    await press('Escape');
+    await t.app(({ state }, x) => { state.setDefaults({ length_mode: 'stretch' }); state.act('setCursor', x); }, start.cursor);
     await frames(2);
   }
 
@@ -1470,6 +1516,9 @@ async function ticks() {
   await t.page.mouse.click(p.x, p.y);
   await frames(2);
   c.eq((await dbg()).selection, { type: 'place', voice: V, pos: P }, 'the probe block is selected');
+  // The cursor on its beat, so the render-ahead of the next Enter does not add a fit of its own.
+  await t.app(({ state }, x) => state.act('setCursor', x), P);
+  await frames(2);
   const keys0 = await jobKeys();
   const fit0 = await t.app(({ state }) => ({ ...(state.services.fit?.stats || {}) }));
   const before = await snap();

@@ -35,6 +35,7 @@
 // in a key handler: the timeline and the DOM readouts update in the next
 // animation frame, so held Enter costs one plan build and one frame per key.
 
+import { cutPlacement, spanOf } from '../../../core/trim.js';
 import { noteLength, nextNoteLength, setNoteLength, noteName } from '../../../core/noteLength.js';
 import { h, fill, Disposer, rafThrottle, toast, fmtTime, loadCss } from '../../dom.js';
 import { TimelineView } from '../../canvas/timeline.js';
@@ -582,6 +583,11 @@ export default function create(state, app) {
    */
   function doAct(name, ...args) {
     if (!state.loop) return null;
+    // Clicked somewhere inside a syllable: placing replaces that syllable, on its beat.
+    if ((name === 'placeNext' || name === 'repeat') && ui.sel?.type === 'place') {
+      const cur = state.loop.cursor;
+      if (cur > ui.sel.pos && cur < (spanFor(entryOf(selectedEvent()))?.end ?? -Infinity) - 1e-6) state.act('setCursor', ui.sel.pos);
+    }
     if (PLACING.has(name)) select(null, { quiet: true });
     // The editor's own cursor moves (clicks, Alt+drag, arrows, the offset
     // field) stay inside the song: never before beat 0 nor past its end.
@@ -775,7 +781,7 @@ export default function create(state, app) {
   function swapSelected(sid) {
     const ev = selectedEvent();
     if (!ev || ev.type !== 'place' || ev.syllable === sid) return;
-    editSelected('swap', (e) => { e.syllable = sid; });
+    editSelected('swap', (e) => { e.syllable = sid; delete e.cut_in; delete e.cut_out; });
     setStatus(`Swapped to ${labelOf(sid)}`);
     const now = selectedEvent();
     if (now) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
@@ -827,6 +833,59 @@ export default function create(state, app) {
     return change;
   }
 
+  // ---- the syllable at the playhead: Up, Down, Q, W ------------------------------------------
+
+  /** Song seconds of the playhead: what is being heard while playing, else the cursor. */
+  function headTime() {
+    const tr = state.services.transport;
+    return tr?.playing ? tr.position() : state.grid.timeAt(loop().cursor);
+  }
+
+  const voiceEntries = () => (state.plan || []).filter((e) => e.voice === loop().activeVoice && !e.missing);
+
+  /** Start and end in beats of a placement's syllable. */
+  function spanFor(entry) {
+    if (!entry || entry.missing) return null;
+    const next = (state.plan || []).find((e) => e.voice === entry.voice && e.pos > entry.pos + 1e-6);
+    return spanOf(entry, state.grid, next?.pos ?? null);
+  }
+
+  /** ↑ / ↓: the cursor to the start / end of the syllable at the playhead; already there, the one before / after. */
+  function jumpSyllable(dir) {
+    const list = voiceEntries();
+    if (!list.length) { setStatus(`No syllables on voice ${loop().activeVoice}`); return; }
+    const p = state.grid.posAt(headTime());
+    const eps = 1e-4;
+    const hit = dir < 0
+      ? list.filter((e) => e.pos < p - eps).at(-1)
+      : list.filter((e) => e.pos <= p + eps && spanFor(e).end > p + eps).at(-1) ?? list.find((e) => e.pos > p + eps);
+    if (!hit) { setStatus(dir < 0 ? 'No syllable before this' : 'No syllable after this'); return; }
+    select({ type: 'place', voice: hit.voice, pos: hit.pos });
+    doAct('setCursor', dir < 0 ? hit.pos : spanFor(hit).end);
+    seekIfPlaying();
+  }
+
+  /** Q (side 'start') / W (side 'end'): cut the syllable at the playhead from there to that side. */
+  function cutAtPlayhead(side) {
+    const t = headTime();
+    const under = voiceEntries().filter((e) => e.audioStart < t && e.soundEnd > t);
+    // Where a fade or a lead-in overlaps, the syllable whose beat has already come.
+    const entry = under.filter((e) => e.anchorTime <= t).at(-1) ?? under[0];
+    if (!entry) { setStatus(`No syllable at the playhead on voice ${loop().activeVoice}`); return; }
+    const ev = findEvent(state.project, entry.voice, entry.pos);
+    const r = cutPlacement(ev, entry, t, side, state.grid);
+    if (!r.event) { setStatus(r.message); return; }
+    if (Math.abs(r.event.pos - ev.pos) > 1e-9 && findEvent(state.project, ev.voice, r.event.pos)) { setStatus('Another syllable starts exactly there'); return; }
+    select(ev);
+    editSelected(side === 'end' ? 'cut end' : 'cut start', (e) => {
+      for (const k of ['hold', 'len', 'cut_in', 'cut_out']) { if (r.event[k] === undefined) delete e[k]; else e[k] = r.event[k]; }
+      return r.event.pos === e.pos ? null : { moveTo: { pos: r.event.pos, voice: e.voice } };
+    });
+    setStatus(`Cut ${labelOf(ev.syllable)} from the playhead to its ${side}`);
+    const now = selectedEvent();
+    if (now && !state.services.transport?.playing) { try { state.services.transport?.audition?.(now); } catch { /* sound is optional */ } }
+  }
+
   /**
    * + (dir 1, shorter) / - (dir -1, longer): the note length of the selected
    * placement, else of the one at the cursor in the active voice. On an empty
@@ -846,7 +905,10 @@ export default function create(state, app) {
       return;
     }
     if (ev.type !== 'place') { setStatus('A rest lasts until the next syllable: it has no length to change'); return; }
-    const opts = { grid: state.grid, sections: sections(), step: L.effectiveStep };
+    const entry = entryOf(ev);
+    // At its natural length a syllable lasts as long as it is heard.
+    const sounds = entry && !entry.missing && entry.endReason === 'natural' ? spanFor(entry).end - ev.pos : null;
+    const opts = { grid: state.grid, sections: sections(), step: L.effectiveStep, sounds };
     const to = nextNoteLength(noteLength(state.project, ev, opts), dir);
     if (to == null) { setStatus(`${labelOf(ev.syllable)} is already at the ${dir > 0 ? 'shortest' : 'longest'} note length`); return; }
     // A refused length changes nothing, so try it on a copy: no empty undo step.
@@ -1082,7 +1144,9 @@ export default function create(state, app) {
       else if (!p.cancelled) {
         // A clicked block takes the cursor, so Space plays from it and Enter replaces it.
         if (g.voice !== loop().activeVoice) doAct('setVoice', g.voice);
-        doAct('setCursor', g.pos);
+        // Near its front edge the cursor goes to the syllable's beat, further in to the exact spot (for Q and W).
+        const inside = g.kind === 'place' && Number.isFinite(p.time) && p.x > view.timeToX(g.tAnchor) + 6;
+        doAct('setCursor', inside ? freePos(p.time) : g.pos);
       }
       view.invalidate();
       return;
@@ -1194,7 +1258,7 @@ export default function create(state, app) {
       hintBox.textContent = 'Whole song · click a section chip to open it · click anywhere to move the cursor · double-click a beat line to zoom to it · Z returns to two sections';
     } else {
       const s = sections();
-      hintBox.textContent = `${s.length} sections · click anywhere to move the cursor · Space plays from it · + / − note length · double-click a beat line to zoom in · Alt+drag: a free position · drag a block to move it`;
+      hintBox.textContent = `${s.length} sections · click anywhere to move the cursor · Space plays from it · ↑ / ↓ syllable start / end · Q / W cut before / after it · + / − note length · double-click a beat line to zoom in · Alt+drag: a free position · drag a block to move it`;
     }
   }
 
@@ -1283,6 +1347,11 @@ export default function create(state, app) {
     try { tr.play({ from: Math.max(0, state.grid.timeAt(state.loop.cursor)) }); } catch (e) { console.warn('play failed:', e); }
   }
 
+  /** Ctrl+Space: play from the beginning of the song, also when already playing. */
+  function playFromStart() {
+    try { state.services.transport?.play({ from: 0 }); } catch (e) { console.warn('play failed:', e); }
+  }
+
   /** A new cursor picked with the mouse while playing: playback jumps there. */
   function seekIfPlaying() {
     const tr = state.services.transport;
@@ -1346,7 +1415,9 @@ export default function create(state, app) {
     if (plain && (e.key === '+' || e.key === '=' || c === 'NumpadAdd')) { changeNote(+1); return true; }
     if (plain && (e.key === '-' || c === 'NumpadSubtract')) { changeNote(-1); return true; }
     switch (c) {
-      case 'Space': if (!plain) return false; if (!e.repeat) { if (shift) playVisible(); else playCursor(); } return true;
+      case 'Space':
+        if (ctrl && !alt && !shift) { if (!e.repeat) playFromStart(); return true; }
+        if (!plain) return false; if (!e.repeat) { if (shift) playVisible(); else playCursor(); } return true;
       case 'KeyR': if (!plain) return false; doAct('repeat', { opposite: shift }); return true;
       case 'KeyX':
         if (alt) return false;
@@ -1355,6 +1426,8 @@ export default function create(state, app) {
         doAct('rest', { hard: shift });
         return true;
       case 'KeyH': if (!plain) return false; doAct('hold'); return true;
+      case 'KeyQ': if (!plain) return false; if (!e.repeat) cutAtPlayhead('start'); return true;
+      case 'KeyW': if (!plain) return false; if (!e.repeat) cutAtPlayhead('end'); return true;
       case 'KeyS': if (!plain) return false; doAct('skip'); return true;
       case 'KeyZ':
         if (alt) return false;
@@ -1386,6 +1459,8 @@ export default function create(state, app) {
       case 'ArrowUp': case 'ArrowDown':
         // Alt+↑ / Alt+↓: semitone tick on the selected placement(s);
         // Alt+Shift+↑ / ↓: on the selected placement's syllable default.
+        // Plain ↑ / ↓: the start / end of the syllable at the playhead.
+        if (plain && !shift) { jumpSyllable(c === 'ArrowUp' ? -1 : 1); return true; }
         if (!alt || ctrl) return false;
         if (!ui.sel) return false;
         if (shift) tickSyllableDefault(c === 'ArrowUp' ? 1 : -1);

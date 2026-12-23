@@ -23,6 +23,11 @@
 // boundary); an Overlap body sustains to at least the hold's end. Rests and
 // hard rests still cut it, as they cut any body. endReason 'hold'.
 //
+// Natural (the default since 2026-12-22, owner decision): a body never
+// stretches to fill its slot. It plays its natural length and the rest of the
+// slot is silence; only when the next event in its voice comes sooner is it
+// fitted into the slot, as Stretch does it.
+//
 // Note length (owner decision, 2026-12-22): a placement with `len` is fitted,
 // in either length mode, to end at pos + len, shorter or longer than its
 // natural body. The next syllable in its voice still ends it if its audio
@@ -32,6 +37,7 @@
 // Length section (followed here) ends the body at the next syllable's audio
 // start, so the next lead-in is heard in full.
 
+import { cutSeconds } from './trim.js';
 import { BeatGrid, sectionIndexAt } from './grid.js';
 import { effectiveSettings, clipIdOf, holdBeats, transposeSt } from './project.js';
 import { PitchContext, pitchTargetIn, DEFAULT_CONFIDENCE_THRESHOLD } from './pitchTarget.js';
@@ -168,11 +174,14 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
     const hit = sylIndex.get(syllableId);
     const syl = hit?.syl;
     const s = effectiveSettings(project, e);
-    const start = num(syl?.start), end = num(syl?.end);
+    let start = num(syl?.start), end = num(syl?.end);
     const missing = !(syl && Number.isFinite(start) && Number.isFinite(end) && end > start);
     let leadIn = 0, naturalBody = 0, fadeIn = DEFAULT_SLICE_FADE_MS, fadeOut = DEFAULT_SLICE_FADE_MS;
     if (!missing) {
+      // This placement's own cuts (Q / W), unless a re-cut clip left them no audio.
       const anchor = num(syl.anchor);
+      const from = start + cutSeconds(e.cut_in), to = end - cutSeconds(e.cut_out);
+      if (to - from > 0.005) { start = from; end = to; }
       const a = Number.isFinite(anchor) ? Math.min(end, Math.max(start, anchor)) : start;
       leadIn = a - start;
       naturalBody = end - a;
@@ -203,7 +212,7 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
       anchorTime: t,
       leadIn,
       naturalBody,
-      lengthMode: s.length_mode === 'overlap' ? 'overlap' : 'stretch',
+      lengthMode: s.length_mode === 'overlap' || s.length_mode === 'stretch' ? s.length_mode : 'natural',
       bodyOut: naturalBody,
       stretch: 1,
       audioStart: t - leadIn,
@@ -255,6 +264,12 @@ export function buildRenderPlan({ project, song, clips, grid, melodyNotes = null
         const T = g.timeAt(entry.lenEnd);
         if (j >= 0 && (events[j].pos <= entry.lenEnd + 1e-6 || meet[j] <= T + T_EPS)) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
         else { fitHold(entry, T); entry.endReason = 'length'; }
+        if (nextRest >= 0) restCeiling(entry, time[nextRest], events[nextRest].hard);
+      } else if (entry.lengthMode === 'natural') {
+        const j = k + 1 < list.length ? list[k + 1] : -1;
+        const T = hEnd !== null ? Math.max(g.timeAt(hEnd), entry.audioEnd) : entry.audioEnd;
+        if (j >= 0 && meet[j] < T - T_EPS) fitStretch(entry, events[j], meet[j], entryAt[j] >= 0 ? plan[entryAt[j]] : null);
+        else if (T > entry.audioEnd + T_EPS) fitHold(entry, T);
         if (nextRest >= 0) restCeiling(entry, time[nextRest], events[nextRest].hard);
       } else if (entry.lengthMode === 'stretch') {
         const j = k + 1 < list.length ? list[k + 1] : -1;

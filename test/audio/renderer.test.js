@@ -91,6 +91,7 @@ function openState(events = []) {
   const state = new AppState();
   const clip = makeClip();
   const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+  project.defaults.length_mode = 'stretch'; // these tests are about filled slots
   project.events = events;
   state.load({ folder: { id: 't', name: 'T' }, song: makeSong(), clips: [clip], project, songBuffer: null });
   return state;
@@ -98,6 +99,7 @@ function openState(events = []) {
 
 function planOf(events) {
   const project = createProject({ clipIds: ['c1'], clipFiles: ['clip_c1.json'] });
+  project.defaults.length_mode = 'stretch'; // these tests are about filled slots
   project.events = events;
   const song = makeSong();
   return { plan: buildRenderPlan({ project, song, clips: [makeClip().json], grid: new BeatGrid(song.beats) }), project, song };

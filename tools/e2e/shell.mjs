@@ -373,7 +373,7 @@ try {
   c.ok(setup.strip && setup.strip[0] > 300 && setup.strip[1] > 40, `slice strip canvas drawn (${setup.strip})`);
   c.eq(setup.clickDisabled, !setup.hasTransport, 'click audition enabled exactly when a transport exists');
   if (!setup.hasTransport) c.ok(setup.clickHint, 'disabled click audition explains why');
-  c.eq([setup.pitch, setup.length, setup.step, setup.bedSong], ['chord', 'stretch', '1', true], 'project defaults: Chord, Stretch, 1 beat, song bed');
+  c.eq([setup.pitch, setup.length, setup.step, setup.bedSong], ['chord', 'natural', '1', true], 'project defaults: Chord, Natural, 1 beat, song bed');
   // Grid click audition through the real transport: plays the song from the
   // top with the metronome on, toggles off, and stops when setup is left.
   if (setup.hasTransport) {

@@ -187,6 +187,38 @@ export class BlockLayer {
       }
     }
 
+    // Silence between a syllable and the next event in its voice, drawn as a
+    // rest. It is not an event: nothing to select, and a click moves the cursor.
+    let gaps = 0;
+    {
+      const ends = this._endByVoice || (this._endByVoice = new Map());
+      ends.clear();
+      let pi = 0;
+      for (let i = 0; i < events.length; i++) {
+        const e = events[i];
+        const entry = pi < plan.length && plan[pi].eventIndex === i ? plan[pi++] : null;
+        if (e.type === 'place' && !entry) continue;
+        const from = ends.get(e.voice);
+        const to = entry ? (entry.missing ? entry.anchorTime : entry.audioStart) : from !== undefined ? grid.timeAt(e.pos) : 0;
+        if (from !== undefined && to > from && from <= t1 && to >= t0) {
+          const lane = lanes.get(e.voice);
+          const x0 = v.timeToX(from), x1 = v.timeToX(to);
+          if (lane && lane.h >= 2 && x1 - x0 >= 3) {
+            const pad = lane.h >= 14 ? 3 : 1;
+            const y = lane.y + pad, hh = lane.h - 2 * pad;
+            ctx.fillStyle = this._hatchFor(ctx, 'rgba(138, 147, 166, 0.22)');
+            ctx.fillRect(x0 + 1, y, x1 - x0 - 2, hh);
+            const lx = Math.max(x0 + 6, inset + 2);
+            if (hh >= 12 && x1 - lx > 30) { ctx.fillStyle = colors.muted; ctx.fillText('rest', lx, y + hh / 2 + 0.5); }
+            gaps++;
+          }
+        }
+        if (entry && !entry.missing) ends.set(e.voice, Math.max(ends.get(e.voice) ?? -Infinity, entry.soundEnd ?? entry.audioEnd));
+        else ends.delete(e.voice);
+      }
+    }
+    this.stats.gaps = gaps;
+
     // Placements, in event order (sorted by position).
     for (let i = 0; i < plan.length; i++) {
       const e = plan[i];

@@ -78,6 +78,7 @@ function setup({ beats = makeBeats(), song = null } = {}) {
   const grid = new BeatGrid(beats);
   const s = song ?? makeSong(beats);
   const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+  project.defaults.length_mode = 'stretch'; // these tests are about filled slots
   return { grid, song: s, project };
 }
 const place = (voice, pos, syllable, override) => ({ type: 'place', voice, pos, syllable, ...(override ? { override } : {}) });

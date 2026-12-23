@@ -32,7 +32,7 @@ test('createProject: spec defaults and a home voice per clip', () => {
   assert.equal(p.version, PROJECT_VERSION);
   assert.equal(p.song, 'song.json');
   assert.deepEqual(p.clips, ['clip_c1.json', 'clip_c2.json']);
-  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'stretch', fill: 1, formant_preserve: true, step: 1, semitones: 0, cents: 0 });
+  assert.deepEqual(p.defaults, { pitch_mode: 'chord', length_mode: 'natural', fill: 1, formant_preserve: true, step: 1, semitones: 0, cents: 0 });
   assert.deepEqual(p.events, []);
   assert.deepEqual(p.mix, { bed: 'song', bed_file: null, song_gain_db: 0, vocal_gain_db: 0, duck_db: 3 });
   assert.equal(p.melody.confidence_threshold, 0.35);
@@ -48,7 +48,7 @@ test('createProject: spec defaults and a home voice per clip', () => {
 
 test('mode lists match the architecture', () => {
   assert.deepEqual([...PITCH_MODES], ['chord', 'keysnap', 'melody', 'manual', 'natural']);
-  assert.deepEqual([...LENGTH_MODES], ['stretch', 'overlap']);
+  assert.deepEqual([...LENGTH_MODES], ['natural', 'stretch', 'overlap']);
 });
 
 test('normalizeEvent canonicalizes and copies', () => {
@@ -131,7 +131,7 @@ test('clipIdOf', () => {
 test('effectiveSettings merges the override over the defaults', () => {
   const p = parseProject(SPEC_PROJECT);
   assert.deepEqual(effectiveSettings(p, p.events[0]), {
-    pitch_mode: 'chord', length_mode: 'stretch', fill: 1, formant_preserve: true, semitones: 0, cents: 0,
+    pitch_mode: 'chord', length_mode: 'natural', fill: 1, formant_preserve: true, semitones: 0, cents: 0,
   });
   assert.deepEqual(effectiveSettings(p, p.events.find((e) => e.voice === 2)), {
     pitch_mode: 'manual', length_mode: 'overlap', fill: 1, formant_preserve: true, semitones: 5, cents: 0,
@@ -159,9 +159,17 @@ test('the spec example project validates and migrates missing fields', () => {
   assert.deepEqual([v1[1].pos, v1[2].type, v1[2].pos], [1, 'rest', 4]);
 });
 
+test('a version 1 Stretch default becomes Natural once; a later choice of Stretch stays', () => {
+  const p = parseProject({ version: 1, defaults: { length_mode: 'stretch' }, events: [] });
+  assert.deepEqual([p.version, p.defaults.length_mode], [2, 'natural']);
+  assert.equal(parseProject({ version: 1, defaults: { length_mode: 'overlap' }, events: [] }).defaults.length_mode, 'overlap');
+  p.defaults.length_mode = 'stretch';
+  assert.equal(parseProject(serializeProject(p)).defaults.length_mode, 'stretch');
+});
+
 test('validateProject reports errors and warnings without blocking', () => {
   const bad = validateProject({
-    version: 2,
+    version: 3,
     defaults: { pitch_mode: 'shout', length_mode: 'squash' },
     events: [
       { type: 'note', voice: 1, pos: 0 },
@@ -176,7 +184,7 @@ test('validateProject reports errors and warnings without blocking', () => {
     'voice must be an integer', 'place without syllable', 'unknown pitch_mode nope', 'unknown length_mode nah']) {
     assert.ok(bad.errors.some((e) => e.includes(needle)), needle);
   }
-  assert.ok(bad.warnings.some((w) => w.includes('version 2')));
+  assert.ok(bad.warnings.some((w) => w.includes('version 3')));
   assert.ok(bad.warnings.some((w) => w.includes('duplicate voice 1 at 2')));
   assert.ok(bad.warnings.some((w) => w.includes('not sorted')));
   assert.deepEqual(validateProject(null), { ok: false, errors: ['not an object'], warnings: [] });
@@ -188,7 +196,7 @@ test('serializeProject is 2-space JSON with normalized events, and parseProject 
   p.events.push(place(2, 1.75, 'c1s8', { override: { length_mode: 'overlap' } }), place(1, 0), rest(1, 1 / 3));
   const text = serializeProject(p);
   assert.ok(text.endsWith('}\n'));
-  assert.ok(text.includes('\n  "version": 1,'));
+  assert.ok(text.includes('\n  "version": 2,'));
   const back = parseProject(text);
   assert.deepEqual(back.events.map((e) => [e.pos, e.voice]), [[0, 1], [0.333333333, 1], [1.75, 2]]);
   assert.deepEqual(back.session, p.session);

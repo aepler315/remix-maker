@@ -396,7 +396,7 @@ test('spec: Shift places with the opposite length mode', () => {
   assert.deepEqual(project.events.map((e) => e.override?.length_mode ?? null), ['overlap', 'overlap', 'overlap', null]);
   const o = setup({ defaults: { length_mode: 'overlap' } });
   o.loop.placeNext({ opposite: true });
-  assert.deepEqual(o.project.events[0].override, { length_mode: 'stretch' });
+  assert.deepEqual(o.project.events[0].override, { length_mode: 'natural' });
 });
 
 test('spec: Ctrl+Shift+X writes a hard rest on every voice at the cursor', () => {

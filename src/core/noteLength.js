@@ -67,12 +67,14 @@ function around(project, ev) {
 
 const sameSection = (sections, a, b) => !sections?.length || sectionIndexAt(sections, a) === sectionIndexAt(sections, b);
 
-/** The written length of a placement in beats; `step` when nothing defines one (null to get null). */
-export function noteLength(project, ev, { sections = [], step = 1 } = {}) {
+/** The written length of a placement in beats; `step` when nothing defines one (null to get null).
+ * `sounds`: the beats it is heard for when it plays its natural length and rests after it. */
+export function noteLength(project, ev, { sections = [], step = 1, sounds = null } = {}) {
   const { next } = around(project, ev);
   const gap = next ? next.pos - ev.pos : Infinity;
   const own = holdBeats(ev.hold) || holdBeats(ev.len);
   if (own) return Math.min(own, gap);
+  if (sounds > 0) return Math.min(sounds, gap);
   if (gap <= GAP_MAX + EPS && sameSection(sections, ev.pos, next.pos)) return gap;
   return step == null ? null : Math.min(step, gap);
 }
@@ -83,8 +85,8 @@ export function noteLength(project, ev, { sections = [], step = 1 } = {}) {
  * anything over the bar line or run into the next bar's syllable.
  * @returns {{ ok: boolean, message: string|null, moved: number }}
  */
-export function setNoteLength(project, ev, L, { grid, sections = [], step = 1 }) {
-  const cur = noteLength(project, ev, { sections, step });
+export function setNoteLength(project, ev, L, { grid, sections = [], step = 1, sounds = null }) {
+  const cur = noteLength(project, ev, { sections, step, sounds });
   const { later, next } = around(project, ev);
   const barEnd = grid.barAt(ev.pos).endPos;
   const movers = later.filter((e) => e.pos < barEnd - EPS);

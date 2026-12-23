@@ -190,7 +190,7 @@ The spec's fields, plus the extras marked †.
   "version": 1,
   "song": "song.json",
   "clips": ["clip_c1.json"],
-  "defaults": {"pitch_mode": "chord", "length_mode": "stretch", "fill": 1.0,
+  "defaults": {"pitch_mode": "chord", "length_mode": "natural", "fill": 1.0,
                "formant_preserve": true, "step": 1.0, "semitones": 0, "cents": 0},
   "melody": {"source": "midi", "file": "hyrule_castle.mid", "track": 2,
              "offset_beats": -2.0, "beat_scale": 0.5, "chord_pick": "highest",
@@ -215,9 +215,10 @@ Extras: `song`, `clips`, `melody.confidence_threshold`, override `cents`/`fill`/
 - `melody.source` is `"midi"`, `"detected"` or `null`. A new project starts with `null` (None).
 - `defaults.semitones` and `defaults.cents` (default 0) are the Manual default offset that Setup writes. They are used only when the effective pitch mode is Manual, and a placement's own `override.semitones`/`cents` wins. Every newly saved file carries them. `parseProject` replaces a non-numeric value with 0 and reports a warning; `validateProject` warns too.
 - `len` (optional, place events only, beats > 0) is an explicit note length (owner decision 2026-12-22): the body is fitted to end at `pos + len` in either length mode (`endReason: 'length'`), or at the next event in its voice if that comes first. It moves, remaps and copies like `hold`; an event keeps only one of them, `hold` when both appear. `src/core/noteLength.js` holds the note values and the edit (`noteLength`, `nextNoteLength`, `setNoteLength`).
+- `cut_in`, `cut_out` (optional, place events only, seconds > 0) come off the start and end of the syllable's slice for this placement (Q / W, `src/core/trim.js`). A swap drops them, and so does a rhythm copy that changes the syllable.
 - `hold` (optional, place events only, beats > 0, relative to `pos`) records explicit H presses after the placement (owner decision "Hold wins"): the syllable keeps sounding to `pos + hold`. It travels with its event through drags, copies and propagation, and a grid remap scales it (`remapEvent`). An invalid `hold` drops the field, never the event.
 - Mix levels (`song_gain_db`, `vocal_gain_db`, `duck_db`) are finite numbers. `parseProject` replaces a null, string or non-finite level with its default and reports it through its `warnings` option; the shell passes that option when it opens a project, so the repair shows as a warning toast.
-- `pitch_mode` is one of `chord`, `keysnap`, `melody`, `manual`, `natural`. `length_mode` is `stretch` or `overlap`.
+- `pitch_mode` is one of `chord`, `keysnap`, `melody`, `manual`, `natural`. `length_mode` is `natural` (the default since project version 2), `stretch` or `overlap`. `parseProject` turns a version 1 default of `stretch` into `natural`; overrides on events stay.
 - Events are sorted by `pos`, then `voice`, and `(voice, pos)` is unique within `POS_EPSILON`. Positions are stored through `canonicalPos`. Voices are integers ≥ 1.
 - `session` is convenience UI state. A project without it opens with the cursor on beat 0 and every pointer on the first syllable.
 
@@ -340,6 +341,7 @@ PlanEntry {
 
 Rules, all from the spec's Length section:
 
+- **Natural** (default, owner decision 2026-12-22). The body plays its natural length and the rest of the slot is silent. When the next event in the voice, in any section, comes sooner, the body is fitted into the slot as Stretch does it. An explicit `len` or `hold` still lengthens it.
 - **Stretch.** Find the next event in the same voice after `pos` and inside the same section.
   - If the next event is a place, the body runs to that syllable's `audioStart`. If it is a rest, the body runs to the rest's time.
   - `bodyOut = max(0.040, (end − anchorTime) × fill)`. The body meets a next syllable with a 10 ms crossfade: it extends 10 ms past the meeting point and fades out over those 10 ms, while the next syllable fades in over its first 10 ms.

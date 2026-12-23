@@ -87,6 +87,7 @@ Audio first (owner decision 2026-12-18, "Words first": "Make it just detect word
 ### Editor screen
 
 - **Hold.** A placement with a `hold` draws a sustain bar along the block's foot, from the anchor to where the syllable goes silent (`soundEnd`). A notch marks the recorded hold end (`holdEnd`), which the sound can run past when the natural length is longer. The inspector has a 'Hold' row, for example '3 beats, to beat 7', '…, sounds on: the natural length is longer' or '…, cut by a hard rest'. The block tooltip says 'held (H)'. Nudge, drag, tray swap, Copy exactly and Copy rhythm keep the hold.
+- **Rests.** Silence between a syllable and the next event in its voice is drawn as a faint hatched rest. It is not an event.
 - **Stretch cap.** A block whose slot is longer than the engine will stretch it (`renderer.cappedFor`) is darkened from where it goes silent to its end, with a red line at the cut. Its badge, 'capped at Nx, silent after X.XX s' (X measured from the syllable's audio start, lead-in included), is listed first in the inspector warnings and the block tooltip. The cap is listed once: when the badge shows, core's own 'capped at N×, …' line is dropped (`rules.warningList`). The fit status chip gains ' · k capped' (for example 'Fitted 8/8 · 1 capped') and sets `data-capped`.
 - **Melody source None.** When `project.melody.source` is null, or MIDI with no notes loaded, the melody overlay draws no notes. The melody button reads 'Melody (none)', the pitch option 'Melody (none: Chord)', and the inspector's used mode 'chord (no melody source)'. The 'next (Space)' preview uses the same target as the render (`pitchTarget` with `project`).
 - **Manual offset placeholders.** The inspector's st and ¢ fields show `project.defaults.semitones` / `cents` as placeholders, which is what a placement without its own offset renders with.
@@ -142,7 +143,10 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 | Key | Action |
 | --- | --- |
 | Space | Play from the cursor / stop (the cursor stays) |
+| Ctrl+Space | Play from the beginning of the song |
 | Shift+Space | Play / stop the visible two sections |
+| ↑ / ↓ | Cursor to the start / end of the syllable at the playhead in the active voice; already there, the previous / next syllable |
+| Q / W | Cut the syllable at the playhead from there to its beginning / its end. What is left keeps its place and speed. The playhead is the playing position, else the cursor |
 | Enter | Place next (`act('placeNext')`) |
 | Shift+Enter | Place next with the opposite length mode |
 | `+` / `-` | One note value shorter / longer (8th ↔ 16th) on the selected placement, else the one at the cursor in the active voice, else the step. Events directly after it in the same voice and bar move with its end; a longer note that would push past the bar line is refused |
@@ -169,7 +173,7 @@ All of these come from the spec, except the semitone ticks (owner decision 2026-
 
 Mouse:
 
-- Click anywhere (a beat line, a lane, the header) to move the cursor there; while playing, playback jumps to it. Clicking a block selects it and moves the cursor to it, without a jump.
+- Click anywhere (a beat line, a lane, the header) to move the cursor there; while playing, playback jumps to it. Clicking a block selects it and moves the cursor to the exact spot clicked (to its beat near the front edge), without a jump; Enter then replaces it on its beat.
 - Double-click a beat line to zoom to that beat. In zoom, the scroll wheel changes the subdivision and a click selects a subdivision line.
 - Alt+drag places freely at sample resolution.
 - Click a block to select it. Drag it to move it. Click the tray to pick a syllable.

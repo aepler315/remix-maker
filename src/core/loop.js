@@ -24,7 +24,7 @@ export const STEP_MAX = 256;
 
 const clampStep = (b) => Math.min(STEP_MAX, Math.max(STEP_MIN, b));
 
-const LENGTH_OPPOSITE = { stretch: 'overlap', overlap: 'stretch' };
+const LENGTH_OPPOSITE = { natural: 'overlap', stretch: 'overlap', overlap: 'natural' };
 
 function copyEvent(e) {
   const c = { ...e };
@@ -403,7 +403,7 @@ export class PlacementLoop {
   _placeEvent(syllableId, opposite) {
     const ev = { type: 'place', voice: this.activeVoice, pos: this.cursor, syllable: syllableId };
     if (opposite) {
-      const def = this.project.defaults?.length_mode === 'overlap' ? 'overlap' : 'stretch';
+      const def = this.project.defaults?.length_mode === 'overlap' ? 'overlap' : 'natural';
       ev.override = { length_mode: LENGTH_OPPOSITE[def] };
     }
     return putEvent(this.project, ev);

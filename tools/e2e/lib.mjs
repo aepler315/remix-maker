@@ -31,11 +31,12 @@ export async function openBlank({ port = 8131, headless = true, viewport = { wid
 /**
  * Opens the app with the fixture project loaded (no store, no analysis),
  * then shows `screen` (null = stay where the shell is).
+ * lengthMode: 'stretch' by default here, because most checks were written against filled slots.
  * events: optional project events to start from.
  */
-export async function openFixtureProject({ screen = 'editor', events = null, port = 8131, headless = true, viewport } = {}) {
+export async function openFixtureProject({ screen = 'editor', events = null, port = 8131, headless = true, viewport, lengthMode = 'stretch' } = {}) {
   const t = await openBlank({ port, headless, viewport });
-  await t.page.evaluate(async ({ screen, events }) => {
+  await t.page.evaluate(async ({ screen, events, lengthMode }) => {
     const { state, app } = window.__app;
     const { createProject } = await import('/src/core/project.js');
     const get = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${url}: ${r.status}`); return r; };
@@ -49,6 +50,7 @@ export async function openFixtureProject({ screen = 'editor', events = null, por
       decode('/fixtures/clip1.wav'),
     ]);
     const project = createProject({ songFile: 'song.json', clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+    project.defaults.length_mode = lengthMode;
     if (events) project.events = events;
     const files = {
       'hyrule_castle.flac': await (await get('/fixtures/hyrule_castle.flac')).blob(),
@@ -57,7 +59,7 @@ export async function openFixtureProject({ screen = 'editor', events = null, por
     state.load({ folder: { id: 'fixture', name: 'Hyrule fixture' }, files, song, clips: [{ json: clip, buffer: clipBuffer }], project, songBuffer });
     app.resetScreens();
     if (screen) await app.show(screen);
-  }, { screen, events });
+  }, { screen, events, lengthMode });
   return t;
 }
 

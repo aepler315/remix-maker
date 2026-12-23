@@ -65,7 +65,7 @@ export class Inspector {
       pitch: sel('in-pitch', [['', 'Default'], ...Object.entries(PITCH_LABEL)], (v) => this.on.onOverride({ pitch_mode: opt(v) })),
       semis: num('in-semis', { min: -48, max: 48, step: 1 }, (v) => this.on.onOverride({ semitones: v === '' ? null : Number(v) })),
       cents: num('in-cents', { min: -100, max: 100, step: 1 }, (v) => this.on.onOverride({ cents: v === '' ? null : Number(v) })),
-      length: sel('in-length', [['', 'Default'], ['stretch', 'Stretch'], ['overlap', 'Overlap']], (v) => this.on.onOverride({ length_mode: opt(v) })),
+      length: sel('in-length', [['', 'Default'], ['natural', 'Natural'], ['stretch', 'Stretch'], ['overlap', 'Overlap']], (v) => this.on.onOverride({ length_mode: opt(v) })),
       fill: num('in-fill', { min: 5, max: 400, step: 5 }, (v) => this.on.onOverride({ fill: v === '' ? null : Number(v) / 100 })),
       formant: sel('in-formant', [['', 'Default'], ['on', 'Preserve'], ['off', 'Off (chipmunk)']], (v) => this.on.onOverride({ formant_preserve: v === '' ? null : v === 'on' })),
       swap: sel('in-swap', [], (v) => { if (v) this.on.onSwap(v); }),
@@ -213,12 +213,13 @@ export class Inspector {
     const endKey = entry && !entry.missing ? (entry.endReason === 'natural' && entry.lengthMode === 'overlap' ? 'natural' : entry.endReason) : null;
     const cut = entry?.truncateAt != null ? ' (cut)' : '';
     const ends = endKey ? `${END_LABEL[endKey] || endKey}${cut}` : '';
-    const mode = entry?.lengthMode === 'overlap' ? 'overlap' : 'stretch';
+    const mode = entry?.lengthMode ?? 'natural';
     const factor = entry && !entry.missing ? `${entry.stretch >= 10 ? entry.stretch.toFixed(0) : entry.stretch.toFixed(2)}×` : '';
     const ms = entry && !entry.missing ? `${Math.round((entry.bodyOut || 0) * 1000)} ms` : '';
     const lengthText = !entry || entry.missing ? '—' : `${mode} ${factor} · ${ms} · ${ends}`;
     const lengthTitle = !entry || entry.missing ? '' : `${mode} ${factor} · ${ms} · ${END_TITLE[endKey] || endKey}${cut}`;
     const held = holdText(event, entry, state.grid, formatPosition);
+    this.f.note.title = this.f.note.textContent === 'free' ? 'No note length set: it plays its natural length, then rests' : '';
     this._facts([
       ['Position', at(event.pos), 'num'],
       ['Pitch', pitchText, 'num'],
@@ -253,9 +254,9 @@ export class Inspector {
     this.f.semis.title = manual ? 'Semitones added to the spoken pitch' : 'Set the pitch mode to Manual to use semitones and cents';
     this.f.cents.title = this.f.semis.title;
     this.el.classList.toggle('manual', manual);
-    this.f.note.textContent = noteShort(noteLength(state.project, event, { sections: state.sections, step: null }));
+    this.f.note.textContent = entry?.endReason === 'natural' && event.len == null ? 'free' : noteShort(noteLength(state.project, event, { sections: state.sections, step: null, sounds: null }));
     if (document.activeElement !== this.f.length) this.f.length.value = o.length_mode ?? '';
-    const ldef = state.project.defaults.length_mode === 'overlap' ? 'Overlap' : 'Stretch';
+    const ldef = { overlap: 'Overlap', stretch: 'Stretch' }[state.project.defaults.length_mode] ?? 'Natural';
     this.f.length.options[0].textContent = `Def. ${ldef}`;
     this.f.length.options[0].title = `Project default (${ldef})`;
     if (document.activeElement !== this.f.fill) this.f.fill.value = o.fill != null ? String(Math.round(o.fill * 100)) : '';

@@ -22,7 +22,8 @@ const PITCH_MODES = [
   ['natural', 'Natural', 'No pitch shift'],
 ];
 const LENGTH_MODES = [
-  ['stretch', 'Stretch', 'Each syllable is fitted to its slot (default)'],
+  ['natural', 'Natural', 'Each syllable plays its natural length, then rests until the next one (default)'],
+  ['stretch', 'Stretch', 'Each syllable is stretched to fill the space up to the next one'],
   ['overlap', 'Overlap', 'Each syllable plays at its natural length and rings over later ones'],
 ];
 const AUDIO_ACCEPT = '.wav,.flac,.mp3,.ogg,.oga,.opus,.m4a,.mp4,.aac,.webm,.aif,.aiff,audio/*';

@@ -6,7 +6,7 @@
 // derived and can be rebuilt from song.json, the clip files and this.
 //
 // Event shapes:
-//   { type: 'place', voice, pos, syllable, override?, hold?, len?, transpose_st? }
+//   { type: 'place', voice, pos, syllable, override?, hold?, len?, cut_in?, cut_out?, transpose_st? }
 //   { type: 'rest',  voice, pos, hard }
 // `hold` (optional, beats > 0) records explicit H presses after a placement
 // (owner decision "Hold wins", 2026-12-18): the syllable keeps sounding
@@ -21,6 +21,9 @@
 // or at the next event in its voice if that comes first. `hold` and `len` both
 // set where the syllable ends, so an event keeps one: `hold` when both appear.
 //
+// `cut_in` / `cut_out` (optional, seconds > 0) are cut off the start and end of
+// the syllable's slice for this placement only (Q / W, src/core/trim.js).
+//
 // `transpose_st` (optional, place events only, a whole number of semitones,
 // owner decision 2026-12-18 "per-syllable semitone ticks"): the placement's
 // own up/down ticks. It adds on top of whatever pitch target is active
@@ -34,11 +37,13 @@
 // parseProject coerces a hand-edited null or string level to the default and
 // reports it through its `warnings` option.
 
+import { cutSeconds } from './trim.js';
 import { canonicalPos, samePos, POS_EPSILON } from './grid.js';
 
-export const PROJECT_VERSION = 1;
+/** 2: the default length mode is 'natural'. A version 1 default of 'stretch' was never a choice, so it becomes 'natural' on load. */
+export const PROJECT_VERSION = 2;
 export const PITCH_MODES = Object.freeze(['chord', 'keysnap', 'melody', 'manual', 'natural']);
-export const LENGTH_MODES = Object.freeze(['stretch', 'overlap']);
+export const LENGTH_MODES = Object.freeze(['natural', 'stretch', 'overlap']);
 
 /** A tick field (placement or syllable) is clamped to ±this many semitones. */
 export const TRANSPOSE_MAX_ST = 24;
@@ -60,7 +65,7 @@ export function transposeSt(v) {
 export function defaultSettings() {
   // semitones/cents: the Manual default offset (Setup), used when an event's
   // effective pitch mode is Manual and it has no offset override.
-  return { pitch_mode: 'chord', length_mode: 'stretch', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0 };
+  return { pitch_mode: 'chord', length_mode: 'natural', fill: 1.0, formant_preserve: true, step: 1.0, semitones: 0, cents: 0 };
 }
 
 /**
@@ -111,6 +116,7 @@ export function normalizeEvent(e) {
     const len = holdBeats(e.len);
     if (hold > 0) out.hold = hold;
     else if (len > 0) out.len = len;
+    for (const k of ['cut_in', 'cut_out']) if (cutSeconds(e[k]) > 0) out[k] = e[k];
     const tr = transposeSt(e.transpose_st);
     if (tr !== 0) out.transpose_st = tr;
   } else {
@@ -253,7 +259,7 @@ export function effectiveSettings(project, event) {
 export function validateProject(json) {
   const errors = [], warnings = [];
   if (!json || typeof json !== 'object') return { ok: false, errors: ['not an object'], warnings };
-  if (json.version !== PROJECT_VERSION) warnings.push(`version ${json.version} (expected ${PROJECT_VERSION})`);
+  if (json.version !== PROJECT_VERSION && json.version !== 1) warnings.push(`version ${json.version} (expected ${PROJECT_VERSION})`);
   const events = Array.isArray(json.events) ? json.events : [];
   if (!Array.isArray(json.events)) errors.push('events is not an array');
   const d = json.defaults || {};
@@ -347,10 +353,14 @@ export function serializeProject(project) {
 export function parseProject(text, { warnings = null } = {}) {
   const raw = typeof text === 'string' ? JSON.parse(text) : text;
   const base = createProject({ songFile: raw.song || 'song.json', clipFiles: raw.clips || [] });
+  const defaults = normalizeDefaults(base.defaults, raw.defaults, warnings);
+  const old = !(raw.version >= 2);
+  if (old && defaults.length_mode === 'stretch') defaults.length_mode = 'natural';
   return {
     ...base,
     ...raw,
-    defaults: normalizeDefaults(base.defaults, raw.defaults, warnings),
+    version: old ? PROJECT_VERSION : raw.version,
+    defaults,
     melody: { ...base.melody, ...(raw.melody || {}) },
     mix: normalizeMix(raw.mix, warnings),
     session: { ...base.session, ...(raw.session || {}) },

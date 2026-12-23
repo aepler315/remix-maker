@@ -748,6 +748,7 @@ export async function appJobs(rb, mono, sr, { write = false } = {}) {
   const out = [];
   for (const [name, sc] of Object.entries(APP_SCENARIOS)) {
     const project = createProject({ clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
+    project.defaults.length_mode = 'stretch'; // the trial measures filled slots
     for (const [pos, syl] of sc.events) putEvent(project, syl ? { type: 'place', voice: 1, pos, syllable: syl } : { type: 'rest', voice: 1, pos, hard: false });
     const plan = buildRenderPlan({ project, song, clips: [clip], grid });
     const t0 = Math.min(...plan.map((e) => e.audioStart));
