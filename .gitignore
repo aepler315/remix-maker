@@ -4,3 +4,4 @@ fixtures/
 out/
 *.log
 models/
+dist/

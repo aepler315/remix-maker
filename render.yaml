@@ -1,0 +1,9 @@
+# Render Blueprint: a static site. The app runs entirely in the browser.
+services:
+  - type: web
+    name: remix-maker
+    runtime: static
+    repo: https://github.com/aepler315/remix-maker
+    branch: main
+    buildCommand: mkdir -p dist && cp -r index.html LICENSE src vendor dist/
+    staticPublishPath: ./dist
