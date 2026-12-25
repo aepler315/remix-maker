@@ -2,18 +2,21 @@
 // Renders one section of the fixture song with the fixture clip placed by
 // each auto-draft style (src/core/autoDraft.js), for judging by ear.
 //   node tools/draft-audition.mjs [section index] [vocal gain dB]
-// Writes out/auto-draft/<n>-<style>.mp3 (with the song) and
-// <n>-<style>-vocal.wav (the voice alone, same start). Needs fixtures/ and ffmpeg.
+// Writes out/auto-draft/<name>.mp3 (with the song) and <name>-vocal.wav (the
+// voice alone, same start). Needs fixtures/ (and tools/build-lines-fixture.mjs
+// run once) and ffmpeg. The speech style is rendered twice: moving on to the
+// recording's next line, and going back to the one before.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { decodeFile } from './lib/node-audio.mjs';
 import { parseMidi, midiMelody } from '../src/analysis/midi.js';
-import { BeatGrid } from '../src/core/grid.js';
+import { BeatGrid, canonicalPos } from '../src/core/grid.js';
 import { createProject, putEvent } from '../src/core/project.js';
 import { buildRenderPlan } from '../src/core/renderPlan.js';
 import { draftSection, tuneNotes, DRAFT_STYLES } from '../src/core/autoDraft.js';
+import { sliceOf } from '../src/core/slices.js';
 import { renderMix } from '../src/audio/exporter.js';
 import { encodeWav } from '../src/audio/wav.js';
 import { loadRubberBand, renderFit } from '../src/engine/rubberband.js';
@@ -25,7 +28,7 @@ const section = Number(process.argv[2] ?? 3);
 const gain = Number(process.argv[3] ?? 0);
 
 const song = JSON.parse(fs.readFileSync(at('fixtures/hyrule_castle.song.json'), 'utf8'));
-const clip = JSON.parse(fs.readFileSync(at('fixtures/clip_c1.json'), 'utf8'));
+const clip = JSON.parse(fs.readFileSync(at('fixtures/clip_lines.json'), 'utf8'));
 const grid = new BeatGrid(song.beats);
 const { start_beat: from, end_beat: to, label } = song.sections[section];
 
@@ -35,7 +38,7 @@ const midi = midiMelody(parseMidi(fs.readFileSync(at('fixtures/hyrule_basicpitch
 const timed = midi.map((n) => ({ ...n, start_beat: grid.posAt(n.start_beat * 0.5), end_beat: grid.posAt(n.end_beat * 0.5) }));
 const melodyNotes = tuneNotes(timed, from, to).map((n) => ({ ...n, start_beat: Math.round(n.start_beat * 4) / 4 }));
 
-const voice = await decodeFile(at('fixtures/clip1.wav'));
+const voice = await decodeFile(at('fixtures/lines.wav'));
 const bed = await decodeFile(at('fixtures/hyrule_castle.flac'));
 const mono = new Float32Array(voice.channels[0].length);
 for (const c of voice.channels) for (let i = 0; i < mono.length; i++) mono[i] += c[i] / voice.channels.length;
@@ -43,12 +46,16 @@ const rb = await loadRubberBand(fs.readFileSync(at('vendor/rubberband-wasm/rubbe
 
 fs.mkdirSync(OUT, { recursive: true });
 console.log(`section ${label}, beats ${from} to ${to}`);
-for (const [k, style] of Object.keys(DRAFT_STYLES).entries()) {
-  const project = createProject({ clipFiles: ['clip_c1.json'], clipIds: ['c1'] });
-  const events = draftSection({ clip, grid, from, to, style, melodyNotes });
+const LINE = 1; // "mother fucker son of a bitch"
+const takes = Object.keys(DRAFT_STYLES).flatMap((style, k) => (style === 'speech'
+  ? [{ style, step: 1, file: `${k + 1}a-${style}-next-line` }, { style, step: -1, file: `${k + 1}b-${style}-previous-line` }]
+  : [{ style, step: 1, file: `${k + 1}-${style}` }]));
+for (const { style, step, file: base } of takes) {
+  const project = createProject({ clipFiles: ['clip_lines.json'], clipIds: ['lines'] });
+  const events = draftSection({ clip, grid, from, to, style, melodyNotes, line: LINE, step });
   for (const e of events) putEvent(project, e);
   const plan = buildRenderPlan({ project, song, clips: [clip], grid, melodyNotes });
-  const name = path.join(OUT, `${k + 1}-${style}`);
+  const name = path.join(OUT, base);
   for (const vocalOnly of [true, false]) {
     const r = await renderMix({
       plan, bed, vocalOnly, clipOf: () => ({ mono, sampleRate: voice.sampleRate }),
@@ -65,5 +72,6 @@ for (const [k, style] of Object.keys(DRAFT_STYLES).entries()) {
     fs.rmSync(file);
     if (r.warnings.length) console.log(r.warnings);
   }
-  console.log(`${style}: ${events.length} placements`);
+  console.log(`${base}: ${events.length} placements`);
+  console.log(`  ${events.map((e) => `${sliceOf(clip, e.syllable).label}@${canonicalPos(e.pos - from)}`).join(' ')}`);
 }

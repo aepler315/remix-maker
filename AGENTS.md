@@ -12,5 +12,6 @@
 - Syllables never stretch on their own to fill the space before the next one. The space is a rest. Only an explicit length (`+`/`-`, H) or choosing Stretch lengthens one.
 - Q and W cut audio off the start or end of a placed syllable at the playhead. They never move or speed up what is left.
 - Auto-draft (2026-12-24): the as-spoken draft is the closest to what the owner wants. Its voice comes in a bar after the section starts, answering the tune, never on the section's first bar when the phrase leaves room.
+- Auto-draft says a line twice, then moves to the next line of the recording, or a previous one. Never the same line four times when the clip has others.
 
 Full key table: `docs/UI.md`. Data and render rules: `docs/ARCHITECTURE.md`.

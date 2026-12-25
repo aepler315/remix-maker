@@ -22,6 +22,8 @@ export const DRAFT_STYLES = Object.freeze({
 const WEAK = new Set(('a an the of to in on at by for from with and or but nor as if so is am are was were be been do does did '
   + 'has have had it its he she we you they me him her us them my your his our their that this will would can could').split(' '));
 
+const SAY_TWICE = 2;       // a line is said this often before the vocal moves on (owner decision 2026-12-24)
+const LINE_GAP_S = 0.2;    // a pause this long between two pieces starts a new line
 const BREATH = 1.2;        // a phrase's window is at least this much longer than the phrase
 const MAX_BARS = 8;
 const MIN_GAP_S = 0.11;    // never two onsets closer than this
@@ -62,19 +64,20 @@ export function tuneNotes(notes, from, to) {
   return list.filter((n) => n.midi >= median - TUNE_BELOW).sort((a, b) => a.start_beat - b.start_beat);
 }
 
-/** The clip as phrases of pieces: { id, stress, lead, body, at } (seconds). */
+/** The clip as lines of pieces: { id, stress, lead, body, at } (seconds). A line ends with its phrase, or at a pause. */
 function phrasesOf(clip, unit) {
   const syl = clip?.syllables || [];
-  const out = new Map();
+  const out = [];
+  let prev = null;
   for (const { slice, first, last } of chunksOf(clip, unit)) {
     if ((syl[first].kind ?? 'word') !== 'word') continue;
     let stress = 0;
     for (let i = first; i <= last; i++) stress = Math.max(stress, stressOf(syl, i, clip.words));
-    const key = syl[first].phrase ?? 0;
-    if (!out.has(key)) out.set(key, []);
-    out.get(key).push({ id: slice.id, stress, lead: slice.anchor - slice.start, body: slice.end - slice.anchor, at: slice.anchor });
+    if (!prev || (syl[first].phrase ?? 0) !== (prev.phrase ?? 0) || slice.start - prev.end >= LINE_GAP_S) out.push([]);
+    prev = syl[last];
+    out[out.length - 1].push({ id: slice.id, stress, lead: slice.anchor - slice.start, body: slice.end - slice.anchor, at: slice.anchor });
   }
-  return [...out.values()].map((pieces) => {
+  return out.map((pieces) => {
     const strong = pieces.filter((p) => p.stress > 0.5);
     if (strong.length) strong[strong.length - 1].stress = 1; // a phrase lands on its last strong word
     return pieces;
@@ -131,13 +134,16 @@ function fit(pieces, { grid, from, to, style, notes }) {
 }
 
 /**
- * Place events for a clip in [from, to), in one style. The clip's phrases
- * follow one another and start over until the section is full.
+ * Place events for a clip in [from, to), in one style. Each phrase is said
+ * twice, then the next one takes over; after the clip's last phrase the
+ * earlier ones come round again.
+ * `line` is the phrase to start on, `step` -1 goes to the phrase before instead.
  * @param {{ clip: object, grid: BeatGrid, from: number, to: number, voice?: number,
- *           style?: 'speech'|'beat'|'melody', melodyNotes?: object[] }} opts
+ *           style?: 'speech'|'beat'|'melody', melodyNotes?: object[],
+ *           line?: number, step?: 1|-1 }} opts
  * @returns {object[]} place events in song order; each carries the style's pitch mode as an override
  */
-export function draftSection({ clip, grid, from, to, voice = 1, style = 'beat', melodyNotes = null }) {
+export function draftSection({ clip, grid, from, to, voice = 1, style = 'beat', melodyNotes = null, line = 0, step = 1 }) {
   const st = DRAFT_STYLES[style];
   if (!st) throw new Error(`unknown draft style: ${style}`);
   const phrases = phrasesOf(clip, st.unit).filter((p) => p.length);
@@ -148,21 +154,21 @@ export function draftSection({ clip, grid, from, to, voice = 1, style = 'beat', 
   edges.push(to);
   const out = [];
   for (let e = 0, turn = 0; e < edges.length - 1; turn++) {
-    let pieces = phrases[turn % phrases.length];
+    const n = phrases.length;
+    let pieces = phrases[(((line + step * Math.floor(turn / SAY_TWICE)) % n) + n) % n];
     // The third of every four turns of a one-phrase clip says its second half twice, so a loop does not repeat unchanged.
-    if (st.echo && phrases.length === 1 && turn % 4 === 2) {
+    if (st.echo && n === 1 && turn % 4 === 2) {
       const cut = pieces.findIndex((p, i) => i >= pieces.length / 2 && p.stress > 0.5);
       if (cut > 0) pieces = [...pieces.slice(cut), ...pieces.slice(cut)];
     }
     const spoken = gapsOf(pieces).reduce((a, b) => a + b, 0) + pieces[0].lead + pieces[pieces.length - 1].body;
     let bars = 1;
     while (bars < MAX_BARS && grid.timeAt(edges[Math.min(e + bars, edges.length - 1)]) - grid.timeAt(edges[e]) < spoken * BREATH && e + bars < edges.length - 1) bars *= 2;
-    const stop = Math.min(e + bars, edges.length - 1);
-    let enter = e;
-    if (st.answer) {
-      enter = stop - 1;
-      while (enter > e && grid.timeAt(edges[stop]) - grid.timeAt(edges[enter]) < spoken) enter--;
-    }
+    let stop = Math.min(e + bars, edges.length - 1);
+    // Answering: the line takes the bars it needs at the end of its window.
+    const need = (last) => { let k = last - 1; while (k > e && grid.timeAt(edges[last]) - grid.timeAt(edges[k]) < spoken) k--; return k; };
+    if (st.answer && need(stop) === e && e + bars * 2 < edges.length) stop = e + bars * 2; // no bar left for the tune: take a longer window
+    const enter = st.answer ? need(stop) : e;
     const within = (a) => fit(pieces, { grid, from: edges[a], to: edges[stop], style: st, notes });
     const pos = within(enter) ?? (enter > e ? within(e) : null);
     if (pos) {
