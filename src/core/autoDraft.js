@@ -10,8 +10,9 @@ import { canonicalPos, POS_EPSILON } from './grid.js';
 import { chunksOf } from './slices.js';
 
 export const DRAFT_STYLES = Object.freeze({
-  // As spoken, slid so its strongest words meet the beat.
-  speech: Object.freeze({ unit: 'word', res: 16, spacing: 40, metric: 1, note: 0, late: 0.05, pitch_mode: 'keysnap' }),
+  // As spoken, slid so its strongest words meet the beat. It answers the song: the phrase sits in the last
+  // bars of its window, after the song has had the first (owner decision 2026-12-24).
+  speech: Object.freeze({ unit: 'word', res: 16, spacing: 40, metric: 1, note: 0, late: 0.05, answer: true, pitch_mode: 'keysnap' }),
   // Stressed syllables on strong beats, weak ones between them.
   beat: Object.freeze({ unit: 'syllable', res: 4, spacing: 0.7, metric: 2.2, note: 0, echo: true, pitch_mode: 'chord' }),
   // One syllable per melody note, held for the note.
@@ -157,7 +158,13 @@ export function draftSection({ clip, grid, from, to, voice = 1, style = 'beat', 
     let bars = 1;
     while (bars < MAX_BARS && grid.timeAt(edges[Math.min(e + bars, edges.length - 1)]) - grid.timeAt(edges[e]) < spoken * BREATH && e + bars < edges.length - 1) bars *= 2;
     const stop = Math.min(e + bars, edges.length - 1);
-    const pos = fit(pieces, { grid, from: edges[e], to: edges[stop], style: st, notes });
+    let enter = e;
+    if (st.answer) {
+      enter = stop - 1;
+      while (enter > e && grid.timeAt(edges[stop]) - grid.timeAt(edges[enter]) < spoken) enter--;
+    }
+    const within = (a) => fit(pieces, { grid, from: edges[a], to: edges[stop], style: st, notes });
+    const pos = within(enter) ?? (enter > e ? within(e) : null);
     if (pos) {
       pieces.forEach((p, i) => {
         const ev = { type: 'place', voice, pos: pos[i], syllable: p.id, override: { pitch_mode: st.pitch_mode } };

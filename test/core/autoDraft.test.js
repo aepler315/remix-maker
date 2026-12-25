@@ -48,6 +48,13 @@ test('speech: places words and keeps their spoken spacing', () => {
   assert.ok(Math.abs(grid.timeAt(b.pos) - grid.timeAt(a.pos) - 0.5) < 0.08);
 });
 
+test('speech: a phrase that needs one bar of two answers in the second', () => {
+  const slow = { ...clip, syllables: clip.syllables.map((x) => ({ ...x, start: x.start * 1.8, end: x.end * 1.8, anchor: x.anchor * 1.8 })) };
+  const starts = draft('speech', { clip: slow }).filter((e) => e.syllable === 'c1s1-2').map((e) => e.pos);
+  assert.equal(starts.length, 2);
+  assert.ok(starts[0] >= 20 && starts[0] < 24 && starts[1] >= 28, String(starts));
+});
+
 test('melody: most syllables start on a note', () => {
   const ev = draft('melody');
   assert.ok(ev.filter((e) => Number.isInteger(e.pos * 2)).length / ev.length > 0.7);
